@@ -3,11 +3,13 @@ import { Check, Chrome, ExternalLink, Monitor, Play, RotateCw, Square } from "lu
 import {
   CHROMIUM_SUPPORTED_LOCALES,
   DESKTOP_RESOLUTION_PRESETS,
+  type BrowserEngineMode,
   type DesktopConfig,
   type DesktopStatus,
 } from "@t3-docker/shared";
 import { syncBrowserT3ClientLanguage, useUiPreferences } from "../i18n/context";
 import { gatewayApi } from "../lib/api";
+import { BrowserModeSelector } from "../components/BrowserModeSelector";
 import { Badge, Button, Input, Select, StatusDot } from "../components/ui";
 
 const IDLE_PRESETS = [0, 5, 15, 30, 60] as const;
@@ -16,11 +18,15 @@ const LOCALE_DISPLAY_NAMES: Record<string, string> = {
   "zh-CN": "简体中文 (zh-CN)",
   "zh-TW": "繁體中文 (zh-TW)",
   "en-US": "English (en-US)",
+  "en-GB": "English (en-GB)",
   ja: "日本語 (ja)",
   ko: "한국어 (ko)",
-  de: "Deutsch (de)",
-  fr: "Français (fr)",
   es: "Español (es)",
+  fr: "Français (fr)",
+  de: "Deutsch (de)",
+  ru: "Русский (ru)",
+  "pt-BR": "Português (pt-BR)",
+  pl: "Polski (pl)",
 };
 
 function formatSleepCountdown(sec: number): string {
@@ -390,6 +396,21 @@ export function DesktopTab(props: { readonly vncPath: string }) {
           {t.desktop.shortcutHint}
         </p>
       </section>
+
+      <BrowserModeSelector
+        mode={(status?.config.browserMode ?? "native") as BrowserEngineMode}
+        desktopSupported={status?.supported ?? true}
+        disabled={busy !== null}
+        onChange={(nextMode) => {
+          setBusy("browser-mode");
+          setError(null);
+          void gatewayApi
+            .setBrowserMode(nextMode)
+            .then(() => pollStatus())
+            .catch((err) => setError(err instanceof Error ? err.message : t.common.error))
+            .finally(() => setBusy(null));
+        }}
+      />
 
       <DesktopSettingsForm
         syncedRevision={syncedRevision}

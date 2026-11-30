@@ -28,6 +28,8 @@ const EXPLICIT_LOCALE_MAP: Readonly<Record<string, string>> = {
   "de-de": "de",
   ru: "ru",
   "ru-ru": "ru",
+  pl: "pl",
+  "pl-pl": "pl",
   pt: "pt-BR",
   "pt-br": "pt-BR",
 };
@@ -58,7 +60,7 @@ export function normalizeBrowserLocale(raw: string | undefined | null): string {
   if (lower.startsWith("en")) {
     return lower.includes("gb") || lower.includes("uk") ? "en-GB" : "en-US";
   }
-  for (const prefix of ["ja", "ko", "es", "fr", "de", "ru"]) {
+  for (const prefix of ["ja", "ko", "es", "fr", "de", "ru", "pl"]) {
     if (lower === prefix || lower.startsWith(`${prefix}-`)) {
       return prefix;
     }
@@ -98,7 +100,7 @@ export function toT3ClientLanguage(bcp47Locale: string): string {
   if (normalized.startsWith("en")) return "en";
   if (normalized === "pt-BR") return "pt-BR";
   const primary = normalized.split("-")[0] ?? "en";
-  if (["de", "es", "fr", "ja", "ko", "ru", "sv"].includes(primary)) {
+  if (["de", "es", "fr", "ja", "ko", "pl", "ru", "sv"].includes(primary)) {
     return primary;
   }
   return "en";

@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHROMIUM_SUPPORTED_LOCALES,
   CustomRoutePathSchema,
+  DesktopConfigSchema,
   GatewayEnvSchema,
   GatewayPersistedConfigSchema,
+  MISE_TOOL_CATALOG,
   isReservedRoutePath,
   normalizeRoutePath,
+  resolveEffectiveBrowserMode,
 } from "../src/index.js";
 
 describe("@t3-docker/shared route and config schemas", () => {
@@ -70,5 +74,37 @@ describe("@t3-docker/shared route and config schemas", () => {
     expect(env.DEFAULT_LOCALE).toBe("zh-CN");
     expect(env.DESKTOP_WIDTH).toBe(1920);
     expect(env.HTTP_PROXY).toBeUndefined();
+  });
+
+  it("exposes upgraded forge CLIs (glab, fj, gt) without archived tea, Polish locale, and persisted headless MCP flag", () => {
+    const ids = MISE_TOOL_CATALOG.map((item) => item.id);
+    expect(ids).toContain("glab");
+    expect(ids).toContain("fj");
+    expect(ids).toContain("gt");
+    expect(ids).not.toContain("tea");
+
+    const glab = MISE_TOOL_CATALOG.find((item) => item.id === "glab");
+    const fj = MISE_TOOL_CATALOG.find((item) => item.id === "fj");
+    const gt = MISE_TOOL_CATALOG.find((item) => item.id === "gt");
+
+    expect(glab?.miseSpec).toBe("gitlab:gitlab-org/cli@latest");
+    expect(fj?.miseSpec).toBe("forgejo:forgejo-contrib/forgejo-cli@latest");
+    expect(fj?.versionArgs).toEqual(["version"]);
+    expect(gt?.miseSpec).toBe(
+      "forgejo:gitea/cli[api_url=https://gitea.com/api/v1,rename_exe=gt]@latest",
+    );
+    expect(gt?.versionArgs).toEqual(["version"]);
+
+    expect(CHROMIUM_SUPPORTED_LOCALES).toContain("pl");
+
+    const desktopDefaults = DesktopConfigSchema.parse({});
+    expect(desktopDefaults.browserMode).toBe("native");
+    expect(desktopDefaults.enableDesktopBrowserMcp).toBe(false);
+    expect(desktopDefaults.enableHeadlessPlaywrightMcp).toBe(false);
+
+    expect(resolveEffectiveBrowserMode("native", true)).toBe("native");
+    expect(resolveEffectiveBrowserMode("desktop", true)).toBe("desktop");
+    expect(resolveEffectiveBrowserMode("desktop", false)).toBe("native");
+    expect(resolveEffectiveBrowserMode("headless", false)).toBe("headless");
   });
 });

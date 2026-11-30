@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  BROWSER_ENGINE_MODES,
   IMAGE_VARIANTS,
   RELEASE_CHANNELS,
   SUPPORTED_LOCALES,
@@ -241,11 +242,19 @@ export const ProvidersOverviewSchema = z.object({
     }),
   ),
   workerEnv: WorkerEnvConfigSchema,
+  browserMode: z.enum(BROWSER_ENGINE_MODES),
   desktopBrowserMcpEnabled: z.boolean(),
   headlessPlaywrightMcpEnabled: z.boolean(),
   busyTask: z.string().nullable(),
 });
 export type ProvidersOverview = z.infer<typeof ProvidersOverviewSchema>;
+
+export const UpdateBrowserModeRequestSchema = z.object({
+  mode: z.enum(BROWSER_ENGINE_MODES).optional(),
+  desktopBrowserMcp: z.boolean().optional(),
+  headlessPlaywrightMcp: z.boolean().optional(),
+});
+export type UpdateBrowserModeRequest = z.infer<typeof UpdateBrowserModeRequestSchema>;
 
 export const PackageMutationRequestSchema = z.object({
   kind: z.enum(["agent", "toolchain"]),

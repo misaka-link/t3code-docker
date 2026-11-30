@@ -22,8 +22,11 @@ const SYNCABLE_WEB_EXTRA_KEYS = [
   "t3code:environment-themes:v1",
   "t3code:typography-advanced",
   "t3code:ui-state:v1",
+  "t3code:host-pressure-dismissals",
   "t3code:last-enabled-project-grouping-mode",
   "t3code:sidebar:working-expanded",
+  "t3code:sidebar:settled-expanded",
+  "t3code:sidebar:snoozed-expanded",
   "t3code:right-panel-state:v2",
 ] as const;
 

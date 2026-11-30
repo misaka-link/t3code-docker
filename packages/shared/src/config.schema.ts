@@ -1,11 +1,13 @@
 import { z } from "zod";
 import {
+  BROWSER_ENGINE_MODES,
   DEFAULT_LOCALE,
   IMAGE_VARIANTS,
   RELEASE_CHANNELS,
   RESERVED_ROUTE_PREFIXES,
   SUPPORTED_LOCALES,
   THEME_MODES,
+  type BrowserEngineMode,
 } from "./constants.js";
 
 export function normalizeRoutePath(raw: string): string {
@@ -46,11 +48,20 @@ export const DesktopConfigSchema = z.object({
   height: z.number().int().min(600).max(2160).default(1080),
   idleTimeoutMinutes: z.number().int().min(0).max(1440).default(30),
   autoStartT3Desktop: z.boolean().default(true),
-  enableDesktopBrowserMcp: z.boolean().default(true),
+  browserMode: z.enum(BROWSER_ENGINE_MODES).default("native"),
+  enableDesktopBrowserMcp: z.boolean().default(false),
+  enableHeadlessPlaywrightMcp: z.boolean().default(false),
   cdpPort: z.number().int().min(1024).max(65535).default(9222),
   languageOverride: z.string().default(""),
 });
 export type DesktopConfig = z.infer<typeof DesktopConfigSchema>;
+
+export function resolveEffectiveBrowserMode(
+  mode: BrowserEngineMode,
+  desktopSupported = true,
+): BrowserEngineMode {
+  return mode === "desktop" && !desktopSupported ? "native" : mode;
+}
 
 export const WorkerEnvConfigSchema = z.object({
   environmentLabel: z.string().trim().max(80).default(""),

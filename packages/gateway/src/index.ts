@@ -48,6 +48,9 @@ async function bootstrap(): Promise<void> {
     supervisor,
     desktopSupervisor,
   );
+  versionHub.setOnVersionSwitched(async (version) => {
+    await providerService.resyncBrowserMcpForActiveVersion(version);
+  });
   const clientSyncService = new ClientSyncService(
     gatewayEnv,
     configStore,

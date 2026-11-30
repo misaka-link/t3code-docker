@@ -4,6 +4,8 @@ import * as path from "node:path";
 import {
   AGENT_PROVIDER_CATALOG,
   MISE_TOOL_CATALOG,
+  resolveEffectiveBrowserMode,
+  type BrowserEngineMode,
   type GatewayEnv,
   type ProvidersOverview,
   type WorkerEnvConfig,
@@ -14,9 +16,20 @@ import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
 import { runWorkerCommand } from "../utils/cli-runner.js";
 
+const MANAGED_BROWSER_MCP_KEYS = ["t3-desktop-browser", "playwright-headless"] as const;
+
+export function supportsNativeT3McpServers(version: string | null): boolean {
+  if (version === null) return true;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  const major = Number.parseInt(match[1]!, 10);
+  const minor = Number.parseInt(match[2]!, 10);
+  const patch = Number.parseInt(match[3]!, 10);
+  return major > 0 || minor > 1 || (minor === 1 && patch >= 14);
+}
+
 export class ProviderToolchainService {
   private busyTask: string | null = null;
-  private headlessPlaywrightMcpEnabled = false;
   private readonly desktopWakeTokenPath: string;
   private desktopWakeToken = "";
 
@@ -39,6 +52,7 @@ export class ProviderToolchainService {
       wEnv.disableT3Telemetry,
       wEnv.disableAntigravityTelemetry,
     ).catch(() => undefined);
+    await this.resyncBrowserMcpForActiveVersion().catch(() => undefined);
   }
 
   public verifyDesktopWakeToken(presented: string | undefined): boolean {
@@ -87,7 +101,10 @@ export class ProviderToolchainService {
 
     const toolchains = await Promise.all(
       MISE_TOOL_CATALOG.map(async (tool) => {
-        const version = await this.probeBinaryVersion(tool.binary);
+        const version = await this.probeBinaryVersion(
+          tool.binary,
+          tool.versionArgs ?? ["--version"],
+        );
         return {
           id: tool.id,
           name: tool.name,
@@ -99,12 +116,18 @@ export class ProviderToolchainService {
       }),
     );
 
+    const effectiveMode = resolveEffectiveBrowserMode(
+      cfg.desktop.browserMode,
+      this.gatewayEnv.T3GW_VARIANT === "full",
+    );
+
     return {
       agents,
       toolchains,
       workerEnv: cfg.workerEnv,
-      desktopBrowserMcpEnabled: cfg.desktop.enableDesktopBrowserMcp,
-      headlessPlaywrightMcpEnabled: this.headlessPlaywrightMcpEnabled,
+      browserMode: effectiveMode,
+      desktopBrowserMcpEnabled: effectiveMode === "desktop",
+      headlessPlaywrightMcpEnabled: effectiveMode === "headless",
       busyTask: this.busyTask,
     };
   }
@@ -150,7 +173,7 @@ export class ProviderToolchainService {
         }
         const miseArgs =
           input.action === "uninstall"
-            ? ["uninstall", tool.miseSpec]
+            ? ["unuse", "--global", "--yes", tool.miseSpec]
             : ["use", "--global", "--yes", tool.miseSpec];
 
         const res = await runWorkerCommand({
@@ -165,10 +188,9 @@ export class ProviderToolchainService {
         }
       }
 
-      if (this.configStore.get().desktop.enableDesktopBrowserMcp) {
-        await this.syncBrowserMcpRegistrations(true, this.headlessPlaywrightMcpEnabled).catch(
-          () => undefined,
-        );
+      const desktopCfg = this.configStore.get().desktop;
+      if (desktopCfg.browserMode !== "native") {
+        await this.resyncBrowserMcpForActiveVersion().catch(() => undefined);
       }
 
       return await this.getOverview();
@@ -283,48 +305,259 @@ export class ProviderToolchainService {
   }
 
   /**
-   * Zero-injection standard MCP wiring for both the Headed VNC Desktop Browser (auto-waking CDP)
-   * and optional standalone Headless Playwright MCP.
+   * Re-synchronizes browser MCP registrations for the currently active T3 Code runtime version
+   * (or an explicit `versionOverride`, e.g. during a version switch/rollback before `t3 serve` restarts).
+   */
+  public async resyncBrowserMcpForActiveVersion(versionOverride?: string | null): Promise<void> {
+    const desktop = this.configStore.get().desktop;
+    const effectiveMode = resolveEffectiveBrowserMode(
+      desktop.browserMode,
+      this.gatewayEnv.T3GW_VARIANT === "full",
+    );
+    await this.applyBrowserMcpConfig(
+      effectiveMode === "desktop",
+      effectiveMode === "headless",
+      desktop.cdpPort,
+      versionOverride,
+    );
+  }
+
+  /**
+   * Switches the active AI browser engine mode (`"native"` | `"desktop"` | `"headless"`),
+   * persists it to `gateway-config.json`, and updates `userdata/settings.json` (or legacy `.claude.json`).
+   */
+  public async setBrowserMode(requestedMode: BrowserEngineMode): Promise<ProvidersOverview> {
+    const effectiveMode = resolveEffectiveBrowserMode(
+      requestedMode,
+      this.gatewayEnv.T3GW_VARIANT === "full",
+    );
+    const cfg = await this.configStore.update({
+      desktop: {
+        ...this.configStore.get().desktop,
+        browserMode: effectiveMode,
+        enableDesktopBrowserMcp: effectiveMode === "desktop",
+        enableHeadlessPlaywrightMcp: effectiveMode === "headless",
+      },
+    });
+
+    await this.applyBrowserMcpConfig(
+      effectiveMode === "desktop",
+      effectiveMode === "headless",
+      cfg.desktop.cdpPort,
+    );
+
+    return this.getOverview();
+  }
+
+  /**
+   * Backwards-compatible boolean wrapper that maps legacy flags onto the 3-way `BrowserEngineMode`.
    */
   public async syncBrowserMcpRegistrations(
     enableDesktopBrowserMcp: boolean,
     enableHeadlessPlaywrightMcp: boolean,
   ): Promise<ProvidersOverview> {
-    this.headlessPlaywrightMcpEnabled = enableHeadlessPlaywrightMcp;
-    const cfg = await this.configStore.update({
-      desktop: {
-        ...this.configStore.get().desktop,
-        enableDesktopBrowserMcp,
-      },
-    });
+    const derivedMode: BrowserEngineMode = enableDesktopBrowserMcp
+      ? "desktop"
+      : enableHeadlessPlaywrightMcp
+        ? "headless"
+        : "native";
+    return this.setBrowserMode(derivedMode);
+  }
 
-    const claudeJsonPath = path.join(this.gatewayEnv.CODER_HOME, ".claude.json");
-    let claudeDoc: Record<string, unknown> = {};
-    try {
-      claudeDoc = JSON.parse(await fs.readFile(claudeJsonPath, "utf8")) as Record<string, unknown>;
-    } catch {
-      claudeDoc = {};
+  private async resolveActiveT3Version(versionOverride?: string | null): Promise<string | null> {
+    if (versionOverride !== undefined) {
+      return versionOverride;
     }
-    const mcpServers =
-      claudeDoc.mcpServers && typeof claudeDoc.mcpServers === "object"
-        ? { ...(claudeDoc.mcpServers as Record<string, unknown>) }
-        : {};
+    try {
+      const linkTarget = await fs.readlink(
+        path.join(this.gatewayEnv.T3CODE_HOME, "runtime", "current"),
+      );
+      const base = path.basename(linkTarget);
+      if (base) return base;
+    } catch {
+      // Symlink may not exist in dev/test environments
+    }
+    const status = await this.supervisor.getStatus().catch(() => null);
+    if (status?.activeVersion) {
+      return status.activeVersion;
+    }
+    return (await this.supervisor.detectInstalledVersion().catch(() => null)) ?? null;
+  }
 
-    if (enableDesktopBrowserMcp && this.gatewayEnv.T3GW_VARIANT === "full") {
+  private async readJsonObject(
+    filePath: string,
+  ): Promise<{ exists: boolean; doc: Record<string, unknown> }> {
+    try {
+      const raw = await fs.readFile(filePath, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { exists: true, doc: parsed as Record<string, unknown> };
+      }
+      return { exists: true, doc: {} };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return { exists: code !== "ENOENT", doc: {} };
+    }
+  }
+
+  private async writeWorkerJsonFile(
+    filePath: string,
+    doc: Record<string, unknown>,
+  ): Promise<void> {
+    const payload = `${JSON.stringify(doc, null, 2)}\n`;
+    if (
+      process.platform === "linux" &&
+      this.gatewayEnv.CODER_USER &&
+      typeof process.getuid === "function" &&
+      process.getuid() === 0
+    ) {
+      await runWorkerCommand({
+        command: process.execPath,
+        args: [
+          "-e",
+          "const fs=require('node:fs'),path=require('node:path'),p=process.argv[1],dir=path.dirname(p),tmp=p+'.tmp.'+process.pid;fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(tmp,process.argv[2],{mode:0o600});fs.chmodSync(tmp,0o600);fs.renameSync(tmp,p);",
+          filePath,
+          payload,
+        ],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        cwd: "/tmp",
+        timeoutMs: 5_000,
+      });
+      return;
+    }
+    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    await writeFileAtomic(filePath, payload, 0o600);
+  }
+
+  private async removeManagedMcpKeys(filePath: string): Promise<void> {
+    const state = await this.readJsonObject(filePath);
+    if (
+      !state.exists ||
+      !state.doc.mcpServers ||
+      typeof state.doc.mcpServers !== "object" ||
+      Array.isArray(state.doc.mcpServers)
+    ) {
+      return;
+    }
+    const mcpServers = { ...(state.doc.mcpServers as Record<string, unknown>) };
+    let changed = false;
+    for (const key of MANAGED_BROWSER_MCP_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(mcpServers, key)) {
+        delete mcpServers[key];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    state.doc.mcpServers = mcpServers;
+    await this.writeWorkerJsonFile(filePath, state.doc).catch(() => undefined);
+  }
+
+  private async applyBrowserMcpConfig(
+    enableDesktopBrowserMcp: boolean,
+    enableHeadlessPlaywrightMcp: boolean,
+    cdpPort: number,
+    versionOverride?: string | null,
+  ): Promise<void> {
+    const activeVersion = await this.resolveActiveT3Version(versionOverride);
+    const useNativeT3Mcp = supportsNativeT3McpServers(activeVersion);
+    const wantDesktopMcp = enableDesktopBrowserMcp && this.gatewayEnv.T3GW_VARIANT === "full";
+    const wantHeadlessMcp = enableHeadlessPlaywrightMcp;
+
+    const settingsJsonPath = path.join(this.gatewayEnv.T3CODE_HOME, "userdata", "settings.json");
+    const claudeJsonPath = path.join(this.gatewayEnv.CODER_HOME, ".claude.json");
+
+    if (useNativeT3Mcp) {
+      const settingsState = await this.readJsonObject(settingsJsonPath);
+      const mcpServers =
+        settingsState.doc.mcpServers &&
+        typeof settingsState.doc.mcpServers === "object" &&
+        !Array.isArray(settingsState.doc.mcpServers)
+          ? { ...(settingsState.doc.mcpServers as Record<string, unknown>) }
+          : {};
+      const hadManagedKey = MANAGED_BROWSER_MCP_KEYS.some((k) =>
+        Object.prototype.hasOwnProperty.call(mcpServers, k),
+      );
+
+      if (wantDesktopMcp) {
+        mcpServers["t3-desktop-browser"] = {
+          enabled: true,
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: ["/opt/t3-gateway/packages/desktop-browser-mcp/dist/index.js"],
+            env: [
+              {
+                name: "T3GW_WAKE_URL",
+                value: `http://127.0.0.1:${this.gatewayEnv.PROXY_PORT}/_t3gw/internal/desktop-wake`,
+                sensitive: false,
+              },
+              {
+                name: "T3GW_WAKE_TOKEN_FILE",
+                value: this.desktopWakeTokenPath,
+                sensitive: false,
+              },
+              {
+                name: "T3GW_CDP_PORT",
+                value: String(cdpPort),
+                sensitive: false,
+              },
+            ],
+          },
+        };
+      } else {
+        delete mcpServers["t3-desktop-browser"];
+      }
+
+      if (wantHeadlessMcp) {
+        mcpServers["playwright-headless"] = {
+          enabled: true,
+          transport: {
+            type: "stdio",
+            command: "npx",
+            args: ["-y", "@playwright/mcp@latest", "--headless", "--isolated", "--no-sandbox"],
+            env: [],
+          },
+        };
+      } else {
+        delete mcpServers["playwright-headless"];
+      }
+
+      if (wantDesktopMcp || wantHeadlessMcp || hadManagedKey) {
+        settingsState.doc.mcpServers = mcpServers;
+        await this.writeWorkerJsonFile(settingsJsonPath, settingsState.doc).catch(() => undefined);
+      }
+
+      await this.removeManagedMcpKeys(claudeJsonPath);
+      return;
+    }
+
+    const claudeState = await this.readJsonObject(claudeJsonPath);
+    const mcpServers =
+      claudeState.doc.mcpServers &&
+      typeof claudeState.doc.mcpServers === "object" &&
+      !Array.isArray(claudeState.doc.mcpServers)
+        ? { ...(claudeState.doc.mcpServers as Record<string, unknown>) }
+        : {};
+    const hadManagedKey = MANAGED_BROWSER_MCP_KEYS.some((k) =>
+      Object.prototype.hasOwnProperty.call(mcpServers, k),
+    );
+
+    if (wantDesktopMcp) {
       mcpServers["t3-desktop-browser"] = {
         command: "node",
         args: ["/opt/t3-gateway/packages/desktop-browser-mcp/dist/index.js"],
         env: {
           T3GW_WAKE_URL: `http://127.0.0.1:${this.gatewayEnv.PROXY_PORT}/_t3gw/internal/desktop-wake`,
           T3GW_WAKE_TOKEN_FILE: this.desktopWakeTokenPath,
-          T3GW_CDP_PORT: String(cfg.desktop.cdpPort),
+          T3GW_CDP_PORT: String(cdpPort),
         },
       };
     } else {
       delete mcpServers["t3-desktop-browser"];
     }
 
-    if (enableHeadlessPlaywrightMcp) {
+    if (wantHeadlessMcp) {
       mcpServers["playwright-headless"] = {
         command: "npx",
         args: ["-y", "@playwright/mcp@latest", "--headless", "--isolated", "--no-sandbox"],
@@ -333,19 +566,22 @@ export class ProviderToolchainService {
       delete mcpServers["playwright-headless"];
     }
 
-    claudeDoc.mcpServers = mcpServers;
-    await writeFileAtomic(claudeJsonPath, `${JSON.stringify(claudeDoc, null, 2)}\n`, 0o600).catch(
-      () => undefined,
-    );
+    if (wantDesktopMcp || wantHeadlessMcp || hadManagedKey) {
+      claudeState.doc.mcpServers = mcpServers;
+      await this.writeWorkerJsonFile(claudeJsonPath, claudeState.doc).catch(() => undefined);
+    }
 
-    return this.getOverview();
+    await this.removeManagedMcpKeys(settingsJsonPath);
   }
 
-  private async probeBinaryVersion(binary: string): Promise<string | null> {
+  private async probeBinaryVersion(
+    binary: string,
+    versionArgs: readonly string[] = ["--version"],
+  ): Promise<string | null> {
     try {
       const res = await runWorkerCommand({
         command: binary,
-        args: ["--version"],
+        args: versionArgs,
         gatewayEnv: this.gatewayEnv,
         workerEnv: this.configStore.get().workerEnv,
         timeoutMs: 4_000,

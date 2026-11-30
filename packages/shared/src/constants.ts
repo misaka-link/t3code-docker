@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.1.0";
+export const SUITE_VERSION = "0.2.0";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -34,6 +34,9 @@ export type ReleaseChannel = (typeof RELEASE_CHANNELS)[number];
 export const IMAGE_VARIANTS = ["full", "headless"] as const;
 export type ImageVariant = (typeof IMAGE_VARIANTS)[number];
 
+export const BROWSER_ENGINE_MODES = ["native", "desktop", "headless"] as const;
+export type BrowserEngineMode = (typeof BROWSER_ENGINE_MODES)[number];
+
 export const CHROMIUM_SUPPORTED_LOCALES = [
   "zh-CN",
   "zh-TW",
@@ -46,6 +49,7 @@ export const CHROMIUM_SUPPORTED_LOCALES = [
   "de",
   "ru",
   "pt-BR",
+  "pl",
 ] as const;
 
 export const DESKTOP_RESOLUTION_PRESETS = [
@@ -121,6 +125,7 @@ export interface MiseToolCatalogItem {
   readonly category: "language" | "forge";
   readonly miseSpec: string;
   readonly binary: string;
+  readonly versionArgs?: readonly string[];
 }
 
 export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
@@ -128,6 +133,27 @@ export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
   { id: "rust", name: "Rust", category: "language", miseSpec: "rust@latest", binary: "rustc" },
   { id: "bun", name: "Bun", category: "language", miseSpec: "bun@latest", binary: "bun" },
   { id: "deno", name: "Deno", category: "language", miseSpec: "deno@latest", binary: "deno" },
-  { id: "glab", name: "GitLab CLI (glab)", category: "forge", miseSpec: "ubi:gitlab.com/gitlab-org/cli[exe=glab]", binary: "glab" },
-  { id: "tea", name: "Gitea CLI (tea)", category: "forge", miseSpec: "tea@latest", binary: "tea" },
+  {
+    id: "glab",
+    name: "GitLab CLI (glab)",
+    category: "forge",
+    miseSpec: "gitlab:gitlab-org/cli@latest",
+    binary: "glab",
+  },
+  {
+    id: "fj",
+    name: "Forgejo CLI (fj)",
+    category: "forge",
+    miseSpec: "forgejo:forgejo-contrib/forgejo-cli@latest",
+    binary: "fj",
+    versionArgs: ["version"],
+  },
+  {
+    id: "gt",
+    name: "Gitea CLI (gt)",
+    category: "forge",
+    miseSpec: "forgejo:gitea/cli[api_url=https://gitea.com/api/v1,rename_exe=gt]@latest",
+    binary: "gt",
+    versionArgs: ["version"],
+  },
 ] as const;

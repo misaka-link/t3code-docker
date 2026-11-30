@@ -16,8 +16,10 @@ import {
   SUITE_VERSION,
   SetupRequestSchema,
   SupervisorActionRequestSchema,
+  UpdateBrowserModeRequestSchema,
   UpdateGatewaySettingsRequestSchema,
   WorkerEnvConfigSchema,
+  resolveEffectiveBrowserMode,
   type GatewayEnv,
 } from "@t3-docker/shared";
 import type { T3AuthBridge } from "../auth-bridge/t3-auth-bridge.js";
@@ -516,8 +518,27 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (!desktopSupervisor.supported) {
       return reply.code(403).send({ ok: false, code: "CAPABILITY_UNAVAILABLE", error: "Desktop not supported in headless variant." });
     }
-    const patch = DesktopConfigSchema.partial().parse(req.body);
-    return desktopSupervisor.updateConfig(patch);
+    const rawPatch = DesktopConfigSchema.partial().parse(req.body);
+    const normalizedPatch =
+      rawPatch.browserMode !== undefined
+        ? (() => {
+            const effectiveMode = resolveEffectiveBrowserMode(
+              rawPatch.browserMode,
+              desktopSupervisor.supported,
+            );
+            return {
+              ...rawPatch,
+              browserMode: effectiveMode,
+              enableDesktopBrowserMcp: effectiveMode === "desktop",
+              enableHeadlessPlaywrightMcp: effectiveMode === "headless",
+            };
+          })()
+        : rawPatch;
+    const status = await desktopSupervisor.updateConfig(normalizedPatch);
+    if (normalizedPatch.browserMode !== undefined || normalizedPatch.cdpPort !== undefined) {
+      await providerService.resyncBrowserMcpForActiveVersion().catch(() => undefined);
+    }
+    return status;
   });
 
   // Providers, Browser MCP & Mise Toolchains
@@ -541,7 +562,10 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
 
   app.post(`${GATEWAY_API_PREFIX}/providers/browser-mcp`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
-    const body = req.body as { desktopBrowserMcp?: boolean; headlessPlaywrightMcp?: boolean };
+    const body = UpdateBrowserModeRequestSchema.parse(req.body ?? {});
+    if (body.mode !== undefined) {
+      return providerService.setBrowserMode(body.mode);
+    }
     return providerService.syncBrowserMcpRegistrations(
       Boolean(body.desktopBrowserMcp),
       Boolean(body.headlessPlaywrightMcp),

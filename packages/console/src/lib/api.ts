@@ -1,6 +1,7 @@
 import {
   GATEWAY_API_PREFIX,
   type BootstrapResponse,
+  type BrowserEngineMode,
   type ClientSyncPushRequest,
   type ClientSyncState,
   type ConnectStatus,
@@ -189,6 +190,12 @@ export const gatewayApi = {
     requestJson<ProvidersOverview>("/providers/env", {
       method: "PUT",
       body: JSON.stringify({ workerEnv, restartServer }),
+    }),
+
+  setBrowserMode: (mode: BrowserEngineMode) =>
+    requestJson<ProvidersOverview>("/providers/browser-mcp", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
     }),
 
   syncBrowserMcp: (desktopBrowserMcp: boolean, headlessPlaywrightMcp: boolean) =>

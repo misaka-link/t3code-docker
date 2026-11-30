@@ -42,6 +42,7 @@ describe("T3AuthBridge Zero-Duplicate Issuance & Browser Locale Sync", () => {
     const env = GatewayEnvSchema.parse({
       T3GW_DATA_DIR: path.join(tmp, "gw"),
       T3CODE_HOME: path.join(tmp, "t3"),
+      CODER_HOME: path.join(tmp, "coder"),
     });
     const store = new ConfigStore(env);
     await store.init();

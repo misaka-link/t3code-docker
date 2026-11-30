@@ -21,13 +21,13 @@ import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
 import { getFreeDiskMb, runWorkerCommand, syncT3CliBinShim } from "../utils/cli-runner.js";
 
-interface GithubReleaseAsset {
+export interface GithubReleaseAsset {
   readonly name: string;
   readonly size: number;
   readonly browser_download_url: string;
 }
 
-interface GithubReleasePayload {
+export interface GithubReleasePayload {
   readonly tag_name: string;
   readonly prerelease: boolean;
   readonly draft: boolean;
@@ -36,8 +36,19 @@ interface GithubReleasePayload {
   readonly assets?: readonly GithubReleaseAsset[];
 }
 
+export interface FilteredReleaseInfo {
+  readonly version: string;
+  readonly tagName: string;
+  readonly channel: ReleaseChannel;
+  readonly publishedAt: string;
+  readonly notesSummary: string;
+  readonly assetName: string;
+  readonly assetSizeMb: number | null;
+}
+
 const RELEASE_CACHE_TTL_MS = 10 * 60_000;
-const VERSION_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?$/;
+const RELEASE_TAG_REGEX = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
+const VERSION_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const MIN_FORWARD_PROGRESS_BYTES = 64 * 1024;
 const MAX_CONSECUTIVE_STALLS = 6;
 const MAX_RESUME_SEGMENTS = 64;
@@ -87,6 +98,48 @@ export function resolveExpectedAssetName(
     return `T3-Code-${version}-${debArch}.deb`;
   }
   return `t3-${version}-linux-${normArch}.tar.gz`;
+}
+
+export function filterAndClassifyRelease(
+  rel: GithubReleasePayload,
+  channel: ReleaseChannel,
+  variant: "full" | "headless",
+  arch: string,
+): FilteredReleaseInfo | null {
+  if (rel.draft) return null;
+
+  const match = RELEASE_TAG_REGEX.exec(rel.tag_name);
+  if (!match?.[1]) return null;
+  const version = match[1];
+  if (version.includes("-preview.")) return null;
+
+  let itemChannel: ReleaseChannel;
+  if (version.includes("-nightly.")) {
+    itemChannel = "nightly";
+  } else if (!rel.prerelease && !version.includes("-")) {
+    itemChannel = "stable";
+  } else {
+    return null;
+  }
+
+  if (itemChannel !== channel) return null;
+
+  const expectedAsset = resolveExpectedAssetName(version, variant, arch);
+  let asset: GithubReleaseAsset | undefined;
+  if (Array.isArray(rel.assets) && rel.assets.length > 0) {
+    asset = rel.assets.find((a) => a.name === expectedAsset);
+    if (!asset) return null;
+  }
+
+  return {
+    version,
+    tagName: rel.tag_name,
+    channel: itemChannel,
+    publishedAt: rel.published_at,
+    notesSummary: (rel.body ?? "").slice(0, 1500),
+    assetName: asset?.name ?? expectedAsset,
+    assetSizeMb: asset ? roundMb(asset.size) : null,
+  };
 }
 
 export function formatTransferError(err: unknown): string {
@@ -453,6 +506,7 @@ export class VersionHubService {
   private switching = false;
   private switchProgress: VersionSwitchProgress | null = null;
   private lastOperationError: string | null = null;
+  private onVersionSwitched: ((version: string | null) => Promise<void>) | null = null;
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
@@ -463,6 +517,10 @@ export class VersionHubService {
   ) {
     this.versionsDir = path.join(gatewayEnv.T3CODE_HOME, "runtime", "versions");
     this.currentLinkPath = path.join(gatewayEnv.T3CODE_HOME, "runtime", "current");
+  }
+
+  public setOnVersionSwitched(handler: (version: string | null) => Promise<void>): void {
+    this.onVersionSwitched = handler;
   }
 
   public async getOverview(forceRefresh = false): Promise<VersionsOverview> {
@@ -477,30 +535,18 @@ export class VersionHubService {
     const remoteReleases: ReleaseItem[] = [];
 
     for (const rel of releases) {
-      if (rel.draft) continue;
-      const version = rel.tag_name.replace(/^v/, "");
-      if (version.includes("-preview.")) continue;
-      const isNightly = version.includes("-nightly.");
-      const itemChannel: ReleaseChannel = isNightly ? "nightly" : "stable";
-      if (itemChannel !== channel) continue;
-
-      const expectedAsset = resolveExpectedAssetName(
-        version,
+      const filtered = filterAndClassifyRelease(
+        rel,
+        channel,
         this.gatewayEnv.T3GW_VARIANT,
         process.arch,
       );
-      const asset = rel.assets?.find((a) => a.name === expectedAsset);
+      if (!filtered) continue;
 
       remoteReleases.push({
-        version,
-        tagName: rel.tag_name,
-        channel: itemChannel,
-        publishedAt: rel.published_at,
-        notesSummary: (rel.body ?? "").slice(0, 1500),
-        assetName: asset?.name ?? expectedAsset,
-        assetSizeMb: asset ? roundMb(asset.size) : null,
-        installed: installedSet.has(version),
-        active: activeVersion === version,
+        ...filtered,
+        installed: installedSet.has(filtered.version),
+        active: activeVersion === filtered.version,
       });
 
       if (remoteReleases.length >= 15) break;
@@ -681,6 +727,7 @@ export class VersionHubService {
           () => undefined,
         );
         this.supervisor.setActiveVersionHint(targetVersion);
+        await this.onVersionSwitched?.(targetVersion).catch(() => undefined);
       },
       true,
     );
@@ -701,6 +748,7 @@ export class VersionHubService {
               () => undefined,
             );
             this.supervisor.setActiveVersionHint(previousVersion);
+            await this.onVersionSwitched?.(previousVersion).catch(() => undefined);
           },
           true,
         );

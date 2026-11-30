@@ -153,6 +153,7 @@ describe("Snapshot Archive Safety & Fastify Unified Gateway Integration", () => 
       T3GW_SNAPSHOTS_DIR: path.join(tmp, "snapshots"),
       T3GW_PROVIDERS_DIR: path.join(tmp, "providers"),
       T3_WORKSPACE: path.join(tmp, "workspace"),
+      CODER_HOME: path.join(tmp, "coder"),
       T3GW_VARIANT: "headless",
     });
 
@@ -204,6 +205,7 @@ describe("Snapshot Archive Safety & Fastify Unified Gateway Integration", () => 
       T3GW_SNAPSHOTS_DIR: path.join(tmp, "snapshots"),
       T3GW_PROVIDERS_DIR: path.join(tmp, "providers"),
       T3_WORKSPACE: path.join(tmp, "workspace"),
+      CODER_HOME: path.join(tmp, "coder"),
       CONSOLE_DIST_DIR: consoleDist,
       T3GW_VARIANT: "headless",
     });

@@ -35,7 +35,7 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.1.0
+ARG SUITE_VERSION=0.2.0
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Core system, compiler toolchain, developer CLIs, T3 ServerBrowser 17 t64 libs & CJK + Color Emoji fonts
@@ -106,6 +106,7 @@ RUN set -eux; \
     sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     sed -i 's/^# *\(zh_TW.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     sed -i 's/^# *\(ja_JP.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(pl_PL.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     locale-gen; \
     # Lock Fontconfig fallback priority: CJK -> Noto Color Emoji -> Symbola (zero tofu / zero monochrome downgrade)
     mkdir -p /etc/fonts; \
@@ -222,7 +223,7 @@ RUN set -eux; \
     find /usr/lib/chromium/locales -mindepth 1 -maxdepth 1 -type f \
       ! -name 'zh-CN.pak' ! -name 'zh-TW.pak' ! -name 'en-US.pak' ! -name 'en-GB.pak' \
       ! -name 'ja.pak' ! -name 'ko.pak' ! -name 'es.pak' ! -name 'fr.pak' \
-      ! -name 'de.pak' ! -name 'ru.pak' ! -name 'pt-BR.pak' -delete 2>/dev/null || true; \
+      ! -name 'de.pak' ! -name 'ru.pak' ! -name 'pt-BR.pak' ! -name 'pl.pak' -delete 2>/dev/null || true; \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # 2. Seed official T3 Code Desktop (.deb) unpacked cleanly for dual WebUI + VNC Desktop use
@@ -230,7 +231,10 @@ RUN set -eux; \
     deb_arch="$([ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo amd64)"; \
     ver="${T3_VERSION}"; \
     if [ -z "${ver}" ]; then \
-      ver="$(curl -fsSL -H 'Accept: application/json' https://github.com/pingdotgg/t3code/releases/latest | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>process.stdout.write(JSON.parse(d).tag_name.replace(/^v/,'')))")"; \
+      ver="$(curl -fsSL -H 'Accept: application/json' https://github.com/pingdotgg/t3code/releases/latest | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const t=JSON.parse(d).tag_name||'';process.stdout.write(/^v\\d+\\.\\d+\\.\\d+$/.test(t)?t.slice(1):'');})")"; \
+    fi; \
+    if [ -z "${ver}" ]; then \
+      ver="$(curl -fsSL -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/pingdotgg/t3code/releases?per_page=30' | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const rel=JSON.parse(d).find(r=>!r.draft&&!r.prerelease&&/^v\\d+\\.\\d+\\.\\d+$/.test(r.tag_name));if(!rel)process.exit(1);process.stdout.write(rel.tag_name.slice(1));})")"; \
     fi; \
     mkdir -p /tmp/t3-deb /opt/t3-seed/slot; \
     deb_file="T3-Code-${ver}-${deb_arch}.deb"; \

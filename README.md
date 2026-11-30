@@ -17,7 +17,7 @@
 - **☁️ 控制台直接管控 `T3 Connect` 开关**：内置无头设备码（Device-Code）可视化绑定弹窗，支持**保留授权免重登随时开/关云中继隧道**、手机端实时进度推送开关与新接入设备审批。
 - **🖥️ 按需休眠 VNC 桌面、双端共生与纯标准浏览器 MCP**：
   - `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后可同时运行 **T3 官方桌面版**（客户端模式直接挂载运行中的 `t3 serve`，WebUI 与桌面实时同步、关桌面不断任务）与**有头 Chromium**（完美闭环 `localhost` OAuth 登录 + 根治 Linux `LANGUAGE` 环境变量压制 `--lang` 问题）；
-  - 提供零注入标准 **`@t3-docker/desktop-browser-mcp`**（AI 调用时自动秒级唤醒桌面，支持人机同屏接管过验证），同时双镜像均完整支持 T3 官方内置无头 `ServerBrowser`。
+  - 内置三选一**浏览器引擎模式切换**（默认使用 T3 原生内置 `preview_*` 流式浏览器零额外开销；可按需切换至写入全局 `userdata/settings.json` 的 **`@t3-docker/desktop-browser-mcp`** 有头桌面懒唤醒模式或独立无头 `@playwright/mcp`）。
 - **🛠️ 100% 满血零阉割多语言研发底座**：`:latest` 与 `:headless`（`:slim`）完全共享编译链（`build-essential`）、`git`/`gh`、`Node 22 LTS`、`Python3 + uv`、**`mise`**、**全彩 `Noto Color Emoji` + 中日韩字体**及无头预览库，原生支持 **`linux/amd64` + `linux/arm64`** 双架构。
 
 ---

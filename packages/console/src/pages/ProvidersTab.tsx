@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Cpu, Download, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
-import type { ProvidersOverview } from "@t3-docker/shared";
+import type { BrowserEngineMode, ProvidersOverview } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
 import { gatewayApi } from "../lib/api";
+import { BrowserModeSelector } from "../components/BrowserModeSelector";
 import { Badge, Button, Input, Switch } from "../components/ui";
 
 export function ProvidersTab(props: { readonly desktopSupported: boolean }) {
@@ -128,38 +129,21 @@ export function ProvidersTab(props: { readonly desktopSupported: boolean }) {
         </p>
       </section>
 
-      {/* 1. Zero-Injection Dual-Track Browser MCP */}
-      <section className="t3-card p-5 space-y-3.5">
-        <h3 className="text-sm font-semibold">{t.providers.browserMcpTitle}</h3>
-        {props.desktopSupported && (
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-xs text-[var(--muted-foreground)] leading-relaxed">
-              {t.providers.desktopMcpLabel}
-            </span>
-            <Switch
-              checked={Boolean(data?.desktopBrowserMcpEnabled)}
-              onChange={(val) =>
-                void gatewayApi
-                  .syncBrowserMcp(val, Boolean(data?.headlessPlaywrightMcpEnabled))
-                  .then(setData)
-              }
-            />
-          </div>
-        )}
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-xs text-[var(--muted-foreground)] leading-relaxed">
-            {t.providers.headlessMcpLabel}
-          </span>
-          <Switch
-            checked={Boolean(data?.headlessPlaywrightMcpEnabled)}
-            onChange={(val) =>
-              void gatewayApi
-                .syncBrowserMcp(Boolean(data?.desktopBrowserMcpEnabled), val)
-                .then(setData)
-            }
-          />
-        </div>
-      </section>
+      {/* 1. AI Browser Engine Mode Switch */}
+      <BrowserModeSelector
+        mode={(data?.browserMode ?? "native") as BrowserEngineMode}
+        desktopSupported={props.desktopSupported}
+        disabled={busyId !== null}
+        onChange={(nextMode) => {
+          setBusyId("browser-mode");
+          setError(null);
+          void gatewayApi
+            .setBrowserMode(nextMode)
+            .then(setData)
+            .catch((err) => setError(err instanceof Error ? err.message : t.common.error))
+            .finally(() => setBusyId(null));
+        }}
+      />
 
       {/* 2. Coding Agent CLIs */}
       <section className="t3-card p-5 space-y-3">
