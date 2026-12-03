@@ -1,0 +1,164 @@
+<div align="center">
+
+# T3 Code Docker
+
+[简体中文](../README.md) · [English](README.en.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Français](README.fr.md) · **Deutsch** · [Русский](README.ru.md) · [Português](README.pt.md)
+
+Produktionsreife Docker-Suite für das offizielle [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
+Web-Admin-Gateway im T3-Stil · Patchfreie Hot-Updates · T3 Connect Steuerung · On-Demand VNC-Desktop mit einem Befehl.
+
+[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](../package.json)
+[![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
+[![Arch](https://img.shields.io/badge/Arch-amd64_%C2%B7_arm64-6B7280?style=flat-square)](#image-varianten)
+[![GHCR](https://img.shields.io/badge/GHCR-t3code--docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)
+
+**[Kernfunktionen](#kernfunktionen)** · **[Image-Varianten](#image-varianten)** · **[Schnellstart](#schnellstart)** · **[Umgebungsvariablen](#umgebungsvariablen)** · **[Erweitertes Deployment](#erweitertes-deployment)** · **[Lokale Entwicklung](#lokale-entwicklung)**
+
+<sub>[Offizielles T3 Code Repo](https://github.com/pingdotgg/t3code) · [Offizielle Releases](https://github.com/pingdotgg/t3code/releases) · [Projekt-Releases](https://github.com/misaka-link/t3code-docker/releases) · [Architektur](../docs/ARCHITECTURE.md)</sub>
+
+</div>
+
+## Kernfunktionen
+
+| | |
+|---|---|
+| **Web-Admin im T3-Stil** | Einzelport (`:3080`) für WebUI (`/`), Admin-Konsole (`/admin`) und VNC (`/vnc`); Pfade im Betrieb änderbar, zweisprachig, Hell-/Dunkel-Theme |
+| **Sicherheits-Gateway & idempotentes Pairing** | Ersteinrichtungs-Assistent (`scrypt` + IP-Rate-Limit); `T3AuthBridge` nutzt native `t3_session_*`-Cookies ohne Session-Duplikate |
+| **Hot-Updates & Auto-Rollback** | `Stable`/`Nightly`-Kanäle, `SHA256SUMS`/`SHA-512`-Prüfung, Range-Resume-Download, Pre-Switch-Snapshot und automatischer Rollback bei Probe-Fehler |
+| **T3 Connect Steuerung** | Device-Code-Dialog, Tunnel-Schalter ohne Neuanmeldung, Erreichbarkeits-/Protokoll-Diagnose (`QUIC`/`HTTP2`), Live Activities & Gerätefreigabe |
+| **On-Demand VNC-Desktop** | `:latest` ruht bei **0 MB RAM**; startet bei Bedarf T3 Desktop am laufenden Server plus Chromium für `localhost`-OAuth |
+| **Volle Dev-Basis & optionaler Root-Modus** | Vollständige Toolchain (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, CJK/Emoji-Fonts); Dual-UID-Isolation standardmäßig und [Root-Orchestrierung](#root-berechtigte-container-orchestrierung) optional |
+| **Sichere Snapshots** | Konsistente SQLite-Backups (ohne Sprachmodelle, Worktrees und Provider-Binärcaches), Zip-Slip-Schutz und gesperrte Wiederherstellung |
+
+---
+
+## Image-Varianten
+
+| | **Volle Desktop-Version** | **Headless** |
+|---|:---:|:---:|
+| **Tag** | **`:latest`** | **`:headless`** (Alias `:slim`) |
+| **Basis** | `node:22-trixie-slim` | `node:22-trixie-slim` |
+| **Volle Toolchain + Emoji/CJK + Headless-Preview** | ✅ | ✅ |
+| **VNC-Desktop (`/vnc`) + Chromium + T3 Desktop** | ✅ (0 MB im Ruhezustand) | — |
+| **Architekturen** | `amd64` + `arm64` | `amd64` + `arm64` |
+
+---
+
+## Schnellstart
+
+> [!TIP]
+> Bleibt `AUTH_TOKEN` leer, erscheint beim ersten Aufruf automatisch der Assistent zum Festlegen des Passworts.
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # :headless ohne GUI
+    container_name: t3code
+    hostname: t3code
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "Europe/Berlin"
+      PUID: "1000"
+      PGID: "1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+---
+
+## Umgebungsvariablen
+
+| Variable | Standard | Beschreibung |
+|---|---|---|
+| `PROXY_PORT` / `PROXY_HOST` | `3080` / `0.0.0.0` | Einheitlicher Listen-Port und Bind-Adresse |
+| `AUTH_TOKEN` | *(leer)* | Initiales Passwort (leer = Setup-Assistent) |
+| `ADMIN_PATH` / `VNC_PATH` | `/admin` / `/vnc` | Pfade für Admin-Konsole und VNC |
+| `ENVIRONMENT_LABEL` | `T3 Code Docker` | Anzeigename der Instanz |
+| `PUID` / `PGID` | `1000` / `1000` | Worker-UID/GID (`0`/`0` für Root-Modus) |
+| `TRUST_PROXY` / `PUBLIC_URL` | `0` / *(leer)* | Einstellungen hinter Reverse Proxy |
+| `ALLOW_PUBLIC_WEBHOOKS` | *(leer, aus)* | Leer = Steuerung über Admin-UI; `1` leitet `/api/hooks/:hookId/:token` durch |
+| `ALLOW_GUEST_SHARING` | *(leer, aus)* | Leer = Steuerung über Admin-UI; `1` leitet `/api/guest/*`, `/guest/*` und `/share/*` durch |
+| `DISABLE_TELEMETRY` | `true` *(Telemetrie standardmäßig aus)* | Standardmäßig deaktiviert; `0` zum Aktivieren, `1` zum Erzwingen |
+
+Vollständige Vorlage: [`.env.example`](../.env.example).
+
+---
+
+## Erweitertes Deployment
+
+### Root-berechtigte Container-Orchestrierung
+
+#### Modus A: Standard-Root-Modus (Empfohlen)
+
+Setze `user: "0:0"`, `PUID: "0"`, `PGID: "0"` und entferne `security_opt`, `cap_drop` und `cap_add`:
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "Europe/Berlin"
+      PUID: "0"
+      PGID: "0"
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+#### Modus B: Privilegierter Root-Modus (`privileged: true`)
+
+Füge `privileged: true` (oder gezieltes `cap_add` wie `NET_ADMIN`/`SYS_ADMIN`) nur bei Bedarf an Host-Kernel-Rechten hinzu.
+
+> [!WARNING]
+> **Hinweise zum Root-Modus**:
+> 1. Die `0700`-Isolation von `/data/gateway` und `/data/snapshots` gegenüber KI-Agenten entfällt.
+> 2. Neue Dateien in `./workspace` und `./data/*` gehören auf dem Host `root:root`.
+> 3. Claude Code lehnt `--dangerously-skip-permissions` unter UID `0` ab.
+
+---
+
+## Lokale Entwicklung
+
+```bash
+pnpm install && pnpm build && pnpm typecheck && pnpm test
+```
+
+Siehe **[Architekturspezifikation (`docs/ARCHITECTURE.md`)](../docs/ARCHITECTURE.md)** · Dank an [pingdotgg/t3code](https://github.com/pingdotgg/t3code) und [misaka-link/deepseek-harness-docker](https://github.com/misaka-link/deepseek-harness-docker).

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  Activity,
   AlertCircle,
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import type {
   ClientSyncState,
+  ConnectReachability,
   ConnectStatus,
   GatewayPersistedConfig,
   SupportedLocale,
@@ -48,6 +50,11 @@ export function ConnectAccessTab(props: {
   const { t, locale, setLocale } = useUiPreferences();
   const [connect, setConnect] = useState<ConnectStatus | null>(null);
   const [togglingConnect, setTogglingConnect] = useState(false);
+  const [togglingTarget, setTogglingTarget] = useState<boolean | null>(null);
+  const [reachability, setReachability] = useState<ConnectReachability | null>(null);
+  const [checkingReachability, setCheckingReachability] = useState(false);
+  const [connectBusyKey, setConnectBusyKey] = useState<string | null>(null);
+  const reachabilityReqIdRef = useRef(0);
   const [syncState, setSyncState] = useState<ClientSyncState | null>(null);
   const [syncBusy, setSyncBusy] = useState<"pull" | "push" | null>(null);
   const [justSynced, setJustSynced] = useState<"pull" | "push" | null>(null);
@@ -68,6 +75,8 @@ export function ConnectAccessTab(props: {
   const [vncPath, setVncPath] = useState("/vnc");
   const [publicUrl, setPublicUrl] = useState("");
   const [trustProxy, setTrustProxy] = useState(false);
+  const [allowPublicWebhooks, setAllowPublicWebhooks] = useState(false);
+  const [allowGuestSharing, setAllowGuestSharing] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [revokeAll, setRevokeAll] = useState(true);
 
@@ -79,6 +88,7 @@ export function ConnectAccessTab(props: {
         gatewayApi.getSyncState(),
       ]);
       setConnect(c);
+      setReachability(c.linked ? (c.reachability ?? null) : null);
       setSessions(acc.sessions);
       setSyncState(sync);
       applySettingsForm(acc.settings);
@@ -94,6 +104,8 @@ export function ConnectAccessTab(props: {
     setVncPath(cfg.vncPath);
     setPublicUrl(cfg.publicUrl);
     setTrustProxy(cfg.trustProxy);
+    setAllowPublicWebhooks(cfg.allowPublicWebhooks);
+    setAllowGuestSharing(cfg.allowGuestSharing);
   };
 
   useEffect(() => {
@@ -115,6 +127,7 @@ export function ConnectAccessTab(props: {
         .getConnectStatus()
         .then((next) => {
           setConnect(next);
+          setReachability(next.linked ? (next.reachability ?? null) : null);
           if (next.deviceAuth?.error && next.state !== "authorizing") {
             setError(next.deviceAuth.error);
           }
@@ -125,17 +138,37 @@ export function ConnectAccessTab(props: {
   }, [connect?.state]);
 
   const copyText = async (key: string, val: string) => {
-    await navigator.clipboard.writeText(val);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1500);
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(val);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = val;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    }
   };
 
   const handleToggleConnect = async (enabled: boolean) => {
     setError(null);
+    reachabilityReqIdRef.current += 1;
+    setReachability(null);
     setTogglingConnect(true);
+    setTogglingTarget(enabled);
     try {
       const next = await gatewayApi.toggleConnect(enabled, true);
       setConnect(next);
+      setReachability(next.linked ? (next.reachability ?? null) : null);
       if (next.deviceAuth?.error && next.state === "off") {
         setError(next.deviceAuth.error);
       }
@@ -143,6 +176,84 @@ export function ConnectAccessTab(props: {
       setError(err instanceof Error ? err.message : t.common.error);
     } finally {
       setTogglingConnect(false);
+      setTogglingTarget(null);
+    }
+  };
+
+  const handleCheckReachability = async () => {
+    setError(null);
+    const reqId = ++reachabilityReqIdRef.current;
+    setCheckingReachability(true);
+    try {
+      const res = await gatewayApi.checkConnectReachability();
+      if (reachabilityReqIdRef.current === reqId) {
+        setReachability(res);
+      }
+    } catch (err) {
+      if (reachabilityReqIdRef.current === reqId) {
+        setError(err instanceof Error ? err.message : t.common.error);
+      }
+    } finally {
+      if (reachabilityReqIdRef.current === reqId) {
+        setCheckingReachability(false);
+      }
+    }
+  };
+
+  const handleUpdateConnectPrefs = async (prefs: {
+    publishAgentActivity?: boolean;
+    holdWebhooksWhileOffline?: boolean;
+  }) => {
+    setError(null);
+    setConnectBusyKey("prefs");
+    try {
+      const next = await gatewayApi.updateConnectPreferences(prefs);
+      setConnect(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      setConnectBusyKey(null);
+    }
+  };
+
+  const handleManageConnectDevice = async (code: string, action: "approve" | "revoke") => {
+    setError(null);
+    setConnectBusyKey(`dev:${code}`);
+    try {
+      const next = await gatewayApi.manageConnectDevice(code, action);
+      setConnect(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      setConnectBusyKey(null);
+    }
+  };
+
+  const handleLogoutConnect = async () => {
+    setError(null);
+    reachabilityReqIdRef.current += 1;
+    setReachability(null);
+    setConnectBusyKey("logout");
+    try {
+      const next = await gatewayApi.logoutConnect();
+      setConnect(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      setConnectBusyKey(null);
+    }
+  };
+
+  const handleRevokeSession = async (id: string) => {
+    setError(null);
+    setConnectBusyKey(`session:${id}`);
+    try {
+      await gatewayApi.revokeSession(id);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      setConnectBusyKey(null);
     }
   };
 
@@ -299,6 +410,8 @@ export function ConnectAccessTab(props: {
         vncPath,
         publicUrl,
         trustProxy,
+        allowPublicWebhooks,
+        allowGuestSharing,
         ...(newPassword ? { newPassword } : {}),
         revokeAllSessions: Boolean(newPassword && revokeAll),
       });
@@ -368,7 +481,9 @@ export function ConnectAccessTab(props: {
           </div>
         </div>
 
-        {(connect?.state === "authorizing" || togglingConnect) && !connect?.deviceAuth?.userCode && (
+        {(connect?.state === "authorizing" ||
+          (togglingConnect && togglingTarget === true && !connect?.authenticated)) &&
+          !connect?.deviceAuth?.userCode && (
           <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3.5 flex items-center gap-2.5 text-xs text-blue-300">
             <Loader2 className="h-4 w-4 animate-spin shrink-0 text-blue-400" />
             <span>{t.connect.preparingRelayClient}</span>
@@ -423,13 +538,67 @@ export function ConnectAccessTab(props: {
 
         {connect?.linked && (
           <div className="space-y-3 pt-2 border-t border-[var(--border)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {connect.publicHostname && (
+                  <span className="text-[11px] text-[var(--muted-foreground)]">
+                    {t.connect.reachabilityHost}:{" "}
+                    <code className="font-mono text-[var(--foreground)]">
+                      {connect.publicHostname}
+                    </code>
+                  </span>
+                )}
+                {reachability && reachability.status === "reachable" && (
+                  <Badge tone="success">
+                    {t.connect.reachabilityReachable}
+                    {reachability.protocol ? ` · ${reachability.protocol.toUpperCase()}` : ""}
+                    {reachability.readyConnections !== null
+                      ? ` · ${reachability.readyConnections} ${t.connect.reachabilityConns}`
+                      : ""}
+                  </Badge>
+                )}
+                {reachability && reachability.status === "unreachable" && (
+                  <Badge tone="warning">{t.connect.reachabilityUnreachable}</Badge>
+                )}
+              </div>
+              <Button
+                size="sm"
+                disabled={checkingReachability || togglingConnect || connectBusyKey !== null}
+                onClick={() => void handleCheckReachability()}
+              >
+                {checkingReachability ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {checkingReachability
+                    ? t.connect.checkingReachabilityBtn
+                    : t.connect.checkReachabilityBtn}
+                </span>
+              </Button>
+            </div>
+
+            {reachability && reachability.status === "unreachable" && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-1 text-xs">
+                <div className="font-medium text-amber-400">{reachability.reason}</div>
+                {reachability.hint && (
+                  <div className="text-[11px] text-[var(--muted-foreground)]">
+                    {reachability.hint}
+                  </div>
+                )}
+                {reachability.fix && (
+                  <div className="text-[11px] text-[var(--foreground)]/80">{reachability.fix}</div>
+                )}
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-4">
               <span className="text-xs">{t.connect.publishActivity}</span>
               <Switch
                 checked={connect.publishAgentActivity}
-                onChange={(val) =>
-                  void gatewayApi.updateConnectPreferences({ publishAgentActivity: val }).then(setConnect)
-                }
+                disabled={togglingConnect || connectBusyKey !== null}
+                onChange={(val) => void handleUpdateConnectPrefs({ publishAgentActivity: val })}
               />
             </div>
             {connect.holdWebhooksWhileOffline !== null && (
@@ -437,10 +606,9 @@ export function ConnectAccessTab(props: {
                 <span className="text-xs">{t.connect.holdWebhooks}</span>
                 <Switch
                   checked={Boolean(connect.holdWebhooksWhileOffline)}
+                  disabled={togglingConnect || connectBusyKey !== null}
                   onChange={(val) =>
-                    void gatewayApi
-                      .updateConnectPreferences({ holdWebhooksWhileOffline: val })
-                      .then(setConnect)
+                    void handleUpdateConnectPrefs({ holdWebhooksWhileOffline: val })
                   }
                 />
               </div>
@@ -462,7 +630,8 @@ export function ConnectAccessTab(props: {
                     <Button
                       size="sm"
                       variant="primary"
-                      onClick={() => void gatewayApi.manageConnectDevice(dev.code!, "approve").then(setConnect)}
+                      disabled={connectBusyKey !== null}
+                      onClick={() => void handleManageConnectDevice(dev.code!, "approve")}
                     >
                       {t.connect.approveBtn}
                     </Button>
@@ -470,9 +639,8 @@ export function ConnectAccessTab(props: {
                   <Button
                     size="sm"
                     variant="danger"
-                    onClick={() =>
-                      void gatewayApi.manageConnectDevice(dev.code ?? dev.id, "revoke").then(setConnect)
-                    }
+                    disabled={connectBusyKey !== null}
+                    onClick={() => void handleManageConnectDevice(dev.code ?? dev.id, "revoke")}
                   >
                     {t.connect.revokeBtn}
                   </Button>
@@ -487,7 +655,8 @@ export function ConnectAccessTab(props: {
             <Button
               size="sm"
               variant="danger"
-              onClick={() => void gatewayApi.logoutConnect().then(setConnect)}
+              disabled={togglingConnect || connectBusyKey !== null}
+              onClick={() => void handleLogoutConnect()}
             >
               <LogOut className="h-3.5 w-3.5" />
               {t.connect.logoutConnectBtn}
@@ -684,9 +853,8 @@ export function ConnectAccessTab(props: {
                   <Button
                     size="sm"
                     variant="danger"
-                    onClick={() =>
-                      void gatewayApi.revokeSession(s.id).then(() => loadAll())
-                    }
+                    disabled={connectBusyKey !== null}
+                    onClick={() => void handleRevokeSession(s.id)}
                   >
                     <Trash2 className="h-3 w-3" />
                   </Button>
@@ -756,6 +924,16 @@ export function ConnectAccessTab(props: {
         <div className="flex items-center justify-between gap-4 pt-1">
           <span className="text-xs">{t.connect.trustProxyLabel}</span>
           <Switch checked={trustProxy} onChange={setTrustProxy} />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <span className="text-xs">{t.connect.allowPublicWebhooksLabel}</span>
+          <Switch checked={allowPublicWebhooks} onChange={setAllowPublicWebhooks} />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <span className="text-xs">{t.connect.allowGuestSharingLabel}</span>
+          <Switch checked={allowGuestSharing} onChange={setAllowGuestSharing} />
         </div>
 
         {newPassword.length > 0 && (

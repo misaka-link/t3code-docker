@@ -1,74 +1,123 @@
-# T3 Code Docker (`t3code-docker`)
+<div align="center">
 
-[![CI & Multi-Arch Docker Build](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml/badge.svg)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
-[![GHCR Package](https://img.shields.io/badge/GHCR-ghcr.io%2Fmisaka--link%2Ft3code--docker-2496ED?logo=docker&logoColor=white)](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)
+# T3 Code Docker
 
-专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的**生产级容器化套件与 1:1 官方同源风格 Web 安全网关**。
+**简体中文** · [English](i18n/README.en.md) · [日本語](i18n/README.ja.md) · [Español](i18n/README.es.md) · [Français](i18n/README.fr.md) · [Deutsch](i18n/README.de.md) · [Русский](i18n/README.ru.md) · [Português](i18n/README.pt.md)
 
-全仓采用 **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CSS v4** 构建，坚持**零侵入官方原版产物（Zero Monkey-Patching）**、**双镜像满血研发底座零阉割**与**内核级双 UID 安全隔离**。
+专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的开箱即用容器化套件<br>
+1:1 同源 Web Admin 安全网关 · 官方原版零补丁热更新 · T3 Connect 管控 · 按需休眠 VNC 桌面，一条命令启动。
+
+[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](package.json)
+[![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
+[![Arch](https://img.shields.io/badge/Arch-amd64_%C2%B7_arm64-6B7280?style=flat-square)](#镜像选型)
+[![GHCR](https://img.shields.io/badge/GHCR-t3code--docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)
+
+全仓 **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CSS v4** 构建 ｜ 零侵入官方原版产物（Zero Monkey-Patching）
+
+**[核心能力](#核心能力)** · **[镜像选型](#镜像选型)** · **[快速启动](#快速启动)** · **[环境变量](#环境变量)** · **[进阶部署](#进阶部署)** · **[本地开发](#本地开发)**
+
+<sub>[官方 T3 Code 仓库](https://github.com/pingdotgg/t3code) · [官方 Releases](https://github.com/pingdotgg/t3code/releases) · [本项目 Releases](https://github.com/misaka-link/t3code-docker/releases) · [系统架构设计书](docs/ARCHITECTURE.md)</sub>
+
+</div>
+
+## 核心能力
+
+| | |
+|---|---|
+| **1:1 同源 Web Admin** | 复刻 T3 Code 官方视觉规范；单端口（默认 `:3080`）统一承载 WebUI（`/`）、管理控制台（`/admin`）与虚拟桌面（`/vnc`），支持免重启热修改路径、编译期强类型中英双语（默认 `zh-CN`）及深浅色主题 |
+| **安全门禁与零重复签发** | 首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 基于原生 `t3_session_*` 检测与 Singleflight 互斥锁，实现输一次网关口令直进 WebUI 且绝不堆积重复会话 |
+| **原版热更新与自动回滚** | 支持 `Stable` / `Nightly` 双通道在线检测、校验官方 `SHA256SUMS` / `SHA-512`、断点续传下载、升级前自动快照与多版本秒切；新版 30s 健康探针失败自动回滚上一版本 |
+| **T3 Connect 可视化管控** | 内置无头设备码（Device-Code）绑定弹窗，支持保留授权免重登随时开/关云中继隧道、隧道连通性/传输协议（QUIC/HTTP2）诊断、手机端实时进度推送开关与新接入设备审批 |
+| **按需休眠 VNC 桌面** | `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后支持 T3 官方桌面版客户端模式挂载运行中的 `t3 serve`（双端实时同步、关桌面不断任务）与有头 Chromium（闭环 `localhost` OAuth 登录） |
+| **三选一浏览器引擎** | 默认使用 T3 原生内置无头 `preview_*` 流式浏览器零额外开销；可按需切换至 `@t3-docker/desktop-browser-mcp`（有头桌面懒唤醒）或独立无头 `@playwright/mcp` |
+| **满血底座与双模式权限** | 双镜像共享完整编译链（`build-essential`、`git`/`gh`、`Node 22`、`Python3 + uv`、`mise`、`1Password CLI (op)`、全彩 `Noto Color Emoji` 与中日韩字体）；默认双 UID 安全隔离，亦支持 [Root 权限编排启动](#root-权限启动容器编排) |
+| **安全快照与配置同步** | 支持 SQLite 在线一致性快照（配置级 / 全量级，自动排除语音模型/worktree/托管二进制缓存）、Zip-Slip 归档校验、停服原子还原，以及 Desktop 与 Web 环境配置同步 |
 
 ---
 
-## ✨ 核心亮点
+## 镜像选型
 
-- **🎨 1:1 复刻 T3 官方 WebUI 质感（默认简体中文）**：单端口（默认 `:3080`）统一承载 T3 Code 官方 WebUI（`/`）、管理控制台（默认 `/admin`，支持免重启热自定义）与按需虚拟桌面（默认 `/vnc`，支持热自定义）；内置编译期强类型中英双语切换与深浅色主题。
-- **🔐 前置安全门禁与「零重复签发」无感桥接**：首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 通过原生 `t3_session_*` Cookie 检测、Singleflight 并发互斥锁与持久化桌面会话对账，实现**输一次网关密码直进 WebUI 且绝不堆积重复会话**。
-- **🔄 官方原版零补丁热更新与自动回滚**：支持 `Stable` / `Nightly` 双通道在线检测、校验官方 `SHA256SUMS` / `latest-linux*.yml (SHA-512)`、升级前自动快照、多版本缓存秒级切换；新版若未通过 30s 健康探针自动回滚上一正常版本。
-- **☁️ 控制台直接管控 `T3 Connect` 开关**：内置无头设备码（Device-Code）可视化绑定弹窗，支持**保留授权免重登随时开/关云中继隧道**、手机端实时进度推送开关与新接入设备审批。
-- **🖥️ 按需休眠 VNC 桌面、双端共生与纯标准浏览器 MCP**：
-  - `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后可同时运行 **T3 官方桌面版**（客户端模式直接挂载运行中的 `t3 serve`，WebUI 与桌面实时同步、关桌面不断任务）与**有头 Chromium**（完美闭环 `localhost` OAuth 登录 + 根治 Linux `LANGUAGE` 环境变量压制 `--lang` 问题）；
-  - 内置三选一**浏览器引擎模式切换**（默认使用 T3 原生内置 `preview_*` 流式浏览器零额外开销；可按需切换至写入全局 `userdata/settings.json` 的 **`@t3-docker/desktop-browser-mcp`** 有头桌面懒唤醒模式或独立无头 `@playwright/mcp`）。
-- **🛠️ 100% 满血零阉割多语言研发底座**：`:latest` 与 `:headless`（`:slim`）完全共享编译链（`build-essential`）、`git`/`gh`、`Node 22 LTS`、`Python3 + uv`、**`mise`**、**全彩 `Noto Color Emoji` + 中日韩字体**及无头预览库，原生支持 **`linux/amd64` + `linux/arm64`** 双架构。
+两款镜像由 GitHub Actions 原生 `linux/amd64` + `linux/arm64` 双架构自动构建，共享 **100% 一致的满血研发与编译底座**，唯一差异仅为是否搭载按需虚拟桌面与有头 GUI 组件：
 
----
+| | **完整桌面版** | **无桌面版** |
+|---|:---:|:---:|
+| **镜像标签** | **`:latest`** | **`:headless`**（别名 `:slim`） |
+| **定位** | 默认推荐 · 含按需桌面与有头浏览器 | 纯 Web / 低资源主机 · 物理剥离 GUI |
+| **基础底座** | `node:22-trixie-slim` | `node:22-trixie-slim` |
+| **研发编译链（`gcc`/`git`/`gh`/`Node`/`uv`/`mise`/`rg`/`ffmpeg`）** | ✅ 100% 满血 | ✅ 100% 满血 |
+| **全彩 Emoji（`Noto Color Emoji`）与中日韩字体** | ✅ 100% 满血 | ✅ 100% 满血 |
+| **T3 内置无头流式浏览器（`preview_*` / `html_render`）** | ✅ | ✅ |
+| **网关控制台 · 版本热更新 · T3 Connect · Providers · 快照** | ✅ | ✅ |
+| **按需休眠 VNC 桌面（`/vnc`）+ 有头 Chromium + T3 桌面版** | ✅（默认休眠 0 内存） | —（后台自动隐藏桌面页） |
+| **支持架构** | `amd64` + `arm64` | `amd64` + `arm64` |
 
-## 📦 官方 GitHub Actions 编译镜像地址与变体对比
+> **怎么选**：日常主力或需要容器内有头浏览器完成 OAuth 登录选 `:latest`（桌面默认休眠不占内存）；仅使用 WebUI 与无头预览、希望更小镜像体积选 `:headless`（或 `:slim`）。
 
-镜像由 GitHub Actions 原生 `amd64` + `arm64` 双架构自动编译并公开发布于 **[GitHub Container Registry (`t3code-docker`)](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)**：
+<details>
+<summary><b>标签规范</b>：浮动标签、版本锁定标签与拉取命令</summary>
+
+<br>
+
+镜像仓库：`ghcr.io/misaka-link/t3code-docker`（[查看 GHCR 包主页](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)）。
+
+| 变体 | 浮动标签 | 版本锁定标签 | 别名 | 架构 |
+|---|---|---|---|---|
+| 完整桌面版 | `:latest` | `:0.2.1` · `:v0.2.1` | — | `linux/amd64` · `linux/arm64` |
+| 无桌面版 | `:headless` | `:0.2.1-headless` · `:v0.2.1-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
-# 默认完整版（满血研发环境 + 按需休眠 VNC 桌面 + 有头 Chromium + T3 桌面版）
+# 完整桌面版（默认）
 docker pull ghcr.io/misaka-link/t3code-docker:latest
 
-# 无桌面版（100% 同款满血研发环境，物理移除 VNC / GUI 组件；亦可使用 :slim 别名）
+# 无桌面满血研发版（亦可使用 :slim）
 docker pull ghcr.io/misaka-link/t3code-docker:headless
 ```
 
-两款镜像共享 **100% 一致的满血研发与编译底座**，唯一差异仅为是否搭载虚拟桌面与有头 GUI 软件：
-
-| 维度 | `ghcr.io/misaka-link/t3code-docker:latest`（默认完整版） | `ghcr.io/misaka-link/t3code-docker:headless`（别名 `:slim`） |
-| :--- | :---: | :---: |
-| **镜像主页** | [查看 GHCR 镜像包](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker) | [查看 GHCR 镜像包](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker) |
-| **研发编译链 (`gcc`/`git`/`gh`/`Node`/`uv`/`mise`/`rg`/`ffmpeg`)** | **100% 满血 ✅** | **100% 满血 ✅** |
-| **全彩 Emoji (`Noto Color Emoji`) 与中日韩字体** | **100% 满血 ✅** | **100% 满血 ✅** |
-| **T3 官方内置无头流式浏览器 (`preview_*` / `html_render`)** | **支持 ✅** | **支持 ✅** |
-| **网关后台、版本热更新、T3 Connect、Providers 管理、快照还原** | **支持 ✅** | **支持 ✅** |
-| **按需休眠 VNC 虚拟桌面 (`/vnc`) + 有头 Chromium + T3 桌面版** | **内置 ✅ (默认休眠 0 内存)** | **物理剥离 ❌ (后台自动隐藏桌面页)** |
-| **支持架构** | `linux/amd64` + `linux/arm64` | `linux/amd64` + `linux/arm64` |
+</details>
 
 ---
 
-## 🚀 快速启动
+## 快速启动
 
-### 方式一：单文件 Docker Compose（推荐）
+> [!TIP]
+> 留空 `AUTH_TOKEN` 时，首次访问任意页面会自动进入初始化设密向导（口令以 `scrypt` 哈希持久化至 `/data/gateway`）；也可通过环境变量 `AUTH_TOKEN="<强口令>"` 直接预设初始口令。
 
-保存为 `docker-compose.yml` 后执行 `docker compose up -d` 即可启动（无需 `.env`）：
+### 方式一：`docker compose`（推荐）
+
+#### 单文件快速部署（默认安全隔离模式，无需 `.env`）
+
+保存为 `docker-compose.yml` 后执行 `docker compose up -d`：
 
 ```yaml
 services:
   t3code:
     image: ghcr.io/misaka-link/t3code-docker:latest # 无桌面版改为 :headless
     container_name: t3code
+    hostname: t3code
     restart: unless-stopped
     init: true
     shm_size: "1gb"
     stop_grace_period: 45s
+    pids_limit: 4096
     ports:
       - "3080:3080"
     environment:
       TZ: "Asia/Shanghai"
       PUID: "1000"
       PGID: "1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
     volumes:
       - ./data/gateway:/data/gateway
       - ./data/t3:/data/t3
@@ -78,18 +127,22 @@ services:
       - ./workspace:/workspace
 ```
 
+> 如需容器内以 **Root 权限** 启动（例如直接在终端执行 `apt` 装包、免宿主机权限冲突），请跳转至 **[进阶部署 · Root 权限启动容器编排](#root-权限启动容器编排)**。
+
 <details>
-<summary>📋 展开全参数版 <code>docker-compose.yml</code>（免 <code>.env</code>，列出全部可调项）</summary>
+<summary><b>展开全参数版 <code>docker-compose.yml</code></b>（免 <code>.env</code>，列出全部可调项）</summary>
 
 ```yaml
 services:
   t3code:
     image: ghcr.io/misaka-link/t3code-docker:latest # 无桌面版改为 :headless
     container_name: t3code
+    hostname: t3code
     restart: unless-stopped
     init: true
     shm_size: "1gb"
     stop_grace_period: 45s
+    pids_limit: 4096
     ports:
       - "3080:3080"
     environment:
@@ -98,10 +151,11 @@ services:
       SESSION_SECRET: ""                  # 留空自动生成随机签名密钥并持久化
       ADMIN_PATH: "/admin"                # 管理后台路径（登录后可免重启热改）
       VNC_PATH: "/vnc"                    # 虚拟桌面路径（登录后可免重启热改）
+      ENVIRONMENT_LABEL: "T3 Code Docker" # 实例显示名称
       DEFAULT_LOCALE: "zh-CN"             # 默认语言: zh-CN | en-US
       RELEASE_CHANNEL: "stable"           # 更新通道: stable | nightly
-      PUID: "1000"                        # coder 用户 UID
-      PGID: "1000"                        # coder 用户 GID
+      PUID: "1000"                        # 工作用户 coder 的 UID（设为 0 可切换 Root 身份）
+      PGID: "1000"                        # 工作用户 coder 的 GID（设为 0 可切换 Root 身份）
       TZ: "Asia/Shanghai"
       T3_PREINSTALL: "core"               # 预装 Agent CLI: core | all | none
       DESKTOP_WIDTH: "1920"               # VNC 默认宽（仅 :latest）
@@ -109,14 +163,24 @@ services:
       DESKTOP_IDLE_MINUTES: "30"          # VNC 空闲自动休眠分钟数（0 禁用）
       TRUST_PROXY: "0"                    # 反代后方设为 "1"
       PUBLIC_URL: ""                      # 公网访问地址，如 https://t3.example.com
+      ALLOW_PUBLIC_WEBHOOKS: ""           # 留空由后台开关控制；设为 "1" 强制放行 /api/hooks/*
+      ALLOW_GUEST_SHARING: ""             # 留空由后台开关控制；设为 "1" 强制放行 /api/guest/* 等访客分享
+      DISABLE_TELEMETRY: ""               # 默认已关闭遥测；留空由后台控制，设为 "0" 可开启
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       ALL_PROXY: ""
       NO_PROXY: "localhost,127.0.0.1,::1"
     security_opt:
       - no-new-privileges:true
-    cap_drop: [ALL]
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
     volumes:
       - ./data/gateway:/data/gateway      # 网关凭据与配置 (0700 隔离)
       - ./data/t3:/data/t3                # T3 数据与多版本缓存
@@ -124,11 +188,23 @@ services:
       - ./data/home:/home/coder           # Agent 登录态 (~/.claude, ~/.codex 等)
       - ./data/snapshots:/data/snapshots  # 快照归档目录
       - ./workspace:/workspace            # 代码研发工作区
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
 ```
 
 </details>
 
-### 方式二：克隆仓库部署
+#### 克隆仓库部署
+
+仓库根目录提供两套编排文件：
+
+| 编排文件 | 对应变体 |
+|---|---|
+| [`docker-compose.yml`](docker-compose.yml) | 完整桌面版 `:latest` |
+| [`docker-compose.headless.yml`](docker-compose.headless.yml) | 无桌面满血研发版 `:headless` |
 
 ```bash
 git clone https://github.com/misaka-link/t3code-docker.git
@@ -142,16 +218,22 @@ docker compose up -d
 docker compose -f docker-compose.headless.yml up -d
 ```
 
-### 方式三：单行 `docker run`
+### 方式二：`docker run`
+
+**完整桌面版**（`:latest`）
 
 ```bash
 docker run -d \
   --name t3code \
+  --hostname t3code \
   --restart unless-stopped \
   --init \
   --shm-size 1gb \
   --stop-timeout 45 \
   -p 3080:3080 \
+  -e TZ=Asia/Shanghai \
+  -e PUID=1000 \
+  -e PGID=1000 \
   -v "$PWD/data/gateway:/data/gateway" \
   -v "$PWD/data/t3:/data/t3" \
   -v "$PWD/data/providers:/data/providers" \
@@ -161,38 +243,219 @@ docker run -d \
   ghcr.io/misaka-link/t3code-docker:latest
 ```
 
-启动后浏览器访问：
-- **T3 Code 工作区**：`http://<服务器IP>:3080/`（首次打开自动引导初始化设置访问口令）
-- **网关管理控制台**：`http://<服务器IP>:3080/admin`
-- **按需虚拟桌面**：`http://<服务器IP>:3080/vnc` *(仅 `:latest` 镜像)*
+<details>
+<summary><b>无桌面版</b>（<code>:headless</code> / <code>:slim</code>）· amd64 / arm64 双架构</summary>
+
+```bash
+docker run -d \
+  --name t3code-headless \
+  --hostname t3code-headless \
+  --restart unless-stopped \
+  --init \
+  --shm-size 1gb \
+  --stop-timeout 45 \
+  -p 3080:3080 \
+  -e TZ=Asia/Shanghai \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -v "$PWD/data/gateway:/data/gateway" \
+  -v "$PWD/data/t3:/data/t3" \
+  -v "$PWD/data/providers:/data/providers" \
+  -v "$PWD/data/home:/home/coder" \
+  -v "$PWD/data/snapshots:/data/snapshots" \
+  -v "$PWD/workspace:/workspace" \
+  ghcr.io/misaka-link/t3code-docker:headless
+```
+
+</details>
+
+### 访问入口
+
+| 入口 | 地址 | 说明 |
+|---|---|---|
+| T3 Code Web 工作区 | `http://<主机IP>:3080/` | 官方 T3 Code Web 交互界面 |
+| Web Admin 控制台 | `http://<主机IP>:3080/admin` | 核心状态、版本更新、T3 Connect、Providers、快照与安全设置 |
+| 首次初始化设密 | `http://<主机IP>:3080/` 或 `/admin` | 未设置 `AUTH_TOKEN` 时自动进入初始化向导 |
+| 按需 VNC 虚拟桌面 | `http://<主机IP>:3080/vnc` | 仅 `:latest` 完整版可用，`:headless` 下返回 `404` |
 
 ---
 
-## ⚙️ 全量环境变量速查表
+## 环境变量
 
 | 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
+|---|---|---|
 | `PROXY_PORT` / `PROXY_HOST` | `3080` / `0.0.0.0` | 单一统一对外监听端口与绑定地址（WebUI、Admin 与 VNC 共用） |
-| `AUTH_TOKEN` | *(留空)* | 初始访问口令；留空则首次打开网页进入可视化设密向导 |
-| `SESSION_SECRET` | *(留空自动生成)* | 网关管理员 Cookie 签名密钥，落盘于 `/data/gateway` |
+| `AUTH_TOKEN` | *(空)* | 初始访问口令；留空则首次访问进入设密向导，读取后立即从网关内存 env 销毁 |
+| `SESSION_SECRET` | *(留空自动生成)* | 网关管理员 Cookie 签名密钥，持久化保存于 `/data/gateway` |
 | `ADMIN_PATH` | `/admin` | 管理控制台路径（支持后台免重启热修改） |
-| `VNC_PATH` | `/vnc` | 虚拟桌面路径（支持后台免重启热修改） |
-| `DEFAULT_LOCALE` | `zh-CN` | 首次启动默认语言（`zh-CN` / `en-US`） |
+| `VNC_PATH` | `/vnc` | 虚拟桌面路径（支持后台免重启热修改，仅 `:latest` 生效） |
+| `ENVIRONMENT_LABEL` | `T3 Code Docker` | T3 环境实例显示名称（亦兼容 `T3CODE_ENVIRONMENT_LABEL`） |
+| `DEFAULT_LOCALE` | `zh-CN` | 首次启动默认界面语言（`zh-CN` / `en-US`） |
 | `RELEASE_CHANNEL` | `stable` | 默认 T3 Code 更新检测通道（`stable` / `nightly`） |
 | `VERSIONS_MIN_FREE_MB` | `1536` | 安装新版本前最低剩余磁盘空间阈值（MB） |
-| `PUID` / `PGID` | `1000` / `1000` | 工作平面 `coder` 用户 UID/GID，保持宿主机 `/workspace` 属主干净 |
+| `PUID` / `PGID` | `1000` / `1000` | 工作平面 `coder` 用户 UID/GID；设为 `0` / `0` 即以 Root 身份运行工作平面 |
 | `TZ` | `Asia/Shanghai` | 容器与日志时区 |
 | `T3_PREINSTALL` | `core` | 首次启动自动安装至持久化卷的 Agent CLI（`core` / `all` / `none`） |
-| `DESKTOP_WIDTH` / `DESKTOP_HEIGHT` | `1920` / `1080` | VNC 虚拟桌面默认分辨率 |
-| `DESKTOP_IDLE_MINUTES` | `30` | VNC 无活跃连接自动休眠分钟数（`0` 为不自动休眠） |
-| `TRUST_PROXY` | `0` | 部署于可信反向代理后方时设为 `1` |
-| `PUBLIC_URL` | *(空)* | 外部访问基准 URL（用于生成外部扫码配对链接与 Origin 校验） |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | *(空)* | 工作平面出站网络代理 |
+| `DESKTOP_WIDTH` / `DESKTOP_HEIGHT` | `1920` / `1080` | VNC 虚拟桌面默认分辨率（仅 `:latest` 生效） |
+| `DESKTOP_IDLE_MINUTES` | `30` | VNC 无活跃连接自动休眠分钟数（`0` 为禁用自动休眠） |
+| `TRUST_PROXY` | `0` | 部署于 Nginx / Caddy / Cloudflare Tunnel 等可信反代后方时设为 `1` |
+| `PUBLIC_URL` | *(空)* | 外部公网基准 URL（如 `https://t3.example.com`，用于外部配对链接与 Origin 校验） |
+| `ALLOW_PUBLIC_WEBHOOKS` | *(留空，默认关闭)* | 留空由管理后台开关控制；设为 `1` 强制放行 `/api/hooks/:hookId/:token` 外部 Webhook 回调（由 T3 独立令牌鉴权） |
+| `ALLOW_GUEST_SHARING` | *(留空，默认关闭)* | 留空由管理后台开关控制；设为 `1` 强制放行 `/api/guest/*`、`/guest/*` 与 `/share/*` 访客分享入口（由 T3 分享令牌鉴权） |
+| `DISABLE_TELEMETRY` | `true` *(默认关闭遥测)* | 默认已关闭 T3 与 Antigravity 遥测；留空由后台开关控制，设为 `0` 可重新开启，设为 `1` 强制关闭（也可通过 `DISABLE_T3_TELEMETRY` / `DISABLE_ANTIGRAVITY_TELEMETRY` 单独控制） |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | *(空)* | 工作平面出站网络代理（仅注入工作平面，与网关凭据隔离） |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` | 免代理直连白名单 |
+
+完整模板见 [`.env.example`](.env.example)。
 
 ---
 
-## 🛠️ 本地开发与测试
+## 进阶部署
+
+### Root 权限启动容器编排
+
+默认编排出于最小权限原则，将工作平面降权为 `PUID=1000` / `PGID=1000`，并通过 `cap_drop: [ALL]` 与 `no-new-privileges:true` 收窄容器能力。若你需要在容器终端内直接执行 `apt install`、操作特权端口、或希望宿主机挂载卷统一按 `root` 读写，可按需选择以下两种 Root 编排方式。
+
+#### 方式 A：标准 Root 权限模式（推荐）
+
+将 `PUID` / `PGID` 设为 `0`（[entrypoint.sh](docker/entrypoint.sh) 通过 `usermod -o` / `groupmod -o` 将工作用户 `coder` 映射至 UID/GID `0`），并**移除 `security_opt`、`cap_drop`、`cap_add` 限制**以恢复 Docker 默认完整容器 Root 能力：
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # 无桌面版改为 :headless
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      PROXY_PORT: "3080"
+      AUTH_TOKEN: ""
+      ADMIN_PATH: "/admin"
+      VNC_PATH: "/vnc"
+      ENVIRONMENT_LABEL: "T3 Code Docker"
+      DEFAULT_LOCALE: "zh-CN"
+      RELEASE_CHANNEL: "stable"
+      PUID: "0"
+      PGID: "0"
+      TZ: "Asia/Shanghai"
+      T3_PREINSTALL: "core"
+      DESKTOP_WIDTH: "1920"
+      DESKTOP_HEIGHT: "1080"
+      DESKTOP_IDLE_MINUTES: "30"
+      TRUST_PROXY: "0"
+      PUBLIC_URL: ""
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+```
+
+<details>
+<summary><b>展开对应的 <code>docker run</code> Root 权限启动命令</b></summary>
+
+```bash
+docker run -d \
+  --name t3code \
+  --hostname t3code \
+  --user 0:0 \
+  --restart unless-stopped \
+  --init \
+  --shm-size 1gb \
+  --stop-timeout 45 \
+  -p 3080:3080 \
+  -e TZ=Asia/Shanghai \
+  -e PUID=0 \
+  -e PGID=0 \
+  -v "$PWD/data/gateway:/data/gateway" \
+  -v "$PWD/data/t3:/data/t3" \
+  -v "$PWD/data/providers:/data/providers" \
+  -v "$PWD/data/home:/home/coder" \
+  -v "$PWD/data/snapshots:/data/snapshots" \
+  -v "$PWD/workspace:/workspace" \
+  ghcr.io/misaka-link/t3code-docker:latest
+```
+
+<sub>无桌面版将镜像标签替换为 `ghcr.io/misaka-link/t3code-docker:headless` 即可。</sub>
+
+</details>
+
+#### 方式 B：特权 Root 模式（`privileged: true`）
+
+仅在容器内需要执行挂载文件系统（`mount`）、修改网络栈/防火墙（`iptables`）或运行特权守护进程等内核级操作时启用。若仅需部分能力，建议优先用细粒度 `cap_add`（如 `NET_ADMIN`、`SYS_ADMIN`）替代全局 `privileged: true`：
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # 无桌面版改为 :headless
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    privileged: true
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "Asia/Shanghai"
+      PUID: "0"
+      PGID: "0"
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+> [!WARNING]
+> **启用 Root 权限启动前的风险提示**：
+> 1. **网关凭据隔离失效**：`/data/gateway`（口令哈希与会话密钥）和 `/data/snapshots` 原本依靠 `root:root (0700)` 权限与 `coder` 隔离；设为 `PUID=0` 后，工作平面内的终端与 AI Agent 同样拥有 UID 0，可直接读写上述目录。
+> 2. **宿主机文件属主变更**：挂载目录 `./workspace` 与 `./data/*` 下新产生的文件在宿主机上属主均为 `root:root`。
+> 3. **部分 Agent CLI 限制**：例如 Claude Code 在 UID `0`（root）身份下会主动拒绝启用 `--dangerously-skip-permissions` 参数。
+
+### 反向代理与公网域名部署
+
+当部署在 Nginx、Caddy 或 Cloudflare Tunnel 后方时，在环境变量中启用：
+
+```yaml
+    environment:
+      TRUST_PROXY: "1"
+      PUBLIC_URL: "https://t3.example.com"
+```
+
+同时确保反向代理已透传 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 请求头，并开启 **WebSocket 升级转发**（`Upgrade` / `Connection`），以支持 T3 Code 实时会话与 `/vnc` 虚拟桌面连接。
+
+### ARM64 主机
+
+`:latest` 与 `:headless` 均提供原生 `linux/amd64` + `linux/arm64` 双架构 Manifest，适用于 Apple Silicon、树莓派、Oracle ARM 等设备：
+
+```bash
+docker image inspect ghcr.io/misaka-link/t3code-docker:latest -f '{{.Architecture}}'
+docker run --rm ghcr.io/misaka-link/t3code-docker:latest node -p process.arch
+```
+
+---
+
+## 本地开发
 
 ```bash
 pnpm install
@@ -201,4 +464,13 @@ pnpm typecheck
 pnpm test
 ```
 
-更多底层安全边界、防重签协议状态机与模块设计请查阅：**[系统架构与工程规划设计书 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)**。
+更多底层安全边界、防重签协议状态机与子系统模块设计请查阅：**[系统架构与工程规划设计书 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)**。
+
+---
+
+## 致谢
+
+本项目在容器化架构设计与文档规范上参考了以下开源项目：
+
+- [pingdotgg/t3code](https://github.com/pingdotgg/t3code)
+- [misaka-link/deepseek-harness-docker](https://github.com/misaka-link/deepseek-harness-docker)

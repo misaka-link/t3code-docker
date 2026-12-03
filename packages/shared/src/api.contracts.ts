@@ -151,6 +151,34 @@ export type InstallVersionRequest = z.infer<typeof InstallVersionRequestSchema>;
 export const ConnectStateEnum = z.enum(["off", "signin", "authorizing", "pending", "on"]);
 export type ConnectState = z.infer<typeof ConnectStateEnum>;
 
+export const ConnectReachabilitySchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("reachable"),
+    checkedAt: z.string(),
+    readyConnections: z
+      .number()
+      .int()
+      .nullish()
+      .transform((v) => v ?? null),
+    protocol: z
+      .string()
+      .nullish()
+      .transform((v) => v ?? null),
+  }),
+  z.object({
+    status: z.literal("unreachable"),
+    checkedAt: z.string(),
+    cause: z.string(),
+    reason: z.string(),
+    hint: z
+      .string()
+      .nullish()
+      .transform((v) => v ?? null),
+    fix: z.string(),
+  }),
+]);
+export type ConnectReachability = z.infer<typeof ConnectReachabilitySchema>;
+
 export const ConnectStatusSchema = z.object({
   state: ConnectStateEnum,
   desired: z.boolean(),
@@ -158,8 +186,10 @@ export const ConnectStatusSchema = z.object({
   linked: z.boolean(),
   revoked: z.boolean(),
   relayHost: z.string().nullable(),
+  publicHostname: z.string().nullable().optional(),
   publishAgentActivity: z.boolean(),
   holdWebhooksWhileOffline: z.boolean().nullable(),
+  reachability: ConnectReachabilitySchema.nullable().optional(),
   deviceAuth: z
     .object({
       verificationUrl: z.string().nullable(),
@@ -226,6 +256,7 @@ export const ProvidersOverviewSchema = z.object({
       name: z.string(),
       binary: z.string(),
       npmPackage: z.string().optional(),
+      managedByT3: z.boolean().optional(),
       installed: z.boolean(),
       version: z.string().nullable(),
       installHint: z.string(),
@@ -235,7 +266,7 @@ export const ProvidersOverviewSchema = z.object({
     z.object({
       id: z.string(),
       name: z.string(),
-      category: z.enum(["language", "forge"]),
+      category: z.enum(["language", "forge", "secret"]),
       binary: z.string(),
       installed: z.boolean(),
       version: z.string().nullable(),
@@ -298,6 +329,8 @@ export const UpdateGatewaySettingsRequestSchema = z.object({
   theme: z.enum(THEME_MODES).optional(),
   trustProxy: z.boolean().optional(),
   publicUrl: z.string().max(256).optional(),
+  allowPublicWebhooks: z.boolean().optional(),
+  allowGuestSharing: z.boolean().optional(),
   releaseChannel: z.enum(RELEASE_CHANNELS).optional(),
   releaseBaseUrl: z.string().max(256).optional(),
   newPassword: z.string().min(6).max(128).optional(),

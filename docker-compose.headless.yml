@@ -7,6 +7,7 @@ services:
     #   dockerfile: docker/Dockerfile
     #   target: headless
     container_name: t3code-headless
+    hostname: t3code-headless
     restart: unless-stopped
     init: true
     shm_size: "1gb"
@@ -20,6 +21,7 @@ services:
       - AUTH_TOKEN=${AUTH_TOKEN:-}
       - SESSION_SECRET=${SESSION_SECRET:-}
       - ADMIN_PATH=${ADMIN_PATH:-/admin}
+      - ENVIRONMENT_LABEL=${ENVIRONMENT_LABEL:-T3 Code Docker}
       - DEFAULT_LOCALE=${DEFAULT_LOCALE:-zh-CN}
       - RELEASE_CHANNEL=${RELEASE_CHANNEL:-stable}
       - PUID=${PUID:-1000}
@@ -27,6 +29,11 @@ services:
       - TZ=${TZ:-Asia/Shanghai}
       - TRUST_PROXY=${TRUST_PROXY:-0}
       - PUBLIC_URL=${PUBLIC_URL:-}
+      - ALLOW_PUBLIC_WEBHOOKS=${ALLOW_PUBLIC_WEBHOOKS:-}
+      - ALLOW_GUEST_SHARING=${ALLOW_GUEST_SHARING:-}
+      - DISABLE_TELEMETRY=${DISABLE_TELEMETRY:-}
+      - DISABLE_T3_TELEMETRY=${DISABLE_T3_TELEMETRY:-}
+      - DISABLE_ANTIGRAVITY_TELEMETRY=${DISABLE_ANTIGRAVITY_TELEMETRY:-}
       - T3_PREINSTALL=${T3_PREINSTALL:-core}
       - HTTP_PROXY=${HTTP_PROXY:-}
       - HTTPS_PROXY=${HTTPS_PROXY:-}

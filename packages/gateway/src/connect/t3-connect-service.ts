@@ -1,5 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import type { ConnectState, ConnectStatus, GatewayEnv } from "@t3-docker/shared";
+import type {
+  ConnectReachability,
+  ConnectState,
+  ConnectStatus,
+  GatewayEnv,
+} from "@t3-docker/shared";
+import { ConnectReachabilitySchema } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
@@ -72,15 +78,19 @@ export class T3ConnectService {
     private readonly supervisor: T3ProcessSupervisor,
   ) {}
 
-  public async getStatus(): Promise<ConnectStatus> {
+  public async getStatus(upstreamCookieHeader?: string): Promise<ConnectStatus> {
     const bin = await resolveT3Binary(this.gatewayEnv);
-    const statusRes = await runWorkerCommand({
-      command: bin,
-      args: ["connect", "status", "--base-dir", this.gatewayEnv.T3CODE_HOME, "--json"],
-      gatewayEnv: this.gatewayEnv,
-      workerEnv: this.configStore.get().workerEnv,
-      timeoutMs: 10_000,
-    }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    const [statusRes, liveState, devices] = await Promise.all([
+      runWorkerCommand({
+        command: bin,
+        args: ["connect", "status", "--base-dir", this.gatewayEnv.T3CODE_HOME, "--json"],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        timeoutMs: 10_000,
+      }).catch(() => ({ code: 1, stdout: "", stderr: "" })),
+      this.readLivePreferences(upstreamCookieHeader),
+      this.listDevices(),
+    ]);
 
     const rawJson = parseJsonFromCliStdout<Record<string, unknown>>(statusRes.stdout) ?? {};
     const desired = rawJson.desired === true;
@@ -109,8 +119,6 @@ export class T3ConnectService {
       }
     }
 
-    const livePrefs = await this.readLivePreferences();
-    const devices = await this.listDevices();
     const parsedAuth =
       this.authProc || this.authBuffer || this.authError
         ? parseDeviceCodeOutput(this.authBuffer)
@@ -123,9 +131,13 @@ export class T3ConnectService {
       linked,
       revoked,
       relayHost,
+      ...(liveState?.publicHostname !== undefined
+        ? { publicHostname: liveState.publicHostname }
+        : {}),
       publishAgentActivity:
-        livePrefs?.publishAgentActivity ?? (rawJson.publishAgentActivity === true),
-      holdWebhooksWhileOffline: livePrefs?.holdWebhooksWhileOffline ?? null,
+        liveState?.publishAgentActivity ?? (rawJson.publishAgentActivity === true),
+      holdWebhooksWhileOffline: liveState?.holdWebhooksWhileOffline ?? null,
+      ...(liveState?.reachability !== undefined ? { reachability: liveState.reachability } : {}),
       deviceAuth: parsedAuth
         ? {
             verificationUrl: parsedAuth.verificationUrl,
@@ -141,15 +153,104 @@ export class T3ConnectService {
   }
 
   /**
+   * Triggers upstream `POST /api/connect/reachability` to diagnose live tunnel reachability
+   * (including QUIC vs HTTP/2 transport protocol and ready connection count).
+   */
+  public async checkReachability(upstreamCookieHeader?: string): Promise<ConnectReachability> {
+    const checkedAt = new Date().toISOString();
+    if (this.supervisor.getState() !== "healthy") {
+      return {
+        status: "unreachable",
+        checkedAt,
+        cause: "origin_unreachable",
+        reason: "T3 Code Server is not currently running.",
+        hint: null,
+        fix: "Start T3 Code Server from the Overview tab and retry.",
+      };
+    }
+
+    try {
+      const headers: Record<string, string> = {};
+      if (upstreamCookieHeader) {
+        headers.cookie = upstreamCookieHeader;
+      }
+      const res = await fetch(`${this.supervisor.upstreamUrl}/api/connect/reachability`, {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) {
+        const raw: unknown = await res.json();
+        const parsed = ConnectReachabilitySchema.safeParse(raw);
+        if (parsed.success) {
+          return parsed.data;
+        }
+        return {
+          status: "unreachable",
+          checkedAt,
+          cause: "unexpected_response",
+          reason: "Upstream reachability response did not match the expected schema.",
+          hint: null,
+          fix: "Check T3 Code Server version compatibility or inspect server logs.",
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return {
+          status: "unreachable",
+          checkedAt,
+          cause: "unexpected_response",
+          reason: `Upstream T3 server requires an active WebUI session (HTTP ${res.status}).`,
+          hint: "Open the T3 Code workspace once in this browser so a native session cookie is present.",
+          fix: "Visit the T3 Code workspace tab, then run the reachability check again.",
+        };
+      }
+      if (res.status === 404) {
+        return {
+          status: "unreachable",
+          checkedAt,
+          cause: "unexpected_response",
+          reason: "The active T3 Code version does not expose /api/connect/reachability yet.",
+          hint: "Upgrade to the latest T3 Code Nightly or Stable release (>= 0.1.14).",
+          fix: "Update T3 Code in the Versions tab.",
+        };
+      }
+      return {
+        status: "unreachable",
+        checkedAt,
+        cause: "unexpected_response",
+        reason: `Upstream reachability probe returned HTTP ${res.status}.`,
+        hint: null,
+        fix: "Check T3 Server logs in the Overview tab.",
+      };
+    } catch (err) {
+      const isTimeout =
+        err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      const isParseError = err instanceof SyntaxError;
+      return {
+        status: "unreachable",
+        checkedAt,
+        cause: isTimeout ? "timeout" : isParseError ? "unexpected_response" : "origin_unreachable",
+        reason: err instanceof Error ? err.message : "Failed to query tunnel reachability.",
+        hint: null,
+        fix: "Ensure T3 Code Server is healthy and retry.",
+      };
+    }
+  }
+
+  /**
    * Controls T3 Connect master switch from the Admin Console:
    * - Turning OFF runs `t3 connect unlink` (retains stored credentials so turning back ON needs no re-login!)
    * - Turning ON reuses stored credentials via `t3 connect link`, or launches headless Device-Code flow when unauthenticated.
    */
-  public async toggle(enabled: boolean, restartImmediately = true): Promise<ConnectStatus> {
+  public async toggle(
+    enabled: boolean,
+    restartImmediately = true,
+    upstreamCookieHeader?: string,
+  ): Promise<ConnectStatus> {
     const bin = await resolveT3Binary(this.gatewayEnv);
 
     if (!enabled) {
-      const before = await this.getStatus();
+      const before = await this.getStatus(upstreamCookieHeader);
       this.cancelDeviceAuth();
       if (before.desired || before.linked) {
         await runWorkerCommand({
@@ -163,10 +264,10 @@ export class T3ConnectService {
           await this.supervisor.restart();
         }
       }
-      return this.getStatus();
+      return this.getStatus(upstreamCookieHeader);
     }
 
-    const current = await this.getStatus();
+    const current = await this.getStatus(upstreamCookieHeader);
     if (current.authenticated && !current.revoked) {
       await this.runConnectSubcommandWithConfirm(bin, [
         "connect",
@@ -177,27 +278,68 @@ export class T3ConnectService {
       if (restartImmediately && this.supervisor.getState() === "healthy") {
         await this.supervisor.restart();
       }
-      return this.getStatus();
+      return this.getStatus(upstreamCookieHeader);
     }
 
     await this.startHeadlessDeviceCodeFlow(bin, restartImmediately);
-    return this.getStatus();
+    return this.getStatus(upstreamCookieHeader);
   }
 
-  public async updatePreferences(input: {
-    readonly publishAgentActivity?: boolean;
-    readonly holdWebhooksWhileOffline?: boolean;
-  }): Promise<ConnectStatus> {
-    try {
-      await fetch(`${this.supervisor.upstreamUrl}/api/connect/preferences`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
-      });
-    } catch {
-      if (typeof input.publishAgentActivity === "boolean") {
+  public async updatePreferences(
+    input: {
+      readonly publishAgentActivity?: boolean;
+      readonly holdWebhooksWhileOffline?: boolean;
+    },
+    upstreamCookieHeader?: string,
+  ): Promise<ConnectStatus> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(upstreamCookieHeader ? { cookie: upstreamCookieHeader } : {}),
+    };
+
+    let updatedViaHttp = false;
+    let prefHttpStatus: number | null = null;
+    if (this.supervisor.getState() === "healthy") {
+      try {
+        const res = await fetch(`${this.supervisor.upstreamUrl}/api/connect/preferences`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(input),
+          signal: AbortSignal.timeout(10_000),
+        });
+        prefHttpStatus = res.status;
+        updatedViaHttp = res.ok;
+      } catch {
+        updatedViaHttp = false;
+      }
+    }
+
+    if (!updatedViaHttp && typeof input.publishAgentActivity === "boolean") {
+      // Only fall back to upstream >= 0.1.14 dedicated live-activity-preference endpoint on 404/405
+      let updatedLiveActivity = false;
+      if (
+        this.supervisor.getState() === "healthy" &&
+        (prefHttpStatus === 404 || prefHttpStatus === 405)
+      ) {
+        try {
+          const res = await fetch(
+            `${this.supervisor.upstreamUrl}/api/connect/live-activity-preference`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ liveActivitiesEnabled: input.publishAgentActivity }),
+              signal: AbortSignal.timeout(10_000),
+            },
+          );
+          updatedLiveActivity = res.ok;
+        } catch {
+          updatedLiveActivity = false;
+        }
+      }
+
+      if (!updatedLiveActivity) {
         const bin = await resolveT3Binary(this.gatewayEnv);
-        await runWorkerCommand({
+        const cliRes = await runWorkerCommand({
           command: bin,
           args: [
             "connect",
@@ -208,13 +350,29 @@ export class T3ConnectService {
           ],
           gatewayEnv: this.gatewayEnv,
           workerEnv: this.configStore.get().workerEnv,
-        }).catch(() => undefined);
+          timeoutMs: 10_000,
+        }).catch(() => ({ code: 1, stdout: "", stderr: "Failed to run t3 connect publish" }));
+        if (cliRes.code !== 0 && input.holdWebhooksWhileOffline === undefined) {
+          throw new Error(
+            stripAnsi(cliRes.stderr).trim() ||
+              `Failed to update Live Activities preference (HTTP ${prefHttpStatus ?? "unreachable"})`,
+          );
+        }
       }
+    } else if (!updatedViaHttp && input.holdWebhooksWhileOffline !== undefined) {
+      throw new Error(
+        `Failed to update webhook offline-hold preference (upstream HTTP ${prefHttpStatus ?? "unreachable"}).`,
+      );
     }
-    return this.getStatus();
+
+    return this.getStatus(upstreamCookieHeader);
   }
 
-  public async manageDevice(code: string, action: "approve" | "revoke"): Promise<ConnectStatus> {
+  public async manageDevice(
+    code: string,
+    action: "approve" | "revoke",
+    upstreamCookieHeader?: string,
+  ): Promise<ConnectStatus> {
     const bin = await resolveT3Binary(this.gatewayEnv);
     await runWorkerCommand({
       command: bin,
@@ -230,10 +388,10 @@ export class T3ConnectService {
       workerEnv: this.configStore.get().workerEnv,
       timeoutMs: 15_000,
     });
-    return this.getStatus();
+    return this.getStatus(upstreamCookieHeader);
   }
 
-  public async logout(): Promise<ConnectStatus> {
+  public async logout(upstreamCookieHeader?: string): Promise<ConnectStatus> {
     this.cancelDeviceAuth();
     const bin = await resolveT3Binary(this.gatewayEnv);
     await runWorkerCommand({
@@ -246,7 +404,7 @@ export class T3ConnectService {
     if (this.supervisor.getState() === "healthy") {
       await this.supervisor.restart();
     }
-    return this.getStatus();
+    return this.getStatus(upstreamCookieHeader);
   }
 
   private async runConnectSubcommandWithConfirm(
@@ -369,22 +527,41 @@ export class T3ConnectService {
     this.authError = null;
   }
 
-  private async readLivePreferences(): Promise<{
+  private async readLivePreferences(upstreamCookieHeader?: string): Promise<{
     publishAgentActivity?: boolean;
     holdWebhooksWhileOffline?: boolean | null;
+    publicHostname?: string | null;
+    reachability?: ConnectReachability | null;
   } | null> {
+    if (this.supervisor.getState() !== "healthy") {
+      return null;
+    }
     try {
-      const res = await fetch(`${this.supervisor.upstreamUrl}/api/connect/link-state`);
+      const headers: Record<string, string> = {};
+      if (upstreamCookieHeader) {
+        headers.cookie = upstreamCookieHeader;
+      }
+      const res = await fetch(`${this.supervisor.upstreamUrl}/api/connect/link-state`, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as Record<string, unknown>;
+      const parsedReachability = ConnectReachabilitySchema.safeParse(data.reachability);
       return {
         ...(typeof data.publishAgentActivity === "boolean"
           ? { publishAgentActivity: data.publishAgentActivity }
-          : {}),
+          : typeof data.liveActivitiesEnabled === "boolean"
+            ? { publishAgentActivity: data.liveActivitiesEnabled }
+            : {}),
         holdWebhooksWhileOffline:
           typeof data.holdWebhooksWhileOffline === "boolean"
             ? data.holdWebhooksWhileOffline
             : null,
+        ...(typeof data.publicHostname === "string" || data.publicHostname === null
+          ? { publicHostname: data.publicHostname }
+          : {}),
+        ...(parsedReachability.success ? { reachability: parsedReachability.data } : {}),
       };
     } catch {
       return null;

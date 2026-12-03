@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.0";
+export const SUITE_VERSION = "0.2.1";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -19,6 +19,8 @@ export const RESERVED_ROUTE_PREFIXES = [
   "/ws",
   "/oauth",
   "/settings",
+  "/guest",
+  "/share",
 ] as const;
 
 export const SUPPORTED_LOCALES = ["zh-CN", "en-US"] as const;
@@ -63,7 +65,9 @@ export interface AgentProviderCatalogItem {
   readonly id: string;
   readonly name: string;
   readonly binary: string;
+  readonly alternateBinaries?: readonly string[];
   readonly npmPackage?: string;
+  readonly managedByT3?: boolean;
   readonly installHint: string;
   readonly defaultPreinstall: boolean;
 }
@@ -96,9 +100,10 @@ export const AGENT_PROVIDER_CATALOG: readonly AgentProviderCatalogItem[] = [
   {
     id: "antigravity",
     name: "Google Antigravity",
-    binary: "agy",
-    npmPackage: "@google/gemini-cli",
-    installHint: "Sign in via T3 Providers or VNC browser",
+    binary: "antigravity",
+    alternateBinaries: ["agy"],
+    managedByT3: true,
+    installHint: "Managed natively by T3 Code (Settings → Providers → Antigravity)",
     defaultPreinstall: false,
   },
   {
@@ -107,6 +112,27 @@ export const AGENT_PROVIDER_CATALOG: readonly AgentProviderCatalogItem[] = [
     binary: "pi",
     npmPackage: "@mariozechner/pi-coding-agent",
     installHint: "pi login",
+    defaultPreinstall: false,
+  },
+  {
+    id: "kiro",
+    name: "Kiro CLI",
+    binary: "kiro-cli",
+    installHint: "curl -fsSL https://cli.kiro.dev/install | bash",
+    defaultPreinstall: false,
+  },
+  {
+    id: "muse",
+    name: "Muse Code",
+    binary: "muse",
+    installHint: "Install Muse Code CLI & run `muse login`",
+    defaultPreinstall: false,
+  },
+  {
+    id: "fx",
+    name: "fx Agent",
+    binary: "fx",
+    installHint: "Install fx CLI (https://fx.sh)",
     defaultPreinstall: false,
   },
   {
@@ -122,7 +148,7 @@ export const AGENT_PROVIDER_CATALOG: readonly AgentProviderCatalogItem[] = [
 export interface MiseToolCatalogItem {
   readonly id: string;
   readonly name: string;
-  readonly category: "language" | "forge";
+  readonly category: "language" | "forge" | "secret";
   readonly miseSpec: string;
   readonly binary: string;
   readonly versionArgs?: readonly string[];
@@ -155,5 +181,12 @@ export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
     miseSpec: "forgejo:gitea/cli[api_url=https://gitea.com/api/v1,rename_exe=gt]@latest",
     binary: "gt",
     versionArgs: ["version"],
+  },
+  {
+    id: "1password",
+    name: "1Password CLI (op)",
+    category: "secret",
+    miseSpec: "1password-cli@latest",
+    binary: "op",
   },
 ] as const;

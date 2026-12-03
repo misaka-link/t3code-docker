@@ -45,7 +45,7 @@ flowchart TB
     subgraph Container["Docker Container (PID 1: tini)"]
         Entry["entrypoint.sh (初始化卷属主后立即移交)"] --> Gateway
 
-        subgraph ControlPlane["控制平面 (User: t3gw, uid=999)"]
+        subgraph ControlPlane["控制平面 (User: root, uid=0 / 裁剪最小 Capabilities)"]
             Gateway["Fastify 统一安全网关 (:3080)"]
             GWStore[("/data/gateway\n权限 0700 (Agent 物理不可读)\n口令哈希 / Session 密钥 / 网关配置")]
             Gateway --- GWStore
@@ -60,7 +60,7 @@ flowchart TB
             Desktop -.->|"共享连接 127.0.0.1:3773\n(localEnvironmentEnabled: false)"| T3Server
         end
 
-        Gateway -->|"su-exec coder + EnvSanitizer"| T3Server
+        Gateway -->|"gosu coder + EnvSanitizer"| T3Server
         Gateway -->|"按需唤醒 + 局部注入 DISPLAY=:99"| Desktop
     end
 ```
@@ -74,7 +74,7 @@ flowchart TB
 3. **严禁全局设置 `DISPLAY` 与 `DBUS_SESSION_BUS_ADDRESS`**：
    - 默认无头态下所有终端与 `t3 serve` 均无 `DISPLAY` 变量，避免 `git`、`ssh`、`gh` 在桌面休眠时因尝试连接 `:99` X11 Server 而阻塞报错；仅在 `DesktopSupervisor` 唤醒桌面子进程组时局部注入 `DISPLAY=:99`。
 4. **网关机密物理隔离（防 Prompt Injection 窃密）**：
-   - `AUTH_TOKEN`、`SESSION_SECRET` 在网关启动读取落盘后立即从内存 `process.env` 销毁；`/data/gateway` 属主锁死为 `t3gw:t3gw (0700)`，运行在 `coder (uid=1000)` 下的 AI Agent 在操作系统内核层面无权读取网关凭据或强杀网关进程。
+   - `AUTH_TOKEN`、`SESSION_SECRET` 在网关启动读取落盘后立即从内存 `process.env` 销毁；`/data/gateway` 属主锁死为 `root:root (0700)`，运行在 `coder (uid=1000)` 下的 AI Agent 在操作系统内核层面无权读取网关凭据或强杀网关进程；所有反代请求与内部 API 调用自动剥离 `t3gw_session` 管理员 Cookie。
 5. **四层包路径解耦（防全局包升级互踩）**：
    - `/opt/t3-gateway`：网关只读程序目录；
    - `/data/t3/runtime/versions/<ver>`：T3 官方自包含版本槽位；
@@ -201,7 +201,7 @@ sequenceDiagram
 ### 4.6 `ProviderToolchainService`（Agent 生态与 `mise` 工具链）
 - **全生态 Agent CLI 管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Pi`、`Grok` 清单。统一安装于持久化卷 `/data/providers`（规避闭源 CLI 镜像预打包协议限制），支持 `T3_PREINSTALL=core|none|all` 首次启动后台自动安装，以及控制台一键安装、升级、卸载与版本探测。
 - **工作平面出站代理隔离注入**：统一管理出站代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`），仅向 `coder` 工作平面注入并与网关凭据严格物理隔离。
-- **`mise` 多语言工具链面板**：基于底座内置的 `mise` 与 `uv`，在控制台提供 `Go`、`Rust`、`Bun`、`Deno`、`glab` (GitLab)、`tea` (Gitea) 的状态查看与按需一键持久化安装。
+- **`mise` 多语言工具链面板**：基于底座内置的 `mise` 与 `uv`，在控制台提供 `Go`、`Rust`、`Bun`、`Deno`、`glab` (GitLab)、`fj` (Forgejo)、`gt` (Gitea)、`1password-cli` (`op`) 的状态查看与按需一键持久化安装。
 
 ### 4.7 `SnapshotService`（SQLite 安全快照与防呆还原）
 - **双粒度快照**：
@@ -256,24 +256,26 @@ flowchart LR
 
 | 容器内路径 | 推荐宿主机挂载 | 属主与权限 | 存储内容说明 |
 | :--- | :--- | :--- | :--- |
-| `/data/gateway` | `./data/gateway` | `t3gw:t3gw (0700)` | 网关口令哈希、Session 签名密钥、`gateway.config.json`（与 Agent 内核隔离） |
+| `/data/gateway` | `./data/gateway` | `root:root (0700)` | 网关口令哈希、Session 签名密钥、`gateway.config.json`（与 Agent 内核隔离） |
 | `/data/t3` | `./data/t3` | `coder:coder (0755)` | `T3CODE_HOME`：含 `userdata/`（SQLite 数据库、T3 Connect 授权、配对状态）、`runtime/versions/` 多版本缓存与 `.staging/` |
 | `/data/providers` | `./data/providers` | `coder:coder (0755)` | 在线安装的各家 Agent CLI（Claude / Codex / OpenCode 等）与 `mise` 持久化工具链 |
 | `/home/coder` | `./data/home` | `coder:coder (0750)` | 各 Agent 登录态配置（`~/.claude`、`~/.codex`、`~/.config`、SSH/Git 配置），重建容器不掉登录 |
 | `/data/snapshots` | `./data/snapshots` | `root:root (0700)` | 自动升级前备份与手动快照归档包 |
 | `/workspace` | `./workspace` | `coder:coder (0755)` | 默认 AI 研发项目代码工作区 |
 
-### 6.3 全参数单文件 `docker-compose.yml` 参考模板（免 `.env`）
+### 6.3 全参数单文件 `docker-compose.yml` 参考模板（免 `.env`，默认双 UID 隔离）
 
 ```yaml
 services:
   t3code:
     image: ghcr.io/misaka-link/t3code-docker:latest # 无桌面版改为 :headless
     container_name: t3code
+    hostname: t3code
     restart: unless-stopped
     init: true
     shm_size: "1gb"
     stop_grace_period: 45s
+    pids_limit: 4096
     ports:
       - "3080:3080"
     environment:
@@ -282,6 +284,7 @@ services:
       SESSION_SECRET: ""           # 留空自动生成随机签名密钥
       ADMIN_PATH: "/admin"         # 管理后台路径（支持热改）
       VNC_PATH: "/vnc"             # 虚拟桌面路径（支持热改）
+      ENVIRONMENT_LABEL: "T3 Code Docker"
       DEFAULT_LOCALE: "zh-CN"      # zh-CN | en-US
       RELEASE_CHANNEL: "stable"    # stable | nightly
       PUID: "1000"
@@ -299,8 +302,15 @@ services:
       NO_PROXY: "localhost,127.0.0.1,::1"
     security_opt:
       - no-new-privileges:true
-    cap_drop: [ALL]
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
     volumes:
       - ./data/gateway:/data/gateway
       - ./data/t3:/data/t3
@@ -309,6 +319,55 @@ services:
       - ./data/snapshots:/data/snapshots
       - ./workspace:/workspace
 ```
+
+### 6.4 Root 权限启动容器编排模板（可选）
+
+若宿主机开发场景需要容器内直接以 Root 身份运行（如 `apt` 装包、绑定低端口或宿主机挂载卷统一按 `root` 属主读写），可将 `PUID` / `PGID` 设为 `0`（由 `entrypoint.sh` 通过 `usermod -o` / `groupmod -o` 将 `coder` 映射至 UID/GID `0`），同时移除 `security_opt`、`cap_drop`、`cap_add` 限制以恢复完整容器默认 Root 能力；仅在涉及宿主机内核特权操作时再按需开启 `privileged: true`：
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # 无桌面版改为 :headless
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    # 仅需宿主机级内核特权（mount / iptables / DinD 等）时取消下方注释：
+    # privileged: true
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      PROXY_PORT: "3080"
+      AUTH_TOKEN: ""
+      ADMIN_PATH: "/admin"
+      VNC_PATH: "/vnc"
+      ENVIRONMENT_LABEL: "T3 Code Docker"
+      DEFAULT_LOCALE: "zh-CN"
+      RELEASE_CHANNEL: "stable"
+      PUID: "0"
+      PGID: "0"
+      TZ: "Asia/Shanghai"
+      T3_PREINSTALL: "core"
+      DESKTOP_WIDTH: "1920"
+      DESKTOP_HEIGHT: "1080"
+      DESKTOP_IDLE_MINUTES: "30"
+      TRUST_PROXY: "0"
+      PUBLIC_URL: ""
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+> [!WARNING]
+> **Root 权限模式安全边界变化**：启用 `PUID=0` / `PGID=0` 后，工作平面进程与 AI Agent 将与网关共享 UID `0`，`/data/gateway` 与 `/data/snapshots` 的 `0700` 内核隔离不再对工作平面生效；同时 `./workspace` 与 `./data/*` 新建文件属主将变为 `root:root`，且部分 Agent CLI（如 Claude Code）在 UID `0` 下会拒绝启用 `--dangerously-skip-permissions`。
 
 ---
 

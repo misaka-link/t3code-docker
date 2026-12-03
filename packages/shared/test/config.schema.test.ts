@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AGENT_PROVIDER_CATALOG,
   CHROMIUM_SUPPORTED_LOCALES,
   CustomRoutePathSchema,
   DesktopConfigSchema,
@@ -106,5 +107,37 @@ describe("@t3-docker/shared route and config schemas", () => {
     expect(resolveEffectiveBrowserMode("desktop", true)).toBe("desktop");
     expect(resolveEffectiveBrowserMode("desktop", false)).toBe("native");
     expect(resolveEffectiveBrowserMode("headless", false)).toBe("headless");
+  });
+
+  it("protects /guest and /share reserved routes, defaults passthrough flags closed, and updates provider & 1Password catalogs", () => {
+    for (const reserved of ["/guest", "/guest/abc", "/share", "/share/xyz"]) {
+      expect(isReservedRoutePath(normalizeRoutePath(reserved))).toBe(true);
+      expect(CustomRoutePathSchema.safeParse(reserved).success).toBe(false);
+    }
+
+    const defaults = GatewayPersistedConfigSchema.parse({});
+    expect(defaults.allowPublicWebhooks).toBe(false);
+    expect(defaults.allowGuestSharing).toBe(false);
+
+    const parsedEnv = GatewayEnvSchema.parse({
+      ALLOW_PUBLIC_WEBHOOKS: "1",
+      ALLOW_GUEST_SHARING: "true",
+    });
+    expect(parsedEnv.ALLOW_PUBLIC_WEBHOOKS).toBe(true);
+    expect(parsedEnv.ALLOW_GUEST_SHARING).toBe(true);
+
+    const agy = AGENT_PROVIDER_CATALOG.find((item) => item.id === "antigravity");
+    expect(agy?.managedByT3).toBe(true);
+    expect(agy?.npmPackage).toBeUndefined();
+    expect(agy?.binary).toBe("antigravity");
+    expect(agy?.alternateBinaries).toContain("agy");
+
+    const agentIds = AGENT_PROVIDER_CATALOG.map((item) => item.id);
+    expect(agentIds).toEqual(expect.arrayContaining(["kiro", "muse", "fx"]));
+
+    const op = MISE_TOOL_CATALOG.find((item) => item.id === "1password");
+    expect(op?.category).toBe("secret");
+    expect(op?.binary).toBe("op");
+    expect(op?.miseSpec).toBe("1password-cli@latest");
   });
 });

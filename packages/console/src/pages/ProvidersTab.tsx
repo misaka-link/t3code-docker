@@ -98,12 +98,16 @@ export function ProvidersTab(props: { readonly desktopSupported: boolean }) {
           </span>
           <Switch
             checked={data ? data.workerEnv.disableT3Telemetry : true}
+            disabled={!data || busyId !== null}
             onChange={(val) => {
               if (!data) return;
+              setBusyId("telemetry:t3");
+              setError(null);
               void gatewayApi
                 .updateWorkerEnv({ ...data.workerEnv, disableT3Telemetry: val }, true)
                 .then(setData)
-                .catch((err) => setError(err instanceof Error ? err.message : t.common.error));
+                .catch((err) => setError(err instanceof Error ? err.message : t.common.error))
+                .finally(() => setBusyId(null));
             }}
           />
         </div>
@@ -114,12 +118,16 @@ export function ProvidersTab(props: { readonly desktopSupported: boolean }) {
           </span>
           <Switch
             checked={data ? data.workerEnv.disableAntigravityTelemetry : true}
+            disabled={!data || busyId !== null}
             onChange={(val) => {
               if (!data) return;
+              setBusyId("telemetry:agy");
+              setError(null);
               void gatewayApi
                 .updateWorkerEnv({ ...data.workerEnv, disableAntigravityTelemetry: val }, true)
                 .then(setData)
-                .catch((err) => setError(err instanceof Error ? err.message : t.common.error));
+                .catch((err) => setError(err instanceof Error ? err.message : t.common.error))
+                .finally(() => setBusyId(null));
             }}
           />
         </div>
@@ -161,6 +169,9 @@ export function ProvidersTab(props: { readonly desktopSupported: boolean }) {
                   <code className="text-[11px] font-mono text-[var(--muted-foreground)]">
                     {agent.binary}
                   </code>
+                  {agent.managedByT3 && (
+                    <Badge tone="info">{t.providers.managedByT3Badge}</Badge>
+                  )}
                   <Badge tone={agent.installed ? "success" : "neutral"}>
                     {agent.installed ? agent.version ?? t.common.installed : t.common.notInstalled}
                   </Badge>

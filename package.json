@@ -1,6 +1,6 @@
 {
   "name": "t3code-docker",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Production Docker suite & T3-styled unified Web Admin Gateway for T3 Code",
   "license": "MIT",

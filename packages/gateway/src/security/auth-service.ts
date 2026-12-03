@@ -228,3 +228,54 @@ export function verifyWebSocketOrigin(input: {
     return false;
   }
 }
+
+/**
+ * Strips `GATEWAY_SESSION_COOKIE` (`t3gw_session`) from an incoming HTTP Cookie header
+ * so the privileged gateway admin session cookie is never forwarded to unprivileged
+ * worker processes (`t3 serve` or `noVNC`).
+ */
+export function stripGatewaySessionCookie(
+  cookieHeader: string | undefined,
+): string | undefined {
+  if (!cookieHeader) return undefined;
+  const kept: string[] = [];
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    if (name === GATEWAY_SESSION_COOKIE) continue;
+    kept.push(trimmed);
+  }
+  return kept.length > 0 ? kept.join("; ") : undefined;
+}
+
+/**
+ * Allowlist-only cookie extractor for gateway -> loopback `t3 serve` API requests
+ * (`/api/connect/*`). Forwards ONLY the native T3 session cookie (`t3_session*`)
+ * and never forwards `t3gw_session` or unrelated cookies.
+ */
+export function extractUpstreamT3SessionCookies(
+  cookieHeader: string | undefined,
+  expectedCookieName?: string | null,
+): string | undefined {
+  if (!cookieHeader) return undefined;
+  const kept: string[] = [];
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    if (name === GATEWAY_SESSION_COOKIE) continue;
+    if (
+      (expectedCookieName && name === expectedCookieName) ||
+      name === "t3_session" ||
+      name.startsWith("t3_session_")
+    ) {
+      kept.push(trimmed);
+    }
+  }
+  return kept.length > 0 ? kept.join("; ") : undefined;
+}

@@ -39,6 +39,12 @@ export class ConfigStore {
       ...(this.env.VNC_PATH ? { vncPath: this.env.VNC_PATH } : {}),
       ...(this.env.TRUST_PROXY !== undefined ? { trustProxy: this.env.TRUST_PROXY } : {}),
       ...(this.env.PUBLIC_URL ? { publicUrl: this.env.PUBLIC_URL } : {}),
+      ...(this.env.ALLOW_PUBLIC_WEBHOOKS !== undefined
+        ? { allowPublicWebhooks: this.env.ALLOW_PUBLIC_WEBHOOKS }
+        : {}),
+      ...(this.env.ALLOW_GUEST_SHARING !== undefined
+        ? { allowGuestSharing: this.env.ALLOW_GUEST_SHARING }
+        : {}),
       ...(!loaded && this.env.DEFAULT_LOCALE ? { locale: this.env.DEFAULT_LOCALE } : {}),
       ...(!loaded && this.env.RELEASE_CHANNEL ? { releaseChannel: this.env.RELEASE_CHANNEL } : {}),
       desktop: {

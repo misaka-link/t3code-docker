@@ -1,0 +1,360 @@
+<div align="center">
+
+# T3 Code Docker
+
+[简体中文](../README.md) · **English** · [日本語](README.ja.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Русский](README.ru.md) · [Português](README.pt.md)
+
+Turnkey production Docker suite for official [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
+1:1 T3-styled Web Admin Security Gateway · Zero-Patch Hot Updates · T3 Connect Control · On-Demand VNC Desktop, up in one command.
+
+[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](../package.json)
+[![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
+[![Arch](https://img.shields.io/badge/Arch-amd64_%C2%B7_arm64-6B7280?style=flat-square)](#image-variants)
+[![GHCR](https://img.shields.io/badge/GHCR-t3code--docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)
+
+Built with **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CSS v4** ｜ Zero Monkey-Patching of Official Releases
+
+**[Core Capabilities](#core-capabilities)** · **[Image Variants](#image-variants)** · **[Quick Start](#quick-start)** · **[Environment Variables](#environment-variables)** · **[Advanced Deployment](#advanced-deployment)** · **[Local Development](#local-development)**
+
+<sub>[Official T3 Code Repo](https://github.com/pingdotgg/t3code) · [Official Releases](https://github.com/pingdotgg/t3code/releases) · [Suite Releases](https://github.com/misaka-link/t3code-docker/releases) · [Architecture Spec](../docs/ARCHITECTURE.md)</sub>
+
+</div>
+
+## Core Capabilities
+
+| | |
+|---|---|
+| **1:1 T3-Styled Web Admin** | Matches official T3 Code aesthetics on a single port (`:3080`) serving WebUI (`/`), Admin Console (`/admin`), and VNC Desktop (`/vnc`) with hot-reloadable paths, bilingual UI (`zh-CN` / `en-US`), and Light/Dark/System themes |
+| **Security Gate & Zero-Duplicate Pairing** | First-boot setup wizard (`scrypt` hashing + IP rate limiting); `T3AuthBridge` checks native `t3_session_*` cookies with Singleflight locks so signing in once enters WebUI seamlessly without accumulating zombie sessions |
+| **Zero-Patch Hot Updates & Rollback** | Online `Stable` / `Nightly` checks, official `SHA256SUMS` / `SHA-512` verification, HTTP Range auto-resume downloads, pre-switch snapshots, instant slot switching, and automatic rollback on 30s health probe failure |
+| **T3 Connect Visual Control** | Built-in headless Device-Code modal, credential-preserving tunnel toggle, live tunnel reachability/protocol (`QUIC` / `HTTP2`) diagnostics, mobile Live Activities toggle, and device approvals |
+| **On-Demand Hibernating VNC Desktop** | `:latest` hibernates at **0 MB RAM** by default; wakes with T3 Desktop attached to the running `t3 serve` (closing desktop never interrupts agents) plus headed Chromium for `localhost` OAuth flows |
+| **3-Way Browser Engine Switch** | Defaults to T3 built-in headless `preview_*` with zero overhead; switchable to lazy-waking `@t3-docker/desktop-browser-mcp` or standalone headless `@playwright/mcp` |
+| **Full Dev Base & Dual Permission Modes** | Both variants share full toolchains (`build-essential`, `git`/`gh`, `Node 22`, `Python3 + uv`, `mise`, `1Password CLI`, Noto Color Emoji & CJK fonts); defaults to dual-UID isolation and also supports [Root-Permission Compose](#root-permission-container-orchestration) |
+| **Safe Snapshots & Config Sync** | Online consistent SQLite backups (auto-excluding speech models, worktrees, and managed provider binaries), Zip-Slip validation, maintenance-locked restores, and Desktop-to-Web settings sync |
+
+---
+
+## Image Variants
+
+Both variants are built natively for `linux/amd64` + `linux/arm64` via GitHub Actions and share an **identical full-featured development base**, differing only in the on-demand VNC desktop and GUI apps:
+
+| | **Full Desktop** | **Headless** |
+|---|:---:|:---:|
+| **Image Tag** | **`:latest`** | **`:headless`** (alias `:slim`) |
+| **Best For** | Daily workstation · On-demand GUI & OAuth | Web-only / minimal disk footprint |
+| **Base Image** | `node:22-trixie-slim` | `node:22-trixie-slim` |
+| **Full Toolchain (`gcc`/`git`/`gh`/`Node`/`uv`/`mise`/`rg`/`ffmpeg`)** | ✅ 100% Full | ✅ 100% Full |
+| **Color Emoji (`Noto Color Emoji`) & CJK Fonts** | ✅ 100% Full | ✅ 100% Full |
+| **T3 Built-in Headless Preview Browser (`preview_*` / `html_render`)** | ✅ | ✅ |
+| **Admin Console · Hot Updates · T3 Connect · Providers · Snapshots** | ✅ | ✅ |
+| **On-Demand VNC Desktop (`/vnc`) + Headed Chromium + T3 Desktop** | ✅ (0 MB RAM when idle) | — (auto-hidden in console) |
+| **Architectures** | `amd64` + `arm64` | `amd64` + `arm64` |
+
+> **Which to pick**: Use `:latest` for everyday work or localhost OAuth flows inside the container (VNC sleeps at 0 MB RAM until opened); use `:headless` (or `:slim`) if you only need WebUI and headless preview.
+
+<details>
+<summary><b>Tag Reference</b>: Floating Tags, Version Pins & Pull Commands</summary>
+
+<br>
+
+Registry: `ghcr.io/misaka-link/t3code-docker` ([GHCR Package](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)).
+
+| Variant | Floating Tag | Pinned Tags | Alias | Architectures |
+|---|---|---|---|---|
+| Full Desktop | `:latest` | `:0.2.1` · `:v0.2.1` | — | `linux/amd64` · `linux/arm64` |
+| Headless | `:headless` | `:0.2.1-headless` · `:v0.2.1-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+
+```bash
+docker pull ghcr.io/misaka-link/t3code-docker:latest
+docker pull ghcr.io/misaka-link/t3code-docker:headless
+```
+
+</details>
+
+---
+
+## Quick Start
+
+> [!TIP]
+> Leave `AUTH_TOKEN` empty to use the first-boot setup wizard (hashes your password with `scrypt` into `/data/gateway`), or pass `AUTH_TOKEN="<strong-password>"` directly.
+
+### Option 1: `docker compose` (Recommended)
+
+#### Single-File Compose (Default Isolated Mode, No `.env` Needed)
+
+Save as `docker-compose.yml` and run `docker compose up -d`:
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # Use :headless for no-GUI variant
+    container_name: t3code
+    hostname: t3code
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "Asia/Shanghai"
+      PUID: "1000"
+      PGID: "1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+> Need **Root permissions** inside the container (e.g. `apt install` or root-owned host volumes)? See **[Advanced Deployment · Root-Permission Container Orchestration](#root-permission-container-orchestration)**.
+
+#### Clone Repository
+
+| Compose File | Variant |
+|---|---|
+| [`docker-compose.yml`](../docker-compose.yml) | Full Desktop `:latest` |
+| [`docker-compose.headless.yml`](../docker-compose.headless.yml) | Headless `:headless` |
+
+```bash
+git clone https://github.com/misaka-link/t3code-docker.git
+cd t3code-docker
+cp .env.example .env
+docker compose up -d
+# Or headless:
+docker compose -f docker-compose.headless.yml up -d
+```
+
+### Option 2: `docker run`
+
+```bash
+docker run -d \
+  --name t3code \
+  --hostname t3code \
+  --restart unless-stopped \
+  --init \
+  --shm-size 1gb \
+  --stop-timeout 45 \
+  -p 3080:3080 \
+  -e TZ=Asia/Shanghai \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -v "$PWD/data/gateway:/data/gateway" \
+  -v "$PWD/data/t3:/data/t3" \
+  -v "$PWD/data/providers:/data/providers" \
+  -v "$PWD/data/home:/home/coder" \
+  -v "$PWD/data/snapshots:/data/snapshots" \
+  -v "$PWD/workspace:/workspace" \
+  ghcr.io/misaka-link/t3code-docker:latest
+```
+
+### Access URLs
+
+| Entrypoint | URL | Notes |
+|---|---|---|
+| T3 Code WebUI | `http://<host-ip>:3080/` | Official T3 Code workspace |
+| Web Admin Console | `http://<host-ip>:3080/admin` | Engine status, updates, T3 Connect, Providers, Snapshots & Security |
+| First-Boot Setup | `http://<host-ip>:3080/` or `/admin` | Shown automatically when `AUTH_TOKEN` is unset |
+| On-Demand VNC Desktop | `http://<host-ip>:3080/vnc` | `:latest` only (`404` on `:headless`) |
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `PROXY_PORT` / `PROXY_HOST` | `3080` / `0.0.0.0` | Unified port & bind address for WebUI, Admin, and VNC |
+| `AUTH_TOKEN` | *(empty)* | Initial admin password; empty triggers setup wizard |
+| `SESSION_SECRET` | *(auto-generated)* | Cookie signing secret persisted under `/data/gateway` |
+| `ADMIN_PATH` | `/admin` | Admin console path (hot-editable in UI) |
+| `VNC_PATH` | `/vnc` | VNC desktop path (hot-editable in UI, `:latest` only) |
+| `ENVIRONMENT_LABEL` | `T3 Code Docker` | Display name shown in T3 Code & T3 Connect |
+| `DEFAULT_LOCALE` | `zh-CN` | Initial UI locale (`zh-CN` / `en-US`) |
+| `RELEASE_CHANNEL` | `stable` | Update channel (`stable` / `nightly`) |
+| `VERSIONS_MIN_FREE_MB` | `1536` | Minimum free disk space required before version installs |
+| `PUID` / `PGID` | `1000` / `1000` | Worker `coder` UID/GID; set to `0` / `0` for root worker mode |
+| `TZ` | `Asia/Shanghai` | Container timezone |
+| `T3_PREINSTALL` | `core` | First-boot Agent CLI preinstall strategy (`core` / `all` / `none`) |
+| `DESKTOP_WIDTH` / `DESKTOP_HEIGHT` | `1920` / `1080` | Default VNC resolution (`:latest` only) |
+| `DESKTOP_IDLE_MINUTES` | `30` | Idle auto-hibernate timeout in minutes (`0` disables) |
+| `TRUST_PROXY` | `0` | Set to `1` behind Nginx / Caddy / Cloudflare Tunnel |
+| `PUBLIC_URL` | *(empty)* | External base URL (e.g. `https://t3.example.com`) |
+| `ALLOW_PUBLIC_WEBHOOKS` | *(empty, off by default)* | Leave empty to control via Admin UI; set to `1` to force-allow `/api/hooks/:hookId/:token` (verified by T3 token) |
+| `ALLOW_GUEST_SHARING` | *(empty, off by default)* | Leave empty to control via Admin UI; set to `1` to force-allow `/api/guest/*`, `/guest/*` & `/share/*` (verified by T3 share token) |
+| `DISABLE_TELEMETRY` | `true` *(telemetry off by default)* | Telemetry for T3 & Antigravity is disabled by default; leave empty to control via UI, set `0` to opt in, or `1` to force off |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | *(empty)* | Outbound proxy injected into worker plane only |
+| `NO_PROXY` | `localhost,127.0.0.1,::1` | Proxy bypass list |
+
+See [`.env.example`](../.env.example) for the full template.
+
+---
+
+## Advanced Deployment
+
+### Root-Permission Container Orchestration
+
+By default, `t3code-docker` runs the work plane as unprivileged `PUID=1000` / `PGID=1000` with `cap_drop: [ALL]` and `no-new-privileges:true`. If you need root privileges inside the container (for `apt install`, privileged ports, or root-owned host volumes), choose either mode below:
+
+#### Mode A: Standard Root Mode (Recommended)
+
+Set `user: "0:0"`, `PUID: "0"`, `PGID: "0"` ([entrypoint.sh](../docker/entrypoint.sh) maps `coder` via `usermod -o` / `groupmod -o`), and **remove `security_opt`, `cap_drop`, and `cap_add`** to restore Docker's full default root capabilities:
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # Use :headless for no-GUI variant
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      PROXY_PORT: "3080"
+      AUTH_TOKEN: ""
+      ADMIN_PATH: "/admin"
+      VNC_PATH: "/vnc"
+      ENVIRONMENT_LABEL: "T3 Code Docker"
+      DEFAULT_LOCALE: "en-US"
+      RELEASE_CHANNEL: "stable"
+      PUID: "0"
+      PGID: "0"
+      TZ: "UTC"
+      T3_PREINSTALL: "core"
+      DESKTOP_WIDTH: "1920"
+      DESKTOP_HEIGHT: "1080"
+      DESKTOP_IDLE_MINUTES: "30"
+      TRUST_PROXY: "0"
+      PUBLIC_URL: ""
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+```
+
+<details>
+<summary><b>Equivalent <code>docker run</code> Root Command</b></summary>
+
+```bash
+docker run -d \
+  --name t3code \
+  --hostname t3code \
+  --user 0:0 \
+  --restart unless-stopped \
+  --init \
+  --shm-size 1gb \
+  --stop-timeout 45 \
+  -p 3080:3080 \
+  -e TZ=UTC \
+  -e PUID=0 \
+  -e PGID=0 \
+  -v "$PWD/data/gateway:/data/gateway" \
+  -v "$PWD/data/t3:/data/t3" \
+  -v "$PWD/data/providers:/data/providers" \
+  -v "$PWD/data/home:/home/coder" \
+  -v "$PWD/data/snapshots:/data/snapshots" \
+  -v "$PWD/workspace:/workspace" \
+  ghcr.io/misaka-link/t3code-docker:latest
+```
+
+</details>
+
+#### Mode B: Privileged Root Mode (`privileged: true`)
+
+Use only when host kernel privileges (`mount`, `iptables`, Docker-in-Docker) are required. Prefer fine-grained `cap_add` (e.g. `NET_ADMIN`, `SYS_ADMIN`) when possible:
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    privileged: true
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "UTC"
+      PUID: "0"
+      PGID: "0"
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+> [!WARNING]
+> **Security Notes for Root Mode**:
+> 1. **Gateway isolation disabled**: `/data/gateway` and `/data/snapshots` rely on `root:root (0700)` to block `coder` agents; under `PUID=0`, agents also run as UID `0` and can read gateway secrets.
+> 2. **Host ownership**: Files created under `./workspace` and `./data/*` will be owned by `root:root`.
+> 3. **CLI limitations**: Claude Code refuses `--dangerously-skip-permissions` when running as UID `0` (`root`).
+
+### Reverse Proxy & Public Domain
+
+When running behind Nginx, Caddy, or Cloudflare Tunnel, set `TRUST_PROXY=1` and `PUBLIC_URL=https://t3.example.com`, and forward `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, plus WebSocket `Upgrade` / `Connection` headers.
+
+### ARM64 Hosts
+
+Both `:latest` and `:headless` publish native multi-arch (`linux/amd64` + `linux/arm64`) manifests:
+
+```bash
+docker image inspect ghcr.io/misaka-link/t3code-docker:latest -f '{{.Architecture}}'
+docker run --rm ghcr.io/misaka-link/t3code-docker:latest node -p process.arch
+```
+
+---
+
+## Local Development
+
+```bash
+pnpm install
+pnpm build
+pnpm typecheck
+pnpm test
+```
+
+See **[Architecture & Engineering Specification (`docs/ARCHITECTURE.md`)](../docs/ARCHITECTURE.md)** for full design details.
+
+---
+
+## Acknowledgements
+
+- [pingdotgg/t3code](https://github.com/pingdotgg/t3code)
+- [misaka-link/deepseek-harness-docker](https://github.com/misaka-link/deepseek-harness-docker)

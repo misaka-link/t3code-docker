@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as tar from "tar";
@@ -29,6 +30,66 @@ const SnapshotManifestSchema = z.object({
   t3Version: z.string().nullable(),
 });
 type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
+
+const ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA = new Set([
+  "tools",
+  "logs",
+  "browser-artifacts",
+  "worktrees",
+  "worktree-checkouts",
+  "provider-status-cache",
+]);
+
+/**
+ * Decides whether a relative path inside `$T3CODE_HOME/userdata` should be omitted
+ * from a snapshot archive so rebuildable caches, speech models, managed provider
+ * binaries, and git worktrees do not bloat or break backups.
+ */
+export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return false;
+
+  const segments = normalized.split("/");
+  const top = segments[0]!;
+  const base = segments[segments.length - 1]!;
+
+  if (ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA.has(top)) {
+    return true;
+  }
+
+  // Always exclude SQLite WAL/SHM/journal sidecar files (consistent backup handles main DB)
+  if (base.endsWith("-wal") || base.endsWith("-shm") || base.endsWith("-journal")) {
+    return true;
+  }
+
+  // Local Whisper / Silero VAD ONNX speech models (hundreds of MB to GBs, re-downloadable)
+  if (top === "speech" && segments[1] === "models") {
+    return true;
+  }
+
+  // Managed native provider binary caches under userdata/providers/**
+  if (top === "providers") {
+    if (
+      segments.includes("antigravity-acp") &&
+      (segments.includes("versions") ||
+        segments.includes(".staging") ||
+        base === "active.json")
+    ) {
+      return true;
+    }
+    if (segments.includes("codex-runtime") || segments.includes("managed-runtime")) {
+      return true;
+    }
+  }
+
+  if (scope === "config") {
+    if (base.includes(".sqlite") || top === "attachments" || top === "speech") {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 export function isUnsafeArchiveEntryPath(entryPath: string): boolean {
   const normalized = entryPath.replace(/\\/g, "/");
@@ -324,13 +385,10 @@ export class SnapshotService {
   private async stageUserdata(srcDir: string, destDir: string, scope: SnapshotScope): Promise<void> {
     const entries = await fs.readdir(srcDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name === "tools" || entry.name === "logs" || entry.name === "browser-artifacts") {
+      if (entry.isSymbolicLink() || shouldExcludeUserdataEntry(entry.name, scope)) {
         continue;
       }
       const isSqlite = entry.name.includes(".sqlite");
-      if (scope === "config" && isSqlite) continue;
-      if (entry.name.endsWith("-wal") || entry.name.endsWith("-shm")) continue;
-
       const srcPath = path.join(srcDir, entry.name);
       const destPath = path.join(destDir, entry.name);
 
@@ -339,9 +397,47 @@ export class SnapshotService {
       } else if (entry.isFile()) {
         await fs.copyFile(srcPath, destPath);
       } else if (entry.isDirectory()) {
-        await fs.cp(srcPath, destPath, { recursive: true, dereference: false });
+        await fs.cp(srcPath, destPath, {
+          recursive: true,
+          dereference: false,
+          filter: (candidate) => {
+            try {
+              if (fsSync.lstatSync(candidate).isSymbolicLink()) return false;
+            } catch {
+              return false;
+            }
+            const rel = path.relative(srcDir, candidate);
+            if (!rel || rel === ".") return true;
+            return !shouldExcludeUserdataEntry(rel, scope);
+          },
+        });
+        await this.pruneEmptyDirectories(destPath);
       }
     }
+  }
+
+  private async pruneEmptyDirectories(dirPath: string): Promise<boolean> {
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    let hasContent = false;
+    for (const entry of entries) {
+      const childPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const empty = await this.pruneEmptyDirectories(childPath);
+        if (!empty) hasContent = true;
+      } else {
+        hasContent = true;
+      }
+    }
+    if (!hasContent) {
+      await fs.rm(dirPath, { recursive: true, force: true }).catch(() => undefined);
+      return true;
+    }
+    return false;
   }
 
   private async applyRestoredUserdata(
@@ -358,20 +454,93 @@ export class SnapshotService {
       }
     }
 
-    const entries = await fs.readdir(unpackedDir, { withFileTypes: true });
-    for (const entry of entries) {
-      const isSqlite = entry.name.includes(".sqlite");
-      if (scope === "config" && isSqlite) continue;
+    await this.syncRestoredDirectory(unpackedDir, liveDir, "", scope);
+  }
+
+  /**
+   * Recursively merges unpacked snapshot files into live `userdata/` while strictly
+   * respecting `shouldExcludeUserdataEntry(relPath, scope)` so excluded live caches
+   * (`speech/models`, `providers/**\/antigravity-acp/versions`, `worktrees`, and in
+   * `config` scope `attachments`/`*.sqlite`) are NEVER wiped on restore.
+   */
+  private async syncRestoredDirectory(
+    unpackedDir: string,
+    liveDir: string,
+    relPrefix: string,
+    scope: SnapshotScope,
+  ): Promise<void> {
+    await fs.mkdir(liveDir, { recursive: true });
+    const unpackedEntries = await fs.readdir(unpackedDir, { withFileTypes: true });
+    const unpackedNames = new Set<string>();
+
+    for (const entry of unpackedEntries) {
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (shouldExcludeUserdataEntry(relPath, scope)) {
+        continue;
+      }
+      unpackedNames.add(entry.name);
       const src = path.join(unpackedDir, entry.name);
       const dst = path.join(liveDir, entry.name);
+
       if (entry.isFile()) {
+        const dstStat = await fs.lstat(dst).catch(() => null);
+        if (dstStat?.isDirectory()) {
+          await this.removeNonExcludedTree(dst, relPath, scope);
+        }
         const buf = await fs.readFile(src);
         await writeFileAtomic(dst, buf);
       } else if (entry.isDirectory()) {
-        await fs.rm(dst, { recursive: true, force: true });
-        await fs.cp(src, dst, { recursive: true });
+        const dstStat = await fs.lstat(dst).catch(() => null);
+        if (dstStat && !dstStat.isDirectory()) {
+          await fs.rm(dst, { force: true });
+        }
+        await this.syncRestoredDirectory(src, dst, relPath, scope);
       }
     }
+
+    // Remove stale non-excluded entries inside restored subdirectories (never touching top-level
+    // directories absent from partial archives or any excluded live descendants).
+    if (relPrefix) {
+      const liveEntries = await fs.readdir(liveDir, { withFileTypes: true }).catch(() => []);
+      for (const liveEntry of liveEntries) {
+        if (unpackedNames.has(liveEntry.name)) continue;
+        const childRel = `${relPrefix}/${liveEntry.name}`;
+        if (shouldExcludeUserdataEntry(childRel, scope)) continue;
+        const childLivePath = path.join(liveDir, liveEntry.name);
+        if (liveEntry.isDirectory()) {
+          await this.removeNonExcludedTree(childLivePath, childRel, scope);
+        } else {
+          await fs.rm(childLivePath, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  private async removeNonExcludedTree(
+    dirPath: string,
+    relPrefix: string,
+    scope: SnapshotScope,
+  ): Promise<boolean> {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => []);
+    let keptAny = false;
+    for (const entry of entries) {
+      const childRel = `${relPrefix}/${entry.name}`;
+      if (shouldExcludeUserdataEntry(childRel, scope)) {
+        keptAny = true;
+        continue;
+      }
+      const childPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const childKept = await this.removeNonExcludedTree(childPath, childRel, scope);
+        if (childKept) keptAny = true;
+      } else {
+        await fs.rm(childPath, { force: true }).catch(() => undefined);
+      }
+    }
+    if (!keptAny) {
+      await fs.rm(dirPath, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return keptAny;
   }
 
   private async backupSqliteConsistent(srcDb: string, destDb: string): Promise<void> {

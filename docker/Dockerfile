@@ -35,7 +35,8 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.2.0
+ARG SUITE_VERSION=0.2.1
+LABEL org.opencontainers.image.version="${SUITE_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Core system, compiler toolchain, developer CLIs, T3 ServerBrowser 17 t64 libs & CJK + Color Emoji fonts

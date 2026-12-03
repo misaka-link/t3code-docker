@@ -29,6 +29,7 @@ import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
 import type { ProviderToolchainService } from "../providers/provider-service.js";
 import {
   GATEWAY_SESSION_COOKIE,
+  extractUpstreamT3SessionCookies,
   resolveClientIp,
   verifyWebSocketOrigin,
   type GatewayAuthService,
@@ -362,40 +363,51 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
   });
 
   // T3 Connect & Access / Pairing
+  const extractConnectCookie = (req: FastifyRequest): string | undefined =>
+    extractUpstreamT3SessionCookies(req.headers.cookie, supervisor.getSessionCookieName());
+
   app.get(`${GATEWAY_API_PREFIX}/connect/status`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
-    return connectService.getStatus();
+    return connectService.getStatus(extractConnectCookie(req));
+  });
+
+  app.post(`${GATEWAY_API_PREFIX}/connect/reachability`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    return connectService.checkReachability(extractConnectCookie(req));
   });
 
   app.post(`${GATEWAY_API_PREFIX}/connect/toggle`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const body = ConnectToggleRequestSchema.parse(req.body);
-    return connectService.toggle(body.enabled, body.restartImmediately);
+    return connectService.toggle(body.enabled, body.restartImmediately, extractConnectCookie(req));
   });
 
   app.post(`${GATEWAY_API_PREFIX}/connect/preferences`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const body = ConnectPreferencesRequestSchema.parse(req.body);
-    return connectService.updatePreferences({
-      ...(body.publishAgentActivity !== undefined
-        ? { publishAgentActivity: body.publishAgentActivity }
-        : {}),
-      ...(body.holdWebhooksWhileOffline !== undefined
-        ? { holdWebhooksWhileOffline: body.holdWebhooksWhileOffline }
-        : {}),
-    });
+    return connectService.updatePreferences(
+      {
+        ...(body.publishAgentActivity !== undefined
+          ? { publishAgentActivity: body.publishAgentActivity }
+          : {}),
+        ...(body.holdWebhooksWhileOffline !== undefined
+          ? { holdWebhooksWhileOffline: body.holdWebhooksWhileOffline }
+          : {}),
+      },
+      extractConnectCookie(req),
+    );
   });
 
   app.post(`${GATEWAY_API_PREFIX}/connect/devices/:code`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const { code } = req.params as { code: string };
     const { action } = ConnectDeviceActionSchema.parse(req.body);
-    return connectService.manageDevice(code, action);
+    return connectService.manageDevice(code, action, extractConnectCookie(req));
   });
 
   app.post(`${GATEWAY_API_PREFIX}/connect/logout`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
-    return connectService.logout();
+    return connectService.logout(extractConnectCookie(req));
   });
 
   app.get(`${GATEWAY_API_PREFIX}/access/sessions`, async (req, reply) => {
@@ -449,6 +461,12 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
       ...(body.theme ? { theme: body.theme } : {}),
       ...(body.trustProxy !== undefined ? { trustProxy: body.trustProxy } : {}),
       ...(body.publicUrl !== undefined ? { publicUrl: body.publicUrl } : {}),
+      ...(body.allowPublicWebhooks !== undefined
+        ? { allowPublicWebhooks: body.allowPublicWebhooks }
+        : {}),
+      ...(body.allowGuestSharing !== undefined
+        ? { allowGuestSharing: body.allowGuestSharing }
+        : {}),
       ...(body.releaseChannel ? { releaseChannel: body.releaseChannel } : {}),
       ...(body.releaseBaseUrl !== undefined ? { releaseBaseUrl: body.releaseBaseUrl } : {}),
       ...(body.environmentLabel !== undefined

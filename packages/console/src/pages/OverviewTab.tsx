@@ -198,7 +198,7 @@ export function OverviewTab(props: {
           className="h-72 overflow-y-auto rounded-lg bg-[var(--code-bg)] border border-[var(--border)] p-3 font-mono text-[11px] leading-relaxed space-y-0.5"
         >
           {logs.length === 0 ? (
-            <div className="text-[var(--muted-foreground)]">Waiting for server logs…</div>
+            <div className="text-[var(--muted-foreground)]">{t.overview.waitingLogs}</div>
           ) : (
             logs.map((item) => (
               <div key={item.id} className="break-all">

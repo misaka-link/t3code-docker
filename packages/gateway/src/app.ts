@@ -9,23 +9,34 @@ import fastifyMultipart from "@fastify/multipart";
 import fastifyStatic from "@fastify/static";
 import httpProxy from "http-proxy";
 import { ZodError } from "zod";
-import { GATEWAY_ASSETS_PREFIX, GATEWAY_INTERNAL_PREFIX } from "@t3-docker/shared";
+import {
+  GATEWAY_ASSETS_PREFIX,
+  GATEWAY_INTERNAL_PREFIX,
+  type GatewayPersistedConfig,
+} from "@t3-docker/shared";
 import {
   GATEWAY_SESSION_COOKIE,
+  stripGatewaySessionCookie,
   verifyWebSocketOrigin,
 } from "./security/auth-service.js";
 import { registerGatewayApiRoutes, type GatewayServices } from "./routes/api-routes.js";
 import { fileExists } from "./utils/atomic-fs.js";
 
 function parseCookiesFromHeader(cookieHeader: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   if (!cookieHeader) return out;
   for (const part of cookieHeader.split(";")) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
     const k = part.slice(0, eq).trim();
     const v = part.slice(eq + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // Ignore malformed percent-encoding instead of crashing the upgrade handler
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -36,13 +47,18 @@ function resolveConsoleDistDir(configuredDir: string): string {
   return path.resolve(here, "../../console/dist");
 }
 
-function buildUpstreamStartingHtml(locale: "zh-CN" | "en-US", adminPath: string): string {
+function buildUpstreamStartingHtml(
+  locale: "zh-CN" | "en-US",
+  adminPath: string,
+  showAdminLink = true,
+): string {
   const isZh = locale === "zh-CN";
   const title = isZh ? "正在启动 T3 Code 服务…" : "Starting T3 Code Server…";
   const desc = isZh
     ? "核心引擎正在准备运行环境，就绪后将自动进入工作区。"
     : "The T3 Code backend is warming up and will open automatically once ready.";
   const btn = isZh ? "打开管理控制台" : "Open Admin Console";
+  const actionHtml = showAdminLink ? `\n    <a href="${adminPath}">${btn}</a>` : "";
 
   return `<!DOCTYPE html>
 <html lang="${locale}" class="dark">
@@ -66,11 +82,92 @@ function buildUpstreamStartingHtml(locale: "zh-CN" | "en-US", adminPath: string)
   <div class="card">
     <span class="dot"></span>
     <h1>${title}</h1>
-    <p>${desc}</p>
-    <a href="${adminPath}">${btn}</a>
+    <p>${desc}</p>${actionHtml}
   </div>
 </body>
 </html>`;
+}
+
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CONTROL_OR_DELIM_RE = /[\x00-\x1f\x7f\\#?]/;
+const UNSAFE_ENCODED_SEQ_RE = /%(?:2f|5c|00|23|25)/i;
+const STRICT_WEBHOOK_PATH_RE = /^\/api\/hooks\/[^/]+\/[^/]+$/;
+
+function hasUnsafePathTraversal(rawPathname: string): boolean {
+  if (
+    !rawPathname.startsWith("/") ||
+    rawPathname.includes("//") ||
+    UNSAFE_CONTROL_OR_DELIM_RE.test(rawPathname) ||
+    UNSAFE_ENCODED_SEQ_RE.test(rawPathname)
+  ) {
+    return true;
+  }
+  let decoded = rawPathname;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return true;
+  }
+  if (decoded.includes("//") || UNSAFE_CONTROL_OR_DELIM_RE.test(decoded)) {
+    return true;
+  }
+  const segments = decoded.split("/");
+  return segments.some((seg) => seg === ".." || seg === ".");
+}
+
+/**
+ * Determines whether a request pathname may bypass the gateway cookie gate when
+ * the administrator has explicitly enabled public webhooks or guest thread sharing.
+ * Always rejects path traversal, fragments (`#`), encoded slashes (`%2f`), double-encoding
+ * (`%25*`), repeated slashes (`//`), and never matches gateway/admin/VNC routes.
+ */
+export function isPublicPassthroughPath(
+  pathname: string,
+  cfg: Pick<GatewayPersistedConfig, "allowPublicWebhooks" | "allowGuestSharing">,
+  method = "GET",
+): boolean {
+  if (hasUnsafePathTraversal(pathname)) {
+    return false;
+  }
+
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+
+  const upperMethod = method.toUpperCase();
+
+  if (cfg.allowPublicWebhooks) {
+    // Upstream Scheduled Task webhook endpoint: /api/hooks/:hookId/:token
+    if (
+      STRICT_WEBHOOK_PATH_RE.test(decoded) &&
+      ["GET", "POST", "PUT", "PATCH", "HEAD"].includes(upperMethod)
+    ) {
+      return true;
+    }
+  }
+
+  if (cfg.allowGuestSharing) {
+    const isGuestSubpath =
+      (decoded.startsWith("/api/guest/") && decoded.length > "/api/guest/".length) ||
+      (decoded.startsWith("/guest/") && decoded.length > "/guest/".length) ||
+      (decoded.startsWith("/share/") && decoded.length > "/share/".length);
+    if (isGuestSubpath) {
+      return true;
+    }
+    // Allow read-only static Vite SPA bundles needed to render guest pages
+    if (
+      (upperMethod === "GET" || upperMethod === "HEAD") &&
+      decoded.startsWith("/assets/") &&
+      decoded.length > "/assets/".length
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export async function buildGatewayApp(services: GatewayServices): Promise<FastifyInstance> {
@@ -134,10 +231,43 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     xfwd: true,
   });
 
-  t3Proxy.on("error", (_err, _req, res) => {
+  // Never leak the privileged gateway admin cookie (`t3gw_session`) to unprivileged worker processes
+  const stripGatewayCookieOnProxyReq = (proxyReq: {
+    getHeader: (name: string) => unknown;
+    setHeader: (name: string, value: string) => void;
+    removeHeader: (name: string) => void;
+  }) => {
+    const raw = proxyReq.getHeader("cookie");
+    const cookieStr = Array.isArray(raw) ? raw.join("; ") : typeof raw === "string" ? raw : undefined;
+    const filtered = stripGatewaySessionCookie(cookieStr);
+    if (filtered) {
+      proxyReq.setHeader("cookie", filtered);
+    } else {
+      proxyReq.removeHeader("cookie");
+    }
+  };
+  t3Proxy.on("proxyReq", stripGatewayCookieOnProxyReq);
+  t3Proxy.on("proxyReqWs", stripGatewayCookieOnProxyReq);
+
+  const dropCookiesOnVncProxyReq = (proxyReq: { removeHeader: (name: string) => void }) => {
+    proxyReq.removeHeader("cookie");
+  };
+  vncProxy.on("proxyReq", dropCookiesOnVncProxyReq);
+  vncProxy.on("proxyReqWs", dropCookiesOnVncProxyReq);
+
+  t3Proxy.on("error", (_err, req, res) => {
     if (res && "writeHead" in res && !res.headersSent) {
+      const acceptsHtml = (req?.headers?.accept ?? "").includes("text/html");
+      if (!acceptsHtml) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "T3 Code upstream not ready yet." }));
+        return;
+      }
       const cfg = services.configStore.get();
-      const html = buildUpstreamStartingHtml(cfg.locale, cfg.adminPath);
+      const cookies = parseCookiesFromHeader(req?.headers?.cookie);
+      const hasGwSession =
+        services.authService.verifySessionToken(cookies[GATEWAY_SESSION_COOKIE]) !== null;
+      const html = buildUpstreamStartingHtml(cfg.locale, cfg.adminPath, hasGwSession);
       res.writeHead(502, { "Content-Type": "text/html; charset=utf-8" });
       res.end(html);
     }
@@ -183,18 +313,23 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     }
 
     // 3. Enforce Gateway Setup / Authentication Gate before VNC or T3 WebUI
+    // Optional opt-in passthrough for upstream self-authenticated public routes
+    // (Scheduled Task Webhooks `/api/hooks/:hookId/:token` & Guest Sharing `/api/guest/*`),
+    // only active after initial gateway setup is completed.
     const gwSession = services.authService.verifySessionToken(req.cookies[GATEWAY_SESSION_COOKIE]);
     const acceptsHtml = (req.headers.accept ?? "").includes("text/html");
+    const setupRequired = services.authService.isSetupRequired();
+    const allowPassthrough = !setupRequired && isPublicPassthroughPath(pathname, cfg, req.method);
 
-    if (services.authService.isSetupRequired() || !gwSession) {
+    if (setupRequired || (!gwSession && !allowPassthrough)) {
       if (req.method === "GET" && acceptsHtml) {
         return reply.redirect(`${cfg.adminPath}?next=${encodeURIComponent(rawUrl)}`);
       }
       return reply.code(401).send({ ok: false, code: "UNAUTHORIZED", error: "Gateway authentication required." });
     }
 
-    // 4. Dynamic On-Demand VNC Desktop (`vncPath`)
-    if (pathname === cfg.vncPath || pathname.startsWith(`${cfg.vncPath}/`)) {
+    // 4. Dynamic On-Demand VNC Desktop (`vncPath`) — never bypassed by passthrough
+    if (gwSession && (pathname === cfg.vncPath || pathname.startsWith(`${cfg.vncPath}/`))) {
       if (!services.desktopSupervisor.supported) {
         return reply.code(404).send({
           ok: false,
@@ -228,9 +363,10 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
         return reply
           .code(503)
           .type("text/html; charset=utf-8")
-          .send(buildUpstreamStartingHtml(cfg.locale, cfg.adminPath));
+          .send(buildUpstreamStartingHtml(cfg.locale, cfg.adminPath, gwSession !== null));
       }
     } else if (
+      gwSession &&
       req.method === "GET" &&
       pathname === "/" &&
       acceptsHtml &&

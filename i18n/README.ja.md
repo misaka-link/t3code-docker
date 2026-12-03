@@ -1,0 +1,197 @@
+<div align="center">
+
+# T3 Code Docker
+
+[简体中文](../README.md) · [English](README.en.md) · **日本語** · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Русский](README.ru.md) · [Português](README.pt.md)
+
+公式 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 向けの本番コンテナスイート<br>
+T3 公式スタイル Web Admin ゲートウェイ · 無改変ホットアップデート · T3 Connect 管理 · オンデマンド VNC デスクトップを 1 コマンドで起動。
+
+[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](../package.json)
+[![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
+[![Arch](https://img.shields.io/badge/Arch-amd64_%C2%B7_arm64-6B7280?style=flat-square)](#イメージ選択)
+[![GHCR](https://img.shields.io/badge/GHCR-t3code--docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)
+
+**100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CSS v4** 構築 ｜ 公式バイナリ無改変（Zero Monkey-Patching）
+
+**[主な機能](#主な機能)** · **[イメージ選択](#イメージ選択)** · **[クイックスタート](#クイックスタート)** · **[環境変数](#環境変数)** · **[高度なデプロイ](#高度なデプロイ)** · **[ローカル開発](#ローカル開発)**
+
+<sub>[公式 T3 Code リポジトリ](https://github.com/pingdotgg/t3code) · [公式 Releases](https://github.com/pingdotgg/t3code/releases) · [本プロジェクト Releases](https://github.com/misaka-link/t3code-docker/releases) · [アーキテクチャ設計書](../docs/ARCHITECTURE.md)</sub>
+
+</div>
+
+## 主な機能
+
+| | |
+|---|---|
+| **公式同源 Web Admin** | 単一ポート（`:3080`）で WebUI（`/`）・管理画面（`/admin`）・VNC デスクトップ（`/vnc`）を提供。パス動的変更・日英中フォント・ダーク/ライトテーマ対応 |
+| **認証ゲート & 重複セッション防止** | 初回セットアップウィザード（`scrypt` ハッシュ + IP レート制限）。`T3AuthBridge` が `t3_session_*` と Singleflight ロックで重複トークン発行を防止 |
+| **無改変ホットアップデート & 自動ロールバック** | `Stable` / `Nightly` 対応、`SHA256SUMS` / `SHA-512` 検証、HTTP Range レジューム、事前スナップショット、30 秒ヘルスチェック失敗時の自動ロールバック |
+| **T3 Connect 可視化管理** | デバイスコード認証、認証保持オン/オフ切替、トンネル疎通/プロトコル（QUIC/HTTP2）診断、Live Activities 設定、接続デバイス承認 |
+| **オンデマンド VNC デスクトップ** | `:latest` は待機時 **0 MB RAM** で休止。起動時は稼働中の `t3 serve` に接続する T3 Desktop と有頭 Chromium（`localhost` OAuth 用）を提供 |
+| **3 モードブラウザ切替** | デフォルトの T3 内蔵 `preview_*` に加え、遅延起動型 `@t3-docker/desktop-browser-mcp` や独立ヘッドレス `@playwright/mcp` へ切替可能 |
+| **フル開発基盤 & 権限モード** | 両イメージ共通で `build-essential`/`git`/`gh`/`Node 22`/`Python3+uv`/`mise`/`op`/カラー絵文字を搭載。標準の非 root 隔離に加え [Root 権限起動](#root-権限でのコンテナオーケストレーション)にも対応 |
+| **安全なスナップショット** | オンライン整合 SQLite バックアップ（音声モデル・worktree・管理バイナリキャッシュを自動除外）、Zip-Slip 検証、保守ロック復元 |
+
+---
+
+## イメージ選択
+
+| | **フルデスクトップ版** | **ヘッドレス版** |
+|---|:---:|:---:|
+| **タグ** | **`:latest`** | **`:headless`**（別名 `:slim`） |
+| **ベース** | `node:22-trixie-slim` | `node:22-trixie-slim` |
+| **開発ツールチェーン・絵文字・CJK フォント** | ✅ 100% フル搭載 | ✅ 100% フル搭載 |
+| **T3 内蔵ヘッドレスブラウザ・管理画面・T3 Connect** | ✅ | ✅ |
+| **オンデマンド VNC (`/vnc`) + Chromium + T3 Desktop** | ✅（待機時 0 MB） | — |
+| **対応アーキテクチャ** | `amd64` + `arm64` | `amd64` + `arm64` |
+
+```bash
+docker pull ghcr.io/misaka-link/t3code-docker:latest
+docker pull ghcr.io/misaka-link/t3code-docker:headless
+```
+
+---
+
+## クイックスタート
+
+> [!TIP]
+> `AUTH_TOKEN` を空にすると初回アクセス時にパスワード設定ウィザードが開きます。
+
+### `docker compose`（推奨・標準隔離モード）
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # ヘッドレス版は :headless
+    container_name: t3code
+    hostname: t3code
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "Asia/Tokyo"
+      PUID: "1000"
+      PGID: "1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+### アクセス URL
+
+| 項目 | URL | 説明 |
+|---|---|---|
+| T3 Code WebUI | `http://<ホストIP>:3080/` | 公式 T3 Code ワークスペース |
+| 管理コンソール | `http://<ホストIP>:3080/admin` | 状態監視・更新・T3 Connect・Providers・スナップショット |
+| VNC デスクトップ | `http://<ホストIP>:3080/vnc` | `:latest` のみ |
+
+---
+
+## 環境変数
+
+| 変数名 | デフォルト | 説明 |
+|---|---|---|
+| `PROXY_PORT` / `PROXY_HOST` | `3080` / `0.0.0.0` | 統一リスンポート・バインドアドレス |
+| `AUTH_TOKEN` | *(空)* | 初期管理パスワード（空でウィザード起動） |
+| `ADMIN_PATH` / `VNC_PATH` | `/admin` / `/vnc` | 管理画面・VNC パス（動的変更可） |
+| `ENVIRONMENT_LABEL` | `T3 Code Docker` | T3 Code / T3 Connect 上の表示名 |
+| `DEFAULT_LOCALE` | `zh-CN` | 初期 UI 言語（`zh-CN` / `en-US`） |
+| `RELEASE_CHANNEL` | `stable` | 更新チャネル（`stable` / `nightly`） |
+| `PUID` / `PGID` | `1000` / `1000` | ワーカー UID/GID（`0` / `0` で Root 起動） |
+| `TZ` | `Asia/Shanghai` | タイムゾーン |
+| `T3_PREINSTALL` | `core` | 初回自動導入 Agent CLI（`core` / `all` / `none`） |
+| `TRUST_PROXY` / `PUBLIC_URL` | `0` / *(空)* | リバースプロキシ配下での設定 |
+| `ALLOW_PUBLIC_WEBHOOKS` | *(空・既定で無効)* | 空欄時は管理画面で切替。`1` で `/api/hooks/:hookId/:token` を透過許可 |
+| `ALLOW_GUEST_SHARING` | *(空・既定で無効)* | 空欄時は管理画面で切替。`1` で `/api/guest/*`・`/guest/*`・`/share/*` を透過許可 |
+| `DISABLE_TELEMETRY` | `true` *(既定で無効化)* | T3 / Antigravity のテレメトリは既定で無効。空欄時は画面制御、`0` で有効化、`1` で強制無効 |
+
+全項目テンプレートは [`.env.example`](../.env.example) を参照してください。
+
+---
+
+## 高度なデプロイ
+
+### Root 権限でのコンテナオーケストレーション
+
+コンテナ内で `apt install` や特権操作を行う場合は、以下のいずれかを使用します。
+
+#### 方式 A：標準 Root モード（推奨）
+
+`user: "0:0"` と `PUID: "0"` / `PGID: "0"` を指定し、`security_opt`・`cap_drop`・`cap_add` を削除します（[entrypoint.sh](../docker/entrypoint.sh) が `coder` を UID/GID `0` にマップします）：
+
+```yaml
+services:
+  t3code:
+    image: ghcr.io/misaka-link/t3code-docker:latest # ヘッドレス版は :headless
+    container_name: t3code
+    hostname: t3code
+    user: "0:0"
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 45s
+    pids_limit: 4096
+    ports:
+      - "3080:3080"
+    environment:
+      TZ: "Asia/Tokyo"
+      PUID: "0"
+      PGID: "0"
+    volumes:
+      - ./data/gateway:/data/gateway
+      - ./data/t3:/data/t3
+      - ./data/providers:/data/providers
+      - ./data/home:/home/coder
+      - ./data/snapshots:/data/snapshots
+      - ./workspace:/workspace
+```
+
+#### 方式 B：特権 Root モード（`privileged: true`）
+
+マウントや `iptables` 等のカーネル特権が必要な場合のみ、方式 A に `privileged: true`（または必要最小限の `cap_add`）を追加してください。
+
+> [!WARNING]
+> **Root 起動時の注意点**：
+> 1. `/data/gateway` および `/data/snapshots` の `0700` 隔離が無効化され、AI Agent からも読み取り可能になります。
+> 2. ホスト上の `./workspace` や `./data/*` の新規ファイル所有者が `root:root` になります。
+> 3. Claude Code は UID `0`（root）環境で `--dangerously-skip-permissions` の使用を拒否します。
+
+---
+
+## ローカル開発
+
+```bash
+pnpm install
+pnpm build
+pnpm typecheck
+pnpm test
+```
+
+詳細は **[システムアーキテクチャ設計書 (`docs/ARCHITECTURE.md`)](../docs/ARCHITECTURE.md)** をご覧ください。
+
+## 謝辞
+
+- [pingdotgg/t3code](https://github.com/pingdotgg/t3code)
+- [misaka-link/deepseek-harness-docker](https://github.com/misaka-link/deepseek-harness-docker)

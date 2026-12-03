@@ -4,6 +4,7 @@ import {
   type BrowserEngineMode,
   type ClientSyncPushRequest,
   type ClientSyncState,
+  type ConnectReachability,
   type ConnectStatus,
   type DesktopConfig,
   type DesktopStatus,
@@ -102,6 +103,11 @@ export const gatewayApi = {
     }),
 
   getConnectStatus: () => requestJson<ConnectStatus>("/connect/status"),
+
+  checkConnectReachability: () =>
+    requestJson<ConnectReachability>("/connect/reachability", {
+      method: "POST",
+    }),
 
   toggleConnect: (enabled: boolean, restartImmediately = true) =>
     requestJson<ConnectStatus>("/connect/toggle", {

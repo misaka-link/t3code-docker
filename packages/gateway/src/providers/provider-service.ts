@@ -86,12 +86,13 @@ export class ProviderToolchainService {
 
     const agents = await Promise.all(
       AGENT_PROVIDER_CATALOG.map(async (item) => {
-        const version = await this.probeBinaryVersion(item.binary);
+        const version = await this.probeAgentVersion(item);
         return {
           id: item.id,
           name: item.name,
           binary: item.binary,
           ...(item.npmPackage ? { npmPackage: item.npmPackage } : {}),
+          ...(item.managedByT3 ? { managedByT3: item.managedByT3 } : {}),
           installed: version !== null,
           version,
           installHint: item.installHint,
@@ -386,17 +387,20 @@ export class ProviderToolchainService {
 
   private async readJsonObject(
     filePath: string,
-  ): Promise<{ exists: boolean; doc: Record<string, unknown> }> {
+  ): Promise<{ exists: boolean; parseError?: boolean; doc: Record<string, unknown> }> {
     try {
       const raw = await fs.readFile(filePath, "utf8");
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return { exists: true, doc: parsed as Record<string, unknown> };
       }
-      return { exists: true, doc: {} };
+      return { exists: true, parseError: true, doc: {} };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
-      return { exists: code !== "ENOENT", doc: {} };
+      if (code === "ENOENT") {
+        return { exists: false, doc: {} };
+      }
+      return { exists: true, parseError: true, doc: {} };
     }
   }
 
@@ -411,7 +415,7 @@ export class ProviderToolchainService {
       typeof process.getuid === "function" &&
       process.getuid() === 0
     ) {
-      await runWorkerCommand({
+      const res = await runWorkerCommand({
         command: process.execPath,
         args: [
           "-e",
@@ -424,16 +428,23 @@ export class ProviderToolchainService {
         cwd: "/tmp",
         timeoutMs: 5_000,
       });
+      if (res.code !== 0) {
+        throw new Error(res.stderr.trim() || `Failed to write ${filePath} (exit ${res.code})`);
+      }
       return;
     }
     await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
     await writeFileAtomic(filePath, payload, 0o600);
   }
 
-  private async removeManagedMcpKeys(filePath: string): Promise<void> {
+  private async removeManagedMcpKeys(
+    filePath: string,
+    options?: { readonly removeFileIfEmpty?: boolean },
+  ): Promise<void> {
     const state = await this.readJsonObject(filePath);
     if (
       !state.exists ||
+      state.parseError ||
       !state.doc.mcpServers ||
       typeof state.doc.mcpServers !== "object" ||
       Array.isArray(state.doc.mcpServers)
@@ -449,6 +460,16 @@ export class ProviderToolchainService {
       }
     }
     if (!changed) return;
+
+    if (
+      options?.removeFileIfEmpty &&
+      Object.keys(mcpServers).length === 0 &&
+      Object.keys(state.doc).every((k) => k === "mcpServers")
+    ) {
+      await fs.rm(filePath, { force: true }).catch(() => undefined);
+      return;
+    }
+
     state.doc.mcpServers = mcpServers;
     await this.writeWorkerJsonFile(filePath, state.doc).catch(() => undefined);
   }
@@ -466,9 +487,18 @@ export class ProviderToolchainService {
 
     const settingsJsonPath = path.join(this.gatewayEnv.T3CODE_HOME, "userdata", "settings.json");
     const claudeJsonPath = path.join(this.gatewayEnv.CODER_HOME, ".claude.json");
+    const geminiMcpConfigPath = path.join(
+      this.gatewayEnv.CODER_HOME,
+      ".gemini",
+      "config",
+      "mcp_config.json",
+    );
 
     if (useNativeT3Mcp) {
       const settingsState = await this.readJsonObject(settingsJsonPath);
+      if (settingsState.exists && settingsState.parseError) {
+        return;
+      }
       const mcpServers =
         settingsState.doc.mcpServers &&
         typeof settingsState.doc.mcpServers === "object" &&
@@ -529,10 +559,18 @@ export class ProviderToolchainService {
       }
 
       await this.removeManagedMcpKeys(claudeJsonPath);
+      // T3 Code >= 0.1.14 injects userdata/settings.json mcpServers into Antigravity directly;
+      // clean up any stale managed keys from ~/.gemini/config/mcp_config.json only if present
+      // and delete the file if empty (a non-empty mcp_config.json disables Antigravity's
+      // built-in title/commit-message generation).
+      await this.removeManagedMcpKeys(geminiMcpConfigPath, { removeFileIfEmpty: true });
       return;
     }
 
     const claudeState = await this.readJsonObject(claudeJsonPath);
+    if (claudeState.exists && claudeState.parseError) {
+      return;
+    }
     const mcpServers =
       claudeState.doc.mcpServers &&
       typeof claudeState.doc.mcpServers === "object" &&
@@ -572,6 +610,156 @@ export class ProviderToolchainService {
     }
 
     await this.removeManagedMcpKeys(settingsJsonPath);
+    await this.removeManagedMcpKeys(geminiMcpConfigPath, { removeFileIfEmpty: true });
+  }
+
+  private async probeAgentVersion(
+    item: (typeof AGENT_PROVIDER_CATALOG)[number],
+  ): Promise<string | null> {
+    if (item.id === "antigravity") {
+      const managedVer = await this.probeManagedAntigravityVersion();
+      if (managedVer) {
+        return managedVer;
+      }
+    }
+
+    const candidates = [item.binary, ...(item.alternateBinaries ?? [])];
+    for (const bin of candidates) {
+      const ver = await this.probeBinaryVersion(bin);
+      if (ver) {
+        return ver;
+      }
+    }
+    return null;
+  }
+
+  private async isExecutableFile(targetPath: string): Promise<boolean> {
+    try {
+      const stat = await fs.stat(targetPath);
+      if (!stat.isFile()) return false;
+      if (process.platform !== "win32") {
+        await fs.access(targetPath, fs.constants.X_OK);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async findManagedAntigravityBinary(releaseDir: string): Promise<string | null> {
+    for (const exe of ["antigravity", "agy", "agy.exe"]) {
+      const candidate = path.join(releaseDir, exe);
+      if (await this.isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Detects T3 Code's native managed Antigravity CLI runtime installed under
+   * `$T3CODE_HOME/tools/antigravity-acp/<platform>-<arch>/`, `$T3CODE_HOME/userdata/tools/antigravity-acp/`,
+   * or `$T3CODE_HOME/userdata/providers/antigravity/<profile>/antigravity-acp/`.
+   */
+  public async probeManagedAntigravityVersion(): Promise<string | null> {
+    const candidateAcpDirs: string[] = [];
+
+    // 1. Current T3 Code tools layout: $T3CODE_HOME/tools/antigravity-acp[/<platform>-<arch>]
+    for (const toolsRoot of [
+      path.join(this.gatewayEnv.T3CODE_HOME, "tools", "antigravity-acp"),
+      path.join(this.gatewayEnv.T3CODE_HOME, "userdata", "tools", "antigravity-acp"),
+    ]) {
+      candidateAcpDirs.push(toolsRoot);
+      try {
+        const entries = await fs.readdir(toolsRoot, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isDirectory() && entry.name !== "versions" && entry.name !== ".staging") {
+            candidateAcpDirs.push(path.join(toolsRoot, entry.name));
+          }
+        }
+      } catch {
+        // Root may not exist yet; continue checking other roots
+      }
+    }
+
+    // 2. Profile-scoped layout: $T3CODE_HOME/userdata/providers/antigravity[/<profile>]/antigravity-acp
+    const agyProvidersRoot = path.join(
+      this.gatewayEnv.T3CODE_HOME,
+      "userdata",
+      "providers",
+      "antigravity",
+    );
+    candidateAcpDirs.push(path.join(agyProvidersRoot, "antigravity-acp"));
+    try {
+      const entries = await fs.readdir(agyProvidersRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          candidateAcpDirs.push(path.join(agyProvidersRoot, entry.name, "antigravity-acp"));
+        }
+      }
+    } catch {
+      // Directory may not exist yet
+    }
+
+    for (const acpDir of candidateAcpDirs) {
+      const activeFile = path.join(acpDir, "active.json");
+      try {
+        const raw = JSON.parse(await fs.readFile(activeFile, "utf8")) as {
+          releaseId?: unknown;
+          version?: unknown;
+        };
+        const releaseId = typeof raw.releaseId === "string" ? raw.releaseId.trim() : "";
+        const isSafeReleaseId =
+          Boolean(releaseId) &&
+          releaseId !== "." &&
+          releaseId !== ".." &&
+          !releaseId.includes("/") &&
+          !releaseId.includes("\\");
+
+        if (isSafeReleaseId) {
+          const releaseDir = path.join(acpDir, "versions", releaseId);
+          const exePath = await this.findManagedAntigravityBinary(releaseDir);
+          if (exePath) {
+            if (typeof raw.version === "string" && raw.version.trim()) {
+              return `${raw.version.trim()} (managed)`;
+            }
+            const verMatch = /(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?)/.exec(releaseId);
+            if (verMatch?.[1]) {
+              return `${verMatch[1]} (managed)`;
+            }
+            const probed = await this.probeBinaryVersion(exePath);
+            return probed ? `${probed} (managed)` : "managed";
+          }
+        }
+      } catch {
+        // Try fallback scan of versions/
+      }
+
+      const versionsDir = path.join(acpDir, "versions");
+      try {
+        const versionEntries = (await fs.readdir(versionsDir, { withFileTypes: true }))
+          .filter((e) => e.isDirectory())
+          .sort((a, b) =>
+            b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: "base" }),
+          );
+        for (const vEntry of versionEntries) {
+          const dir = path.join(versionsDir, vEntry.name);
+          const exePath = await this.findManagedAntigravityBinary(dir);
+          if (exePath) {
+            const verMatch = /(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?)/.exec(vEntry.name);
+            if (verMatch?.[1]) {
+              return `${verMatch[1]} (managed)`;
+            }
+            const probed = await this.probeBinaryVersion(exePath);
+            return probed ? `${probed} (managed)` : "managed";
+          }
+        }
+      } catch {
+        // Ignore missing versions directory
+      }
+    }
+
+    return null;
   }
 
   private async probeBinaryVersion(
