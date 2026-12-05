@@ -525,11 +525,13 @@ export class T3AuthBridge {
       return this.customExecutor.runT3Auth(subArgs);
     }
     const bin = await resolveT3Binary(this.gatewayEnv);
+    const cfg = this.configStore.get();
     return runWorkerCommand({
       command: bin,
       args: ["auth", ...subArgs],
       gatewayEnv: this.gatewayEnv,
-      workerEnv: this.configStore.get().workerEnv,
+      workerEnv: cfg.workerEnv,
+      releaseBaseUrl: cfg.releaseBaseUrl,
       timeoutMs: 15_000,
     });
   }

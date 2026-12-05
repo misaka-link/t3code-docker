@@ -28,6 +28,8 @@ const FORBIDDEN_CHILD_ENV_KEYS = new Set([
   "NODE_ENV",
   "ELECTRON_RUN_AS_NODE",
   "T3CODE_DESKTOP_CLI_LAUNCHER",
+  "T3_SERVICE_LAUNCHER_CONTEXT",
+  "RELEASE_BASE_URL",
   "DISPLAY",
   "DBUS_SESSION_BUS_ADDRESS",
   "AUTH_TOKEN",
@@ -72,6 +74,7 @@ export function buildCleanWorkerEnv(input: {
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly gatewayEnv: GatewayEnv;
   readonly workerEnv: WorkerEnvConfig;
+  readonly releaseBaseUrl?: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
 }): Record<string, string> {
   const source = input.baseEnv ?? process.env;
@@ -148,6 +151,20 @@ export function buildCleanWorkerEnv(input: {
     delete result.GEMINI_TELEMETRY_ENABLED;
     delete result.OTEL_SDK_DISABLED;
     delete result.AGY_TELEMETRY_DISABLED;
+  }
+
+  const effectiveReleaseBaseUrl = (
+    input.releaseBaseUrl !== undefined
+      ? input.releaseBaseUrl
+      : (input.gatewayEnv.RELEASE_BASE_URL ??
+          input.gatewayEnv.T3CODE_RELEASE_BASE_URL ??
+          result.T3CODE_RELEASE_BASE_URL ??
+          "")
+  ).trim();
+  if (effectiveReleaseBaseUrl) {
+    result.T3CODE_RELEASE_BASE_URL = effectiveReleaseBaseUrl;
+  } else {
+    delete result.T3CODE_RELEASE_BASE_URL;
   }
 
   for (const [customKey, customVal] of Object.entries(input.workerEnv.customVars)) {

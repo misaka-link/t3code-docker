@@ -24,6 +24,7 @@ services:
       - ENVIRONMENT_LABEL=${ENVIRONMENT_LABEL:-T3 Code Docker}
       - DEFAULT_LOCALE=${DEFAULT_LOCALE:-zh-CN}
       - RELEASE_CHANNEL=${RELEASE_CHANNEL:-stable}
+      - RELEASE_BASE_URL=${RELEASE_BASE_URL:-}
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
       - TZ=${TZ:-Asia/Shanghai}

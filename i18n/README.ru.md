@@ -7,7 +7,7 @@
 Готовый к продакшену Docker-комплект для официального [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 Web Admin шлюз в стиле T3 · Горячие обновления без патчей · Управление T3 Connect · VNC-рабочий стол по запросу одной командой.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.2-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -26,7 +26,7 @@ Web Admin шлюз в стиле T3 · Горячие обновления бе�
 |---|---|
 | **Web Admin в стиле T3** | Единый порт (`:3080`) для WebUI (`/`), консоли (`/admin`) и VNC (`/vnc`), горячее изменение путей, двуязычный интерфейс и светлая/тёмная темы |
 | **Шлюз безопасности и идемпотентный pairing** | Мастер первичного пароля (`scrypt` + IP rate limit); `T3AuthBridge` переиспользует `t3_session_*` без дублирования сессий |
-| **Горячие обновления и автооткат** | Каналы `Stable`/`Nightly`, проверка `SHA256SUMS`/`SHA-512`, докачка HTTP Range, снимок перед переключением и автооткат при сбое пробы |
+| **Горячие и связанные обновления (Protocol 4)** | Полная поддержка **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) для **Update everything** из клиента (предзагрузка `.deb` без простоя + синхронизация VNC в `:latest`, пробный бэкап SQLite и автооткат), а также мгновенное переключение в `/admin` |
 | **Управление T3 Connect** | Привязка по Device-Code, переключатель без повторного входа, диагностика доступности/протокола (`QUIC`/`HTTP2`), Live Activities и одобрение устройств |
 | **VNC-рабочий стол по запросу** | `:latest` в спящем режиме потребляет **0 МБ ОЗУ**; при запуске открывает T3 Desktop (подключённый к живому `t3 serve`) и Chromium для `localhost` OAuth |
 | **Полная база разработки и опциональный Root** | Полный набор инструментов (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, CJK/Emoji шрифты); по умолчанию изоляция двух UID, также поддерживается [запуск с правами Root](#оркестрация-контейнера-с-правами-root) |
@@ -98,6 +98,7 @@ services:
 | `AUTH_TOKEN` | *(пусто)* | Начальный пароль (пусто = веб-мастер) |
 | `ADMIN_PATH` / `VNC_PATH` | `/admin` / `/vnc` | Пути админ-панели и VNC |
 | `ENVIRONMENT_LABEL` | `T3 Code Docker` | Отображаемое имя инстанса |
+| `RELEASE_BASE_URL` | *(пусто)* | Необязательный URL зеркала релизов T3 (совместим с `T3CODE_RELEASE_BASE_URL`) |
 | `PUID` / `PGID` | `1000` / `1000` | UID/GID рабочего процесса (`0`/`0` для Root) |
 | `TRUST_PROXY` / `PUBLIC_URL` | `0` / *(пусто)* | Настройки за обратным прокси |
 | `ALLOW_PUBLIC_WEBHOOKS` | *(пусто, выкл.)* | Пусто = управление в Admin UI; `1` пропускает `/api/hooks/:hookId/:token` |

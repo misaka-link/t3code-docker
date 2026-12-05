@@ -8,9 +8,9 @@ if (!ymlPath || !debPath || !debFilename) {
 
 const ymlContent = fs.readFileSync(ymlPath, "utf8");
 const escaped = debFilename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const match = new RegExp(`url:\\s*${escaped}[\\s\\S]*?sha512:\\s*([A-Za-z0-9+/=]+)`).exec(
-  ymlContent,
-);
+const match = new RegExp(
+  `url:\\s*['"]?${escaped}['"]?\\s*(?:\\r?\\n)(?:(?!\\r?\\n\\s*-\\s+url:)[\\s\\S])*?sha512:\\s*([A-Za-z0-9+/=]+)`,
+).exec(ymlContent);
 
 if (!match || !match[1]) {
   throw new Error(`Could not find sha512 entry for ${debFilename} in ${ymlPath}`);

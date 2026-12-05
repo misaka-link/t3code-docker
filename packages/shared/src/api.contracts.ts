@@ -9,6 +9,7 @@ import {
 import {
   CustomRoutePathSchema,
   DesktopConfigSchema,
+  ReleaseBaseUrlSchema,
   WorkerEnvConfigSchema,
 } from "./config.schema.js";
 
@@ -332,7 +333,7 @@ export const UpdateGatewaySettingsRequestSchema = z.object({
   allowPublicWebhooks: z.boolean().optional(),
   allowGuestSharing: z.boolean().optional(),
   releaseChannel: z.enum(RELEASE_CHANNELS).optional(),
-  releaseBaseUrl: z.string().max(256).optional(),
+  releaseBaseUrl: ReleaseBaseUrlSchema.optional(),
   newPassword: z.string().min(6).max(128).optional(),
   revokeAllSessions: z.boolean().default(false),
 });

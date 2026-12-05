@@ -339,7 +339,10 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
       }
 
       if (services.desktopSupervisor.getState() !== "running") {
-        void services.desktopSupervisor.start().catch(() => undefined);
+        const supState = services.supervisor.getState();
+        if (supState !== "updating" && supState !== "maintenance") {
+          void services.desktopSupervisor.start().catch(() => undefined);
+        }
         return serveConsoleIndexHtml(reply);
       }
 

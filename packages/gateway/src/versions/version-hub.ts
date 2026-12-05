@@ -17,7 +17,16 @@ import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
 import { mergeNoProxy } from "../security/env-sanitizer.js";
 import type { SnapshotService } from "../snapshots/snapshot-service.js";
-import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
+import {
+  chownPathToCoderIfRoot,
+  isExactServiceVersion,
+  type PendingServiceUpdate,
+  type TerminalServiceUpdateOutcome,
+} from "../supervisor/service-protocol.js";
+import type {
+  RemoteSelfUpdateCoordinator,
+  T3ProcessSupervisor,
+} from "../supervisor/t3-supervisor.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
 import { getFreeDiskMb, runWorkerCommand, syncT3CliBinShim } from "../utils/cli-runner.js";
 
@@ -47,11 +56,23 @@ export interface FilteredReleaseInfo {
 }
 
 const RELEASE_CACHE_TTL_MS = 10 * 60_000;
-const RELEASE_TAG_REGEX = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
-const VERSION_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const RELEASE_TAG_REGEX = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
 const MIN_FORWARD_PROGRESS_BYTES = 64 * 1024;
 const MAX_CONSECUTIVE_STALLS = 6;
 const MAX_RESUME_SEGMENTS = 64;
+
+export function redactUrlForDiagnostics(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.search) {
+      parsed.search = "";
+      return `${parsed.toString()}?[redacted]`;
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.split("?")[0] ?? rawUrl;
+  }
+}
 
 export function parseSha256Sums(content: string, assetFilename: string): string | null {
   for (const rawLine of content.split(/\r?\n/)) {
@@ -70,7 +91,9 @@ export function parseElectronBuilderSha512(
   assetFilename: string,
 ): string | null {
   const escaped = assetFilename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const regex = new RegExp(`url:\\s*${escaped}[\\s\\S]*?sha512:\\s*([A-Za-z0-9+/=]+)`);
+  const regex = new RegExp(
+    `url:\\s*['"]?${escaped}['"]?\\s*(?:\\r?\\n)(?:(?!\\r?\\n\\s*-\\s+url:)[\\s\\S])*?sha512:\\s*([A-Za-z0-9+/=]+)`,
+  );
   const match = regex.exec(ymlContent);
   return match?.[1]?.trim() ?? null;
 }
@@ -80,7 +103,9 @@ export function parseElectronBuilderSize(
   assetFilename: string,
 ): number | null {
   const escaped = assetFilename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const regex = new RegExp(`url:\\s*${escaped}[\\s\\S]*?size:\\s*(\\d+)`);
+  const regex = new RegExp(
+    `url:\\s*['"]?${escaped}['"]?\\s*(?:\\r?\\n)(?:(?!\\r?\\n\\s*-\\s+url:)[\\s\\S])*?size:\\s*(\\d+)`,
+  );
   const match = regex.exec(ymlContent);
   if (!match?.[1]) return null;
   const parsed = Number.parseInt(match[1], 10);
@@ -98,6 +123,27 @@ export function resolveExpectedAssetName(
     return `T3-Code-${version}-${debArch}.deb`;
   }
   return `t3-${version}-linux-${normArch}.tar.gz`;
+}
+
+/**
+ * Appends path segments to `baseUrl` while preserving any query parameters (such as signed mirror tokens),
+ * matching upstream T3 Code's `releaseAssetUrl` semantics.
+ */
+export function buildReleaseAssetUrl(baseUrl: string, ...segments: readonly string[]): string {
+  const fallback = "https://github.com/pingdotgg/t3code/releases/download";
+  const trimmed = baseUrl.trim() || fallback;
+  try {
+    const parsed = new URL(trimmed);
+    parsed.pathname = [
+      parsed.pathname.replace(/\/+$/, ""),
+      ...segments.map((seg) => encodeURIComponent(seg)),
+    ].join("/");
+    return parsed.toString();
+  } catch {
+    return [trimmed.replace(/\/+$/, ""), ...segments.map((seg) => encodeURIComponent(seg))].join(
+      "/",
+    );
+  }
 }
 
 export function filterAndClassifyRelease(
@@ -197,6 +243,7 @@ export interface ResumableDownloadOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly chunkTimeoutMs?: number;
   readonly preferCurl?: boolean;
+  readonly signal?: AbortSignal;
   readonly onProgress?: (info: {
     readonly downloadedBytes: number;
     readonly totalBytes: number | null;
@@ -225,6 +272,10 @@ export async function downloadArchiveResumable(opts: ResumableDownloadOptions): 
   const useCurl = opts.preferCurl ?? process.platform === "linux";
 
   while (attempt < MAX_RESUME_SEGMENTS) {
+    if (opts.signal?.aborted) {
+      await fs.rm(partPath, { force: true }).catch(() => undefined);
+      throw new Error("Download aborted");
+    }
     attempt += 1;
     let beforeBytes = (await fs.stat(partPath).catch(() => null))?.size ?? 0;
 
@@ -246,6 +297,7 @@ export async function downloadArchiveResumable(opts: ResumableDownloadOptions): 
           resumeFrom: beforeBytes,
           totalBytes,
           ...(opts.env ? { env: opts.env } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
           ...(opts.onProgress ? { onProgress: (dl, tot) => opts.onProgress?.({ downloadedBytes: dl, totalBytes: tot, attempt }) } : {}),
         })
       : await runSingleFetchSegment({
@@ -254,8 +306,14 @@ export async function downloadArchiveResumable(opts: ResumableDownloadOptions): 
           resumeFrom: beforeBytes,
           totalBytes,
           chunkTimeoutMs: opts.chunkTimeoutMs ?? 25_000,
+          ...(opts.signal ? { signal: opts.signal } : {}),
           ...(opts.onProgress ? { onProgress: (dl, tot) => opts.onProgress?.({ downloadedBytes: dl, totalBytes: tot, attempt }) } : {}),
         });
+
+    if (opts.signal?.aborted) {
+      await fs.rm(partPath, { force: true }).catch(() => undefined);
+      throw new Error("Download aborted");
+    }
 
     if (outcome.discoveredTotalBytes && !totalBytes) {
       totalBytes = outcome.discoveredTotalBytes;
@@ -336,11 +394,16 @@ async function runSingleCurlSegment(params: {
   readonly resumeFrom: number;
   readonly totalBytes: number | null;
   readonly env?: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
   readonly onProgress?: (downloadedBytes: number, totalBytes: number | null) => void;
 }): Promise<SegmentOutcome> {
   return new Promise((resolve) => {
     const args = [
       "-fsSL",
+      "--proto",
+      "=https,http",
+      "--proto-redir",
+      "=https,http",
       "--connect-timeout",
       "20",
       "--speed-time",
@@ -381,15 +444,28 @@ async function runSingleCurlSegment(params: {
       child.kill("SIGKILL");
     }, 20 * 60_000);
 
+    const onAbort = () => {
+      child.kill("SIGKILL");
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        child.kill("SIGKILL");
+      } else {
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
     child.once("error", (err) => {
       clearInterval(pollTimer);
       clearTimeout(maxSegmentTimer);
+      params.signal?.removeEventListener("abort", onAbort);
       resolve({ ok: false, error: formatTransferError(err) });
     });
 
     child.once("close", (code) => {
       clearInterval(pollTimer);
       clearTimeout(maxSegmentTimer);
+      params.signal?.removeEventListener("abort", onAbort);
       const httpCode = Number.parseInt(stdout.trim().slice(-3), 10);
       if (code === 0) {
         resolve({ ok: true });
@@ -419,9 +495,17 @@ async function runSingleFetchSegment(params: {
   readonly resumeFrom: number;
   readonly totalBytes: number | null;
   readonly chunkTimeoutMs: number;
+  readonly signal?: AbortSignal;
   readonly onProgress?: (downloadedBytes: number, totalBytes: number | null) => void;
 }): Promise<SegmentOutcome> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(new Error("Download aborted"));
+  if (params.signal) {
+    if (params.signal.aborted) {
+      return { ok: false, error: "Download aborted" };
+    }
+    params.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
@@ -495,15 +579,20 @@ async function runSingleFetchSegment(params: {
     return { ok: false, error: formatTransferError(err) };
   } finally {
     if (stallTimer) clearTimeout(stallTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
-export class VersionHubService {
+export class VersionHubService implements RemoteSelfUpdateCoordinator {
   private readonly versionsDir: string;
   private readonly currentLinkPath: string;
+  private readonly pinsDir: string;
+  private readonly launchersFilePath: string;
   private cachedReleases: { fetchedAt: number; etag?: string; data: GithubReleasePayload[] } | null =
     null;
   private switching = false;
+  private remoteUpdateActive = false;
+  private remoteUpdateWasDesktopRunning = false;
   private switchProgress: VersionSwitchProgress | null = null;
   private lastOperationError: string | null = null;
   private onVersionSwitched: ((version: string | null) => Promise<void>) | null = null;
@@ -517,6 +606,285 @@ export class VersionHubService {
   ) {
     this.versionsDir = path.join(gatewayEnv.T3CODE_HOME, "runtime", "versions");
     this.currentLinkPath = path.join(gatewayEnv.T3CODE_HOME, "runtime", "current");
+    this.pinsDir = path.join(gatewayEnv.T3CODE_HOME, "runtime", ".gateway-pins");
+    this.launchersFilePath = path.join(gatewayEnv.T3CODE_HOME, "runtime", "launchers");
+    this.supervisor.setRemoteUpdateCoordinator(this);
+  }
+
+  /**
+   * Self-heals `.deb` runtime slots so every `.deb` slot exposes both `t3-server-launcher` and `t3`
+   * (matching upstream `pinnedRuntimePaths`), and registers cached version pins in `runtime/launchers`
+   * so upstream `pruneRuntimesOnStart` never silently deletes versions retained in `/admin`.
+   */
+  public async initRuntimeSlots(): Promise<void> {
+    try {
+      const entries = await fs.readdir(this.versionsDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const verDir = path.join(this.versionsDir, entry.name);
+        const debLauncher = path.join(verDir, "t3-server-launcher");
+        const cliEntry = path.join(verDir, "t3");
+        const optDir = path.join(verDir, "opt");
+        if (await fileExists(optDir)) {
+          await this.createCleanDesktopServerLauncher(verDir).catch(() => undefined);
+          await this.chownItemToCoderIfRoot(debLauncher);
+          await this.chownItemToCoderIfRoot(cliEntry);
+        } else if ((await fileExists(debLauncher)) && !(await fileExists(cliEntry))) {
+          const content = await fs.readFile(debLauncher, "utf8");
+          await writeFileAtomic(cliEntry, content, 0o755);
+          await this.chownItemToCoderIfRoot(cliEntry);
+        }
+      }
+      await this.syncInstalledRuntimePins();
+    } catch {
+      // Best-effort runtime slot initialization
+    }
+  }
+
+  /**
+   * Records symlinks under `$T3CODE_HOME/runtime/.gateway-pins/<version>` into `$T3CODE_HOME/runtime/launchers`
+   * so upstream `prunePinnedRuntimes` preserves every administrator-cached rollback slot until explicitly
+   * deleted via `removeInstalledVersion` in `/admin`.
+   */
+  public async syncInstalledRuntimePins(): Promise<void> {
+    const runtimeRoot = path.dirname(this.pinsDir);
+    await fs.mkdir(this.versionsDir, { recursive: true, mode: 0o755 });
+    await fs.mkdir(this.pinsDir, { recursive: true, mode: 0o755 });
+    await this.chownItemToCoderIfRoot(runtimeRoot);
+    await this.chownItemToCoderIfRoot(this.versionsDir);
+    await this.chownItemToCoderIfRoot(this.pinsDir);
+
+    const activeVersion = await this.readCurrentLinkedVersion();
+    const versionEntries = await fs
+      .readdir(this.versionsDir, { withFileTypes: true })
+      .catch(() => []);
+
+    const validVersions = new Set<string>();
+    for (const entry of versionEntries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (!isExactServiceVersion(entry.name)) continue;
+      const verDir = path.join(this.versionsDir, entry.name);
+      const markerPath = path.join(verDir, ".install-complete");
+      if (!(await fileExists(markerPath))) continue;
+      const markerVal = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim();
+      if (markerVal !== entry.name) continue;
+      if (
+        this.gatewayEnv.T3GW_VARIANT === "full" &&
+        entry.name !== activeVersion &&
+        !(await fileExists(path.join(verDir, "t3-server-launcher")))
+      ) {
+        continue;
+      }
+      validVersions.add(entry.name);
+    }
+
+    const existingPins = await fs.readdir(this.pinsDir).catch(() => []);
+    for (const pinName of existingPins) {
+      if (!validVersions.has(pinName)) {
+        await fs.rm(path.join(this.pinsDir, pinName), { force: true }).catch(() => undefined);
+      }
+    }
+
+    const managedPinPaths: string[] = [];
+    for (const ver of Array.from(validVersions).sort()) {
+      const pinLink = path.join(this.pinsDir, ver);
+      const t3Entry = path.join(this.versionsDir, ver, "t3");
+      const targetEntry = (await fileExists(t3Entry))
+        ? t3Entry
+        : path.join(this.versionsDir, ver, ".install-complete");
+      await this.replaceFileSymlinkAtomic(pinLink, targetEntry);
+      await this.chownItemToCoderIfRoot(pinLink);
+      managedPinPaths.push(pinLink);
+    }
+
+    const existingLaunchersRaw = await fs.readFile(this.launchersFilePath, "utf8").catch(() => "");
+    const pinsPrefix = `${this.pinsDir}${path.sep}`;
+    const externalLaunchers = existingLaunchersRaw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && line !== this.pinsDir && !line.startsWith(pinsPrefix));
+
+    const mergedLines = Array.from(new Set([...externalLaunchers, ...managedPinPaths]));
+    const body = mergedLines.length > 0 ? `${mergedLines.join("\n")}\n` : "";
+    const launchersStat = await fs.lstat(this.launchersFilePath).catch(() => null);
+    if (launchersStat && (launchersStat.isSymbolicLink() || launchersStat.isDirectory())) {
+      await fs.rm(this.launchersFilePath, { recursive: true, force: true });
+    }
+    await writeFileAtomic(this.launchersFilePath, body, 0o644);
+    await this.chownToCoderIfRoot(this.pinsDir);
+    await this.chownItemToCoderIfRoot(this.launchersFilePath);
+  }
+
+  public assertNotBusy(): void {
+    if (this.switching) {
+      const err = new Error("Another version switch operation is already in progress.") as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  public tryReserveRemoteUpdate(): boolean {
+    if (this.switching) {
+      return false;
+    }
+    this.switching = true;
+    this.remoteUpdateActive = true;
+    return true;
+  }
+
+  public releaseRemoteUpdateReservation(): void {
+    if (this.remoteUpdateActive && !this.switchProgress) {
+      this.remoteUpdateActive = false;
+      this.switching = false;
+    }
+  }
+
+  public async getExtraRequiredFreeBytes(targetVersion: string): Promise<number> {
+    if (this.gatewayEnv.T3GW_VARIANT !== "full") {
+      return 0;
+    }
+    const targetDir = path.join(this.versionsDir, targetVersion);
+    if (await this.isFullDebSlotComplete(targetDir, targetVersion)) {
+      return 0;
+    }
+    return this.gatewayEnv.VERSIONS_MIN_FREE_MB * 1024 * 1024;
+  }
+
+  public onUpdateAccepted(pending: PendingServiceUpdate): void {
+    const knownSizeBytes = this.lookupCachedAssetSizeBytes(pending.targetVersion);
+    const isFull = this.gatewayEnv.T3GW_VARIANT === "full";
+    const debAlreadyCached =
+      isFull &&
+      fsSync.existsSync(
+        path.join(this.versionsDir, pending.targetVersion, "t3-server-launcher"),
+      );
+    const needsDownload = isFull && !debAlreadyCached;
+    this.switching = true;
+    this.remoteUpdateActive = true;
+    this.lastOperationError = null;
+    this.switchProgress = {
+      targetVersion: pending.targetVersion,
+      phase: needsDownload ? "downloading" : "activating",
+      percent: needsDownload ? 0 : null,
+      downloadedMb: needsDownload ? 0 : null,
+      totalMb: needsDownload && knownSizeBytes ? roundMb(knownSizeBytes) : null,
+      attempt: 1,
+    };
+  }
+
+  public async prepareVariantSlot(
+    pending: PendingServiceUpdate,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const targetDir = path.join(this.versionsDir, pending.targetVersion);
+    if (this.gatewayEnv.T3GW_VARIANT === "headless") {
+      await this.chownToCoderIfRoot(targetDir);
+    } else if (await this.isFullDebSlotComplete(targetDir, pending.targetVersion)) {
+      await this.chownToCoderIfRoot(targetDir);
+    } else {
+      try {
+        await this.downloadAndStageVersion(pending.targetVersion, targetDir, signal);
+      } catch (err) {
+        if (!signal.aborted) {
+          if (!(await fileExists(path.join(targetDir, "t3-server-launcher")))) {
+            await fs.rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
+        const formatted = formatTransferError(err);
+        throw new Error(
+          `Failed to stage T3 Code Desktop (.deb) for v${pending.targetVersion}: ${formatted}`,
+        );
+      }
+    }
+
+    if (signal.aborted) {
+      throw new Error("Download aborted");
+    }
+
+    // Create pre-switch config snapshot OUTSIDE supervisor.withExclusiveLock (prevents AB-BA mutex deadlock)
+    this.updateProgress(pending.targetVersion, "snapshotting", { percent: null });
+    await this.snapshotService
+      .createSnapshot({
+        scope: "config",
+        note: `auto-pre-linked-update-to-${pending.targetVersion}`,
+      })
+      .catch(() => undefined);
+  }
+
+  public async beforeTrialActivate(pending: PendingServiceUpdate): Promise<void> {
+    this.updateProgress(pending.targetVersion, "activating", { percent: null });
+    const desktopState = this.desktopSupervisor?.getState();
+    const isDesktopActive =
+      Boolean(this.desktopSupervisor?.supported) &&
+      (desktopState === "running" || desktopState === "waking");
+    this.remoteUpdateWasDesktopRunning = this.remoteUpdateWasDesktopRunning || isDesktopActive;
+    if (isDesktopActive) {
+      await this.desktopSupervisor?.stop().catch(() => undefined);
+    }
+
+    const targetDir = path.join(this.versionsDir, pending.targetVersion);
+    await this.replaceSymlinkAtomic(this.currentLinkPath, targetDir);
+    await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
+      () => undefined,
+    );
+    await this.onVersionSwitched?.(pending.targetVersion).catch(() => undefined);
+  }
+
+  public async onTrialCommitted(committed: TerminalServiceUpdateOutcome): Promise<boolean> {
+    const targetChannel: ReleaseChannel = committed.targetVersion.includes("-nightly.")
+      ? "nightly"
+      : "stable";
+    if (this.configStore.get().releaseChannel !== targetChannel) {
+      await this.configStore.update({ releaseChannel: targetChannel }).catch(() => undefined);
+    }
+
+    await this.syncInstalledRuntimePins().catch(() => undefined);
+
+    const restartDesktop = this.remoteUpdateWasDesktopRunning;
+    this.remoteUpdateWasDesktopRunning = false;
+    this.remoteUpdateActive = false;
+    this.switching = false;
+    this.switchProgress = null;
+    return restartDesktop;
+  }
+
+  public async onTrialReverted(outcome: TerminalServiceUpdateOutcome): Promise<boolean> {
+    const prevDir = path.join(this.versionsDir, outcome.fromVersion);
+    if (await fileExists(prevDir)) {
+      await this.replaceSymlinkAtomic(this.currentLinkPath, prevDir).catch(() => undefined);
+    }
+    await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
+      () => undefined,
+    );
+    await this.syncInstalledRuntimePins().catch(() => undefined);
+    await this.onVersionSwitched?.(outcome.fromVersion).catch(() => undefined);
+
+    const restartDesktop = this.remoteUpdateWasDesktopRunning;
+    this.remoteUpdateWasDesktopRunning = false;
+    this.remoteUpdateActive = false;
+    this.switching = false;
+    this.switchProgress = null;
+    this.lastOperationError =
+      outcome.reason ?? `Linked update to v${outcome.targetVersion} ${outcome.status}`;
+    return restartDesktop;
+  }
+
+  public async resumeDesktopAfterRemoteUpdate(): Promise<void> {
+    if (!this.desktopSupervisor?.supported) return;
+    const state = this.desktopSupervisor.getState();
+    if (state === "running" || state === "waking") {
+      await this.desktopSupervisor.restart().catch(() => undefined);
+    } else {
+      await this.desktopSupervisor.start().catch(() => undefined);
+    }
+  }
+
+  public onRemoteUpdatePausedByStop(): void {
+    this.remoteUpdateActive = false;
+    this.switching = false;
+    this.switchProgress = null;
   }
 
   public setOnVersionSwitched(handler: (version: string | null) => Promise<void>): void {
@@ -595,14 +963,8 @@ export class VersionHubService {
   }
 
   private prepareSwitchLock(version: string): void {
-    if (this.switching) {
-      const err = new Error("Another version switch operation is already in progress.") as Error & {
-        statusCode?: number;
-      };
-      err.statusCode = 409;
-      throw err;
-    }
-    if (!VERSION_REGEX.test(version)) {
+    this.assertNotBusy();
+    if (!isExactServiceVersion(version)) {
       const err = new Error(`Invalid version identifier: ${version}`) as Error & {
         statusCode?: number;
       };
@@ -649,7 +1011,9 @@ export class VersionHubService {
       const markerPath = path.join(targetDir, ".install-complete");
       const alreadyInstalled =
         (await fileExists(markerPath)) &&
-        (await fs.readFile(markerPath, "utf8")).trim() === input.version;
+        (await fs.readFile(markerPath, "utf8")).trim() === input.version &&
+        (this.gatewayEnv.T3GW_VARIANT !== "full" ||
+          (await this.isFullDebSlotComplete(targetDir, input.version)));
 
       if (!alreadyInstalled) {
         const freeMb = await getFreeDiskMb(this.gatewayEnv.T3CODE_HOME);
@@ -692,15 +1056,23 @@ export class VersionHubService {
   }
 
   public async removeInstalledVersion(version: string): Promise<VersionsOverview> {
+    if (this.switching) {
+      const err = new Error("Cannot delete versions while a version switch is in progress.") as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 409;
+      throw err;
+    }
     const active = await this.readCurrentLinkedVersion();
     if (active === version) {
       throw new Error("Cannot delete the currently active version.");
     }
-    if (!VERSION_REGEX.test(version)) {
+    if (!isExactServiceVersion(version)) {
       throw new Error("Invalid version name");
     }
     const dir = path.join(this.versionsDir, version);
     await fs.rm(dir, { recursive: true, force: true });
+    await this.syncInstalledRuntimePins().catch(() => undefined);
     return this.getOverview(false);
   }
 
@@ -711,22 +1083,35 @@ export class VersionHubService {
   ): Promise<void> {
     const previousTarget = await this.readSymlinkRaw(this.currentLinkPath);
     const previousVersion = await this.readCurrentLinkedVersion();
-    const wasDesktopRunning =
+    let wasDesktopRunning =
       Boolean(this.desktopSupervisor?.supported) &&
-      this.desktopSupervisor?.getState() === "running";
+      (this.desktopSupervisor?.getState() === "running" ||
+        this.desktopSupervisor?.getState() === "waking");
 
     let switchedOk = false;
     await this.supervisor.runInMaintenance(
       "updating",
       async () => {
-        if (wasDesktopRunning) {
+        const innerState = this.desktopSupervisor?.getState();
+        if (
+          Boolean(this.desktopSupervisor?.supported) &&
+          (innerState === "running" || innerState === "waking")
+        ) {
+          wasDesktopRunning = true;
           await this.desktopSupervisor?.stop().catch(() => undefined);
+        }
+        if (
+          this.gatewayEnv.T3GW_VARIANT === "full" &&
+          !(await this.isFullDebSlotComplete(targetDir, targetVersion))
+        ) {
+          await this.downloadAndStageVersion(targetDir ? targetVersion : targetVersion, targetDir);
         }
         await this.replaceSymlinkAtomic(this.currentLinkPath, targetDir);
         await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
           () => undefined,
         );
-        this.supervisor.setActiveVersionHint(targetVersion);
+        await this.syncInstalledRuntimePins().catch(() => undefined);
+        await this.supervisor.syncManualVersionSelection(targetVersion);
         await this.onVersionSwitched?.(targetVersion).catch(() => undefined);
       },
       true,
@@ -747,7 +1132,8 @@ export class VersionHubService {
             await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
               () => undefined,
             );
-            this.supervisor.setActiveVersionHint(previousVersion);
+            await this.syncInstalledRuntimePins().catch(() => undefined);
+            await this.supervisor.syncManualVersionSelection(previousVersion);
             await this.onVersionSwitched?.(previousVersion).catch(() => undefined);
           },
           true,
@@ -755,7 +1141,7 @@ export class VersionHubService {
         await this.supervisor.waitForHealthy(20_000);
       }
       if (wasDesktopRunning) {
-        await this.desktopSupervisor?.start().catch(() => undefined);
+        await this.resumeDesktopAfterRemoteUpdate();
       }
       throw new Error(
         `Version ${targetVersion} failed readiness health check within ${Math.round(healthTimeoutMs / 1000)}s and was automatically rolled back.`,
@@ -763,7 +1149,7 @@ export class VersionHubService {
     }
 
     if (wasDesktopRunning) {
-      await this.desktopSupervisor?.start().catch(() => undefined);
+      await this.resumeDesktopAfterRemoteUpdate();
     }
   }
 
@@ -821,24 +1207,33 @@ export class VersionHubService {
   private async fetchTextResilient(
     url: string,
     extraHeaders?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<string> {
     let lastErr: unknown = null;
 
     if (!(process.platform === "linux" && this.hasConfiguredOutboundProxy())) {
       for (let i = 0; i < 3; i += 1) {
+        if (signal?.aborted) {
+          throw new Error("Download aborted");
+        }
         try {
+          const timeoutSig = AbortSignal.timeout(25_000);
+          const combinedSig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
           const res = await fetch(url, {
             headers: {
               "User-Agent": "t3code-docker-gateway",
               ...(extraHeaders ?? {}),
             },
-            signal: AbortSignal.timeout(25_000),
+            signal: combinedSig,
           });
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
           }
           return await res.text();
         } catch (err) {
+          if (signal?.aborted) {
+            throw new Error("Download aborted");
+          }
           lastErr = err;
           if (err instanceof Error && /^HTTP 4\d\d$/.test(err.message)) {
             break;
@@ -849,23 +1244,34 @@ export class VersionHubService {
     }
 
     if (process.platform === "linux") {
-      return await this.fetchTextViaCurl(url, extraHeaders);
+      return await this.fetchTextViaCurl(url, extraHeaders, signal);
     }
 
-    throw new Error(`Failed to fetch ${url}: ${formatTransferError(lastErr)}`);
+    throw new Error(
+      `Failed to fetch ${redactUrlForDiagnostics(url)}: ${formatTransferError(lastErr)}`,
+    );
   }
 
   private async fetchTextViaCurl(
     url: string,
     extraHeaders?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<string> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Download aborted"));
+        return;
+      }
       const headerArgs: string[] = [];
       for (const [k, v] of Object.entries(extraHeaders ?? {})) {
         headerArgs.push("-H", `${k}: ${v}`);
       }
       const args = [
         "-fsSL",
+        "--proto",
+        "=https,http",
+        "--proto-redir",
+        "=https,http",
         "--connect-timeout",
         "15",
         "--max-time",
@@ -883,6 +1289,10 @@ export class VersionHubService {
         env: this.buildOutboundTransferEnv(),
         stdio: ["ignore", "pipe", "pipe"],
       });
+      const onAbort = () => {
+        child.kill("SIGKILL");
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       let stdout = "";
       let stderr = "";
       child.stdout.setEncoding("utf8");
@@ -893,32 +1303,48 @@ export class VersionHubService {
       child.stderr.on("data", (d: string) => {
         if (stderr.length < 4096) stderr += d;
       });
-      child.once("error", (err) => reject(err));
+      child.once("error", (err) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      });
       child.once("close", (code) => {
-        if (code === 0) resolve(stdout);
-        else reject(new Error(stderr.trim() || `curl exit ${code ?? -1}`));
+        signal?.removeEventListener("abort", onAbort);
+        if (signal?.aborted) {
+          reject(new Error("Download aborted"));
+        } else if (code === 0) {
+          resolve(stdout);
+        } else {
+          reject(new Error(stderr.trim() || `curl exit ${code ?? -1}`));
+        }
       });
     });
   }
 
-  private async downloadAndStageVersion(version: string, targetDir: string): Promise<void> {
-    const baseUrl = (
-      this.configStore.get().releaseBaseUrl || "https://github.com/pingdotgg/t3code/releases/download"
-    ).replace(/\/$/, "");
+  private async downloadAndStageVersion(
+    version: string,
+    targetDir: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const baseUrl =
+      this.configStore.get().releaseBaseUrl ||
+      "https://github.com/pingdotgg/t3code/releases/download";
     const assetName = resolveExpectedAssetName(
       version,
       this.gatewayEnv.T3GW_VARIANT,
       process.arch,
     );
 
-    const stagingRoot = path.join(this.gatewayEnv.T3CODE_HOME, ".staging");
-    await fs.mkdir(stagingRoot, { recursive: true });
-    await fs.mkdir(this.versionsDir, { recursive: true });
+    // Stage downloads & unpack inside 0700 root-owned T3GW_DATA_DIR/.staging to prevent TOCTOU races
+    const stagingRoot = path.join(this.gatewayEnv.T3GW_DATA_DIR, ".staging");
+    await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+    await fs.mkdir(this.versionsDir, { recursive: true, mode: 0o755 });
+    await this.chownItemToCoderIfRoot(path.dirname(this.versionsDir));
+    await this.chownItemToCoderIfRoot(this.versionsDir);
     const stageDir = path.join(
       stagingRoot,
       `ver-${version}-${crypto.randomBytes(4).toString("hex")}`,
     );
-    await fs.mkdir(stageDir, { recursive: true });
+    await fs.mkdir(stageDir, { recursive: true, mode: 0o700 });
 
     try {
       // 1. Fetch lightweight checksum manifest FIRST (fails fast & discovers exact byte size)
@@ -930,7 +1356,11 @@ export class VersionHubService {
         const ymlPrefix = version.includes("-nightly.") ? "nightly" : "latest";
         const ymlName =
           process.arch === "arm64" ? `${ymlPrefix}-linux-arm64.yml` : `${ymlPrefix}-linux.yml`;
-        const ymlText = await this.fetchTextResilient(`${baseUrl}/v${version}/${ymlName}`);
+        const ymlText = await this.fetchTextResilient(
+          buildReleaseAssetUrl(baseUrl, `v${version}`, ymlName),
+          undefined,
+          signal,
+        );
         expectedSha512 = parseElectronBuilderSha512(ymlText, assetName);
         if (!expectedSha512) {
           throw new Error(`Asset ${assetName} not found in release v${version} ${ymlName}`);
@@ -938,7 +1368,11 @@ export class VersionHubService {
         const ymlSize = parseElectronBuilderSize(ymlText, assetName);
         if (ymlSize) expectedSizeBytes = ymlSize;
       } else {
-        const sumsText = await this.fetchTextResilient(`${baseUrl}/v${version}/SHA256SUMS`);
+        const sumsText = await this.fetchTextResilient(
+          buildReleaseAssetUrl(baseUrl, `v${version}`, "SHA256SUMS"),
+          undefined,
+          signal,
+        );
         expectedSha256 = parseSha256Sums(sumsText, assetName);
         if (!expectedSha256) {
           throw new Error(`Asset ${assetName} not found in release v${version} SHA256SUMS`);
@@ -947,7 +1381,7 @@ export class VersionHubService {
 
       // 2. Stream archive directly to disk with automatic HTTP Range resume
       const archivePath = path.join(stageDir, assetName);
-      const assetUrl = `${baseUrl}/v${version}/${assetName}`;
+      const assetUrl = buildReleaseAssetUrl(baseUrl, `v${version}`, assetName);
       this.supervisor.logs.push(
         "system",
         `[versions] Downloading ${assetName}${expectedSizeBytes ? ` (${roundMb(expectedSizeBytes)} MB)` : ""}...`,
@@ -964,6 +1398,7 @@ export class VersionHubService {
         destPath: archivePath,
         expectedSizeBytes,
         env: this.buildOutboundTransferEnv(),
+        ...(signal ? { signal } : {}),
         onProgress: ({ downloadedBytes, totalBytes, attempt }) => {
           const pct =
             totalBytes && totalBytes > 0
@@ -986,6 +1421,9 @@ export class VersionHubService {
       });
 
       // 3. Stream cryptographic checksum verification from disk (zero memory spike)
+      if (signal?.aborted) {
+        throw new Error("Download aborted");
+      }
       this.updateProgress(version, "verifying", { percent: 100 });
       if (expectedSha512) {
         const actualSha512 = await computeFileHash(archivePath, "sha512", "base64");
@@ -1003,20 +1441,38 @@ export class VersionHubService {
         }
       }
 
-      // 4. Unpack into isolated slot directory
+      // 4. Unpack into isolated root-only staging directory, then publish atomically into versionsDir
+      if (signal?.aborted) {
+        throw new Error("Download aborted");
+      }
       this.updateProgress(version, "extracting", { percent: null });
       const unpackDir = path.join(stageDir, "unpacked");
-      await fs.mkdir(unpackDir, { recursive: true });
-      await this.chownToCoderIfRoot(stageDir);
+      await fs.mkdir(unpackDir, { recursive: true, mode: 0o755 });
 
       if (assetName.endsWith(".deb")) {
-        const res = await runWorkerCommand({
-          command: "dpkg-deb",
-          args: ["-x", archivePath, unpackDir],
-          gatewayEnv: this.gatewayEnv,
-          workerEnv: this.configStore.get().workerEnv,
-          timeoutMs: 300_000,
+        const res = await new Promise<{ code: number; stderr: string }>((resolve, reject) => {
+          const child = spawn("dpkg-deb", ["-x", archivePath, unpackDir], {
+            stdio: ["ignore", "ignore", "pipe"],
+          });
+          let stderr = "";
+          child.stderr.setEncoding("utf8");
+          child.stderr.on("data", (d: string) => {
+            if (stderr.length < 4096) stderr += d;
+          });
+          const onAbort = () => child.kill("SIGKILL");
+          signal?.addEventListener("abort", onAbort, { once: true });
+          child.once("error", (err) => {
+            signal?.removeEventListener("abort", onAbort);
+            reject(err);
+          });
+          child.once("close", (code) => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve({ code: code ?? 1, stderr });
+          });
         });
+        if (signal?.aborted) {
+          throw new Error("Download aborted");
+        }
         if (res.code !== 0) {
           throw new Error(`dpkg-deb extraction failed: ${res.stderr}`);
         }
@@ -1029,32 +1485,60 @@ export class VersionHubService {
         });
       }
 
+      if (signal?.aborted) {
+        throw new Error("Download aborted");
+      }
+
+      await fs.chmod(unpackDir, 0o755).catch(() => undefined);
       await writeFileAtomic(path.join(unpackDir, ".install-complete"), `${version}\n`);
       await this.chownToCoderIfRoot(unpackDir);
-      await fs.rm(targetDir, { recursive: true, force: true });
-      await fs.rename(unpackDir, targetDir);
+
+      // Stage on destination filesystem (`versionsDir/.staging-slot-*`) so final swap is atomic even across mountpoints
+      const versionsStat = await fs.lstat(this.versionsDir);
+      if (versionsStat.isSymbolicLink() || !versionsStat.isDirectory()) {
+        throw new Error(`Unsafe symlinked versions directory: ${this.versionsDir}`);
+      }
+      const sameFsStage = path.join(
+        this.versionsDir,
+        `.staging-slot-${version}-${crypto.randomBytes(4).toString("hex")}`,
+      );
+      await fs.rename(unpackDir, sameFsStage).catch(async () => {
+        await fs.cp(unpackDir, sameFsStage, { recursive: true, dereference: false });
+        await this.chownToCoderIfRoot(sameFsStage);
+      });
+
+      const previousSlotBackup = path.join(
+        this.versionsDir,
+        `.pruned-prev-${version}-${crypto.randomBytes(4).toString("hex")}`,
+      );
+      try {
+        if (await fileExists(targetDir)) {
+          await fs.rename(targetDir, previousSlotBackup);
+        }
+        try {
+          await fs.rename(sameFsStage, targetDir);
+        } catch (renameErr) {
+          if ((await fileExists(previousSlotBackup)) && !(await fileExists(targetDir))) {
+            await fs.rename(previousSlotBackup, targetDir).catch(() => undefined);
+          }
+          throw renameErr;
+        }
+      } finally {
+        await fs.rm(sameFsStage, { recursive: true, force: true }).catch(() => undefined);
+        await fs.rm(previousSlotBackup, { recursive: true, force: true }).catch(() => undefined);
+      }
+      await this.syncInstalledRuntimePins().catch(() => undefined);
     } finally {
       await fs.rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
   private async chownToCoderIfRoot(targetPath: string): Promise<void> {
-    const coderUser = this.gatewayEnv.CODER_USER;
-    if (
-      process.platform !== "linux" ||
-      !coderUser ||
-      typeof process.getuid !== "function" ||
-      process.getuid() !== 0
-    ) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      const child = spawn("chown", ["-R", `${coderUser}:${coderUser}`, targetPath], {
-        stdio: "ignore",
-      });
-      child.once("close", () => resolve());
-      child.once("error", () => resolve());
-    });
+    await chownPathToCoderIfRoot(targetPath, this.gatewayEnv.CODER_USER, true);
+  }
+
+  private async chownItemToCoderIfRoot(targetPath: string): Promise<void> {
+    await chownPathToCoderIfRoot(targetPath, this.gatewayEnv.CODER_USER, false);
   }
 
   /**
@@ -1089,16 +1573,38 @@ export class VersionHubService {
     const relExe = path.posix.join(relApp, exeName);
     const relEntry = path.posix.join(relApp, "resources", asarName, "apps/server/dist/bin.mjs");
 
-    const launcherPath = path.join(unpackedRoot, "t3-server-launcher");
     const launcherSh = [
       "#!/bin/sh",
       'slot_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
-      'export T3CODE_CLI_PATH="${slot_dir}/t3-server-launcher"',
+      'export T3CODE_CLI_PATH="${slot_dir}/$(basename "$0")"',
       "export ELECTRON_RUN_AS_NODE=1",
       `exec "\${slot_dir}/${relExe}" "\${slot_dir}/${relEntry}" "$@"`,
       "",
     ].join("\n");
-    await writeFileAtomic(launcherPath, launcherSh, 0o755);
+    await writeFileAtomic(path.join(unpackedRoot, "t3-server-launcher"), launcherSh, 0o755);
+    await writeFileAtomic(path.join(unpackedRoot, "t3"), launcherSh, 0o755);
+  }
+
+  private async isFullDebSlotComplete(slotDir: string, expectedVersion: string): Promise<boolean> {
+    const markerPath = path.join(slotDir, ".install-complete");
+    const launcherPath = path.join(slotDir, "t3-server-launcher");
+    const optDir = path.join(slotDir, "opt");
+    if (
+      !(await fileExists(markerPath)) ||
+      !(await fileExists(launcherPath)) ||
+      !(await fileExists(optDir))
+    ) {
+      return false;
+    }
+    const marker = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim();
+    if (marker !== expectedVersion) return false;
+    const t3Entry = path.join(slotDir, "t3");
+    if (!(await fileExists(t3Entry))) {
+      const body = await fs.readFile(launcherPath, "utf8");
+      await writeFileAtomic(t3Entry, body, 0o755);
+      await this.chownItemToCoderIfRoot(t3Entry);
+    }
+    return true;
   }
 
   private async listInstalledVersions(activeVersion: string | null) {
@@ -1116,6 +1622,13 @@ export class VersionHubService {
         const verDir = path.join(this.versionsDir, entry.name);
         const marker = path.join(verDir, ".install-complete");
         if (!(await fileExists(marker))) continue;
+        if (
+          this.gatewayEnv.T3GW_VARIANT === "full" &&
+          entry.name !== activeVersion &&
+          !(await fileExists(path.join(verDir, "t3-server-launcher")))
+        ) {
+          continue;
+        }
         const stat = await fs.stat(marker);
         const sizeBytes = await this.estimateDirSize(verDir, 2);
         results.push({
@@ -1166,10 +1679,24 @@ export class VersionHubService {
   }
 
   private async replaceSymlinkAtomic(linkPath: string, targetPath: string): Promise<void> {
-    await fs.mkdir(path.dirname(linkPath), { recursive: true });
-    const tmpLink = `${linkPath}.tmp.${process.pid}`;
+    const parentDir = path.dirname(linkPath);
+    await fs.mkdir(parentDir, { recursive: true, mode: 0o755 });
+    await this.chownItemToCoderIfRoot(parentDir);
+    const tmpLink = `${linkPath}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
     await fs.rm(tmpLink, { force: true }).catch(() => undefined);
     await fs.symlink(targetPath, tmpLink, process.platform === "win32" ? "junction" : "dir");
+    await this.chownItemToCoderIfRoot(tmpLink);
+    await fs.rename(tmpLink, linkPath);
+  }
+
+  private async replaceFileSymlinkAtomic(linkPath: string, targetPath: string): Promise<void> {
+    const parentDir = path.dirname(linkPath);
+    await fs.mkdir(parentDir, { recursive: true, mode: 0o755 });
+    await this.chownItemToCoderIfRoot(parentDir);
+    const tmpLink = `${linkPath}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+    await fs.rm(tmpLink, { force: true }).catch(() => undefined);
+    await fs.symlink(targetPath, tmpLink, "file");
+    await this.chownItemToCoderIfRoot(tmpLink);
     await fs.rename(tmpLink, linkPath);
   }
 

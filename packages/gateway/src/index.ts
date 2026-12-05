@@ -51,6 +51,7 @@ async function bootstrap(): Promise<void> {
   versionHub.setOnVersionSwitched(async (version) => {
     await providerService.resyncBrowserMcpForActiveVersion(version);
   });
+  await versionHub.initRuntimeSlots();
   const clientSyncService = new ClientSyncService(
     gatewayEnv,
     configStore,

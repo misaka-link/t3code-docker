@@ -260,7 +260,12 @@ export class T3ConnectService {
           workerEnv: this.configStore.get().workerEnv,
           timeoutMs: 15_000,
         });
-        if (restartImmediately && before.linked && this.supervisor.getState() === "healthy") {
+        if (
+          restartImmediately &&
+          before.linked &&
+          this.supervisor.getState() === "healthy" &&
+          !this.supervisor.isRemoteUpdateInFlight()
+        ) {
           await this.supervisor.restart();
         }
       }
@@ -275,7 +280,11 @@ export class T3ConnectService {
         "--base-dir",
         this.gatewayEnv.T3CODE_HOME,
       ]);
-      if (restartImmediately && this.supervisor.getState() === "healthy") {
+      if (
+        restartImmediately &&
+        this.supervisor.getState() === "healthy" &&
+        !this.supervisor.isRemoteUpdateInFlight()
+      ) {
         await this.supervisor.restart();
       }
       return this.getStatus(upstreamCookieHeader);
@@ -401,7 +410,7 @@ export class T3ConnectService {
       workerEnv: this.configStore.get().workerEnv,
       timeoutMs: 15_000,
     });
-    if (this.supervisor.getState() === "healthy") {
+    if (this.supervisor.getState() === "healthy" && !this.supervisor.isRemoteUpdateInFlight()) {
       await this.supervisor.restart();
     }
     return this.getStatus(upstreamCookieHeader);
@@ -498,8 +507,12 @@ export class T3ConnectService {
       if (code === 0 || parsed.authorized) {
         this.authBuffer = "";
         this.authError = null;
-        if (restartOnSuccess && this.supervisor.getState() === "healthy") {
-          void this.supervisor.restart();
+        if (
+          restartOnSuccess &&
+          this.supervisor.getState() === "healthy" &&
+          !this.supervisor.isRemoteUpdateInFlight()
+        ) {
+          void this.supervisor.restart().catch(() => undefined);
         }
       } else {
         const cleanTail = stripAnsi(this.authBuffer).trim().split(/\r?\n/).slice(-3).join(" ");

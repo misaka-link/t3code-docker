@@ -7,7 +7,7 @@
 Suite Docker clé en main pour le [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) officiel<br>
 Passerelle Web Admin style T3 · Mises à jour à chaud sans patch · Contrôle T3 Connect · Bureau VNC à la demande en une commande.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.2-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -26,7 +26,7 @@ Passerelle Web Admin style T3 · Mises à jour à chaud sans patch · Contrôle 
 |---|---|
 | **Web Admin style T3** | Port unique (`:3080`) pour WebUI (`/`), console (`/admin`) et bureau VNC (`/vnc`), chemins modifiables à chaud, interface bilingue et thèmes clair/sombre |
 | **Portail de sécurité & appairage idempotent** | Assistant initial `scrypt` + limitation IP ; `T3AuthBridge` réutilise les cookies `t3_session_*` sans accumuler de sessions |
-| **Mises à jour à chaud & rollback automatique** | Canaux `Stable` / `Nightly`, vérification `SHA256SUMS` / `SHA-512`, reprise HTTP Range, snapshot préalable et restauration auto en cas d'échec |
+| **Mises à jour à chaud & liées (Protocol 4)** | Prise en charge complète du **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) pour **Update everything** depuis le client (préparation `.deb` sans coupure + synchro VNC sur `:latest`, sauvegarde SQLite d'essai et rollback auto) ainsi que bascule `/admin` |
 | **Contrôle visuel T3 Connect** | Appairage Device-Code, interrupteur sans reconnexion, diagnostic d'accessibilité/protocole (`QUIC`/`HTTP2`), Live Activities et approbation d'appareils |
 | **Bureau VNC à la demande** | `:latest` hiberne à **0 Mo de RAM** ; réveille T3 Desktop connecté au serveur actif et Chromium pour les flux OAuth `localhost` |
 | **Base complète & mode Root optionnel** | Chaîne de compilation complète (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, polices CJK/Emoji) ; isolation double-UID par défaut et [orchestration Root](#orchestration-avec-droits-root) optionnelle |
@@ -98,6 +98,7 @@ services:
 | `AUTH_TOKEN` | *(vide)* | Mot de passe initial (vide = assistant web) |
 | `ADMIN_PATH` / `VNC_PATH` | `/admin` / `/vnc` | Chemins console et bureau VNC |
 | `ENVIRONMENT_LABEL` | `T3 Code Docker` | Nom affiché de l'instance |
+| `RELEASE_BASE_URL` | *(vide)* | URL miroir optionnelle pour les releases T3 (compatible `T3CODE_RELEASE_BASE_URL`) |
 | `PUID` / `PGID` | `1000` / `1000` | UID/GID du plan de travail (`0`/`0` pour Root) |
 | `TRUST_PROXY` / `PUBLIC_URL` | `0` / *(vide)* | Paramètres derrière un reverse proxy |
 | `ALLOW_PUBLIC_WEBHOOKS` | *(vide, désactivé)* | Vide = géré via Admin UI ; `1` laisse passer `/api/hooks/:hookId/:token` |

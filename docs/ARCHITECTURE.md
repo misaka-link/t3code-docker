@@ -141,17 +141,19 @@ sequenceDiagram
 
 ## 4. 六大核心业务子系统详细设计
 
-### 4.1 `T3ProcessSupervisor`（核心进程守护状态机）
+### 4.1 `T3ProcessSupervisor`（核心进程守护与 Protocol 4 联动状态机）
 - **明确状态机**：`stopped` → `starting` → `healthy` → `restarting` | `updating` | `maintenance`（供快照还原与 `t3 doctor` 独占停服锁使用）→ `degraded`（异常崩溃指数退避自愈重启：`1s -> 2s -> 4s -> 10s`）。
+- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级）。权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离，同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed`，超时或崩溃自动回滚数据库与版本软链。
 - **就绪与健康探针**：轮询 `GET http://127.0.0.1:3773/.well-known/t3/environment`，同步提取 `environmentId` 与精确的 `sessionCookieName`。
 - **可观测性**：内置固定容量环形日志缓冲（RingBuffer 2000 行）+ `/_t3gw/api/supervisor/logs/stream` SSE 实时流推送；集成一键运行 `t3 doctor --fix` 数据库空间回收。
 
-### 4.2 `VersionHubService`（官方原版热更新与秒级回滚）
-- **双通道探测与缓存**：支持 `stable` 与 `nightly` 通道切换，查询 `pingdotgg/t3code` Releases（内置 ETag 与 10 分钟 TTL 缓存防 GitHub API 限流，支持配置 `T3CODE_RELEASE_BASE_URL` 加速源）。
-- **统一版本槽位布局**：
+### 4.2 `VersionHubService`（官方原版热更新、双变体协同与秒级回滚）
+- **双通道探测与缓存**：支持 `stable` 与 `nightly` 通道切换，查询 `pingdotgg/t3code` Releases（内置 ETag 与 10 分钟 TTL 缓存防 GitHub API 限流，支持配置 `RELEASE_BASE_URL` / `T3CODE_RELEASE_BASE_URL` 镜像加速源）。
+- **统一版本槽位与防误删钉住机制**：
   - 所有版本统一存放于持久化卷 `/data/t3/runtime/versions/<version>/`（带 `.install-complete` 完整性校验印章）并通过 `/data/t3/runtime/current` 符号链接指向当前激活版本。
-  - **Full 镜像**：下载 `T3-Code-<ver>-<arch>.deb`，校验官方 `SHA256SUMS` 后在 `/data/t3/.staging` 使用 `dpkg-deb -x` 解包——**升级一次即可同步更新 `t3 serve` 服务端与 VNC 内的 T3 桌面客户端**。
+  - **Full 镜像**：下载 `T3-Code-<ver>-<arch>.deb`，校验官方 `latest-linux*.yml` / `nightly-linux*.yml` 中 `SHA-512` 后在 `/data/gateway/.staging`（`0700`）内使用 `dpkg-deb -x` 解包并同时生成 `t3-server-launcher` 与 `t3` 入口；当外部客户端触发 `selfUpdate` 时，协调器在不停旧服（零停机预阶段）自动将 CLI 槽位补齐为完整 `.deb` 槽位，并在提交后自动恢复 VNC 内的 T3 桌面客户端至新版本。
   - **Headless 镜像**：下载 `t3-<ver>-linux-<arch>.tar.gz`，校验官方 `SHA256SUMS` 后原子解包。
+  - **`.gateway-pins` 防清理保护**：网关在 `/data/t3/runtime/.gateway-pins/<ver>` 维护已安装槽位引用并登记至 `/data/t3/runtime/launchers`，防止上游后台 `pruneRuntimesOnStart` 误删用户在 `/admin` 保留的历史回滚版本。
 - **安全切换与失败自动回滚流水线**：
   1. 预检数据卷剩余空间（默认阈值 `≥ 1536 MB`）；
   2. 自动创建升级前轻量快照（记录原版本号与备份归档 ID）；

@@ -42,6 +42,8 @@ export async function syncT3CliBinShim(
 ): Promise<string> {
   const binDir = path.join(gatewayEnv.T3CODE_HOME, "bin");
   const shimPath = path.join(binDir, "t3");
+  const userLocalBinDir = path.join(gatewayEnv.CODER_HOME, ".local", "bin");
+  const userLocalLinkPath = path.join(userLocalBinDir, "t3");
   const content = buildT3CliBinShim(gatewayEnv.T3CODE_HOME);
 
   if (
@@ -54,9 +56,10 @@ export async function syncT3CliBinShim(
       command: process.execPath,
       args: [
         "-e",
-        "const fs=require('node:fs'),path=require('node:path'),p=process.argv[1],body=process.argv[2];fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o755});const tmp=p+'.tmp.'+process.pid;fs.writeFileSync(tmp,body,{mode:0o755});fs.chmodSync(tmp,0o755);fs.renameSync(tmp,p);",
+        "const fs=require('node:fs'),path=require('node:path'),p=process.argv[1],body=process.argv[2],link=process.argv[3];fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o755});const tmp=p+'.tmp.'+process.pid;fs.writeFileSync(tmp,body,{mode:0o755});fs.chmodSync(tmp,0o755);fs.renameSync(tmp,p);fs.mkdirSync(path.dirname(link),{recursive:true,mode:0o755});const ltmp=link+'.tmp.'+process.pid;try{fs.unlinkSync(ltmp);}catch{}fs.symlinkSync(p,ltmp);fs.renameSync(ltmp,link);",
         shimPath,
         content,
+        userLocalLinkPath,
       ],
       gatewayEnv,
       workerEnv,
@@ -68,7 +71,28 @@ export async function syncT3CliBinShim(
 
   await fs.mkdir(binDir, { recursive: true, mode: 0o755 });
   await writeFileAtomic(shimPath, content, 0o755);
+  await fs.mkdir(userLocalBinDir, { recursive: true, mode: 0o755 });
+  const linkTmp = `${userLocalLinkPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 8)}`;
+  await fs.rm(linkTmp, { force: true }).catch(() => undefined);
+  await fs.symlink(shimPath, linkTmp, "file");
+  await fs.rename(linkTmp, userLocalLinkPath);
   return shimPath;
+}
+
+export async function resolveT3SlotBinary(
+  gatewayEnv: GatewayEnv,
+  version: string,
+): Promise<string | null> {
+  const slotDir = path.join(gatewayEnv.T3CODE_HOME, "runtime", "versions", version);
+  const directBin = path.join(slotDir, "t3");
+  if (await fileExists(directBin)) {
+    return directBin;
+  }
+  const desktopLauncher = path.join(slotDir, "t3-server-launcher");
+  if (await fileExists(desktopLauncher)) {
+    return desktopLauncher;
+  }
+  return null;
 }
 
 export async function resolveT3Binary(gatewayEnv: GatewayEnv): Promise<string> {
@@ -115,6 +139,7 @@ export async function runWorkerCommand(input: {
   readonly args: readonly string[];
   readonly gatewayEnv: GatewayEnv;
   readonly workerEnv: WorkerEnvConfig;
+  readonly releaseBaseUrl?: string;
   readonly cwd?: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
@@ -122,6 +147,7 @@ export async function runWorkerCommand(input: {
   const cleanEnv = buildCleanWorkerEnv({
     gatewayEnv: input.gatewayEnv,
     workerEnv: input.workerEnv,
+    ...(input.releaseBaseUrl !== undefined ? { releaseBaseUrl: input.releaseBaseUrl } : {}),
     ...(input.extraEnv ? { extraEnv: input.extraEnv } : {}),
   });
   const wrapped = wrapPrivilegeDrop(input.command, input.args, input.gatewayEnv.CODER_USER);

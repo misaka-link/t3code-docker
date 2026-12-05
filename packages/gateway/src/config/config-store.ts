@@ -47,6 +47,9 @@ export class ConfigStore {
         : {}),
       ...(!loaded && this.env.DEFAULT_LOCALE ? { locale: this.env.DEFAULT_LOCALE } : {}),
       ...(!loaded && this.env.RELEASE_CHANNEL ? { releaseChannel: this.env.RELEASE_CHANNEL } : {}),
+      ...(this.env.RELEASE_BASE_URL || this.env.T3CODE_RELEASE_BASE_URL
+        ? { releaseBaseUrl: this.env.RELEASE_BASE_URL ?? this.env.T3CODE_RELEASE_BASE_URL ?? "" }
+        : {}),
       desktop: {
         ...base.desktop,
         ...(this.env.DESKTOP_WIDTH !== undefined ? { width: this.env.DESKTOP_WIDTH } : {}),

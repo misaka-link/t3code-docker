@@ -7,7 +7,7 @@
 Turnkey production Docker suite for official [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 1:1 T3-styled Web Admin Security Gateway · Zero-Patch Hot Updates · T3 Connect Control · On-Demand VNC Desktop, up in one command.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.2-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -28,7 +28,7 @@ Built with **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CS
 |---|---|
 | **1:1 T3-Styled Web Admin** | Matches official T3 Code aesthetics on a single port (`:3080`) serving WebUI (`/`), Admin Console (`/admin`), and VNC Desktop (`/vnc`) with hot-reloadable paths, bilingual UI (`zh-CN` / `en-US`), and Light/Dark/System themes |
 | **Security Gate & Zero-Duplicate Pairing** | First-boot setup wizard (`scrypt` hashing + IP rate limiting); `T3AuthBridge` checks native `t3_session_*` cookies with Singleflight locks so signing in once enters WebUI seamlessly without accumulating zombie sessions |
-| **Zero-Patch Hot Updates & Rollback** | Online `Stable` / `Nightly` checks, official `SHA256SUMS` / `SHA-512` verification, HTTP Range auto-resume downloads, pre-switch snapshots, instant slot switching, and automatic rollback on 30s health probe failure |
+| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) for one-click **Update everything** from Desktop/Mobile clients (zero-downtime `.deb` pre-staging + VNC Desktop sync on `:latest`, SQLite trial backup & automatic rollback), plus `/admin` `Stable`/`Nightly` switching & cached slot pinning |
 | **T3 Connect Visual Control** | Built-in headless Device-Code modal, credential-preserving tunnel toggle, live tunnel reachability/protocol (`QUIC` / `HTTP2`) diagnostics, mobile Live Activities toggle, and device approvals |
 | **On-Demand Hibernating VNC Desktop** | `:latest` hibernates at **0 MB RAM** by default; wakes with T3 Desktop attached to the running `t3 serve` (closing desktop never interrupts agents) plus headed Chromium for `localhost` OAuth flows |
 | **3-Way Browser Engine Switch** | Defaults to T3 built-in headless `preview_*` with zero overhead; switchable to lazy-waking `@t3-docker/desktop-browser-mcp` or standalone headless `@playwright/mcp` |
@@ -64,8 +64,8 @@ Registry: `ghcr.io/misaka-link/t3code-docker` ([GHCR Package](https://github.com
 
 | Variant | Floating Tag | Pinned Tags | Alias | Architectures |
 |---|---|---|---|---|
-| Full Desktop | `:latest` | `:0.2.1` · `:v0.2.1` | — | `linux/amd64` · `linux/arm64` |
-| Headless | `:headless` | `:0.2.1-headless` · `:v0.2.1-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| Full Desktop | `:latest` | `:0.2.2` · `:v0.2.2` | — | `linux/amd64` · `linux/arm64` |
+| Headless | `:headless` | `:0.2.2-headless` · `:v0.2.2-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 docker pull ghcr.io/misaka-link/t3code-docker:latest
@@ -188,6 +188,7 @@ docker run -d \
 | `ENVIRONMENT_LABEL` | `T3 Code Docker` | Display name shown in T3 Code & T3 Connect |
 | `DEFAULT_LOCALE` | `zh-CN` | Initial UI locale (`zh-CN` / `en-US`) |
 | `RELEASE_CHANNEL` | `stable` | Update channel (`stable` / `nightly`) |
+| `RELEASE_BASE_URL` | *(empty)* | Optional custom T3 release mirror URL (also accepts `T3CODE_RELEASE_BASE_URL`; shared by Version Hub & linked `selfUpdate`) |
 | `VERSIONS_MIN_FREE_MB` | `1536` | Minimum free disk space required before version installs |
 | `PUID` / `PGID` | `1000` / `1000` | Worker `coder` UID/GID; set to `0` / `0` for root worker mode |
 | `TZ` | `Asia/Shanghai` | Container timezone |

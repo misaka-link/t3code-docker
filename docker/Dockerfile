@@ -35,7 +35,7 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.2.1
+ARG SUITE_VERSION=0.2.2
 LABEL org.opencontainers.image.version="${SUITE_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -174,8 +174,10 @@ RUN set -eux; \
     ver="$(ls -1 /tmp/t3-install/runtime/versions | head -n 1)"; \
     mkdir -p /opt/t3-seed; \
     mv "/tmp/t3-install/runtime/versions/${ver}" /opt/t3-seed/slot; \
+    chmod -R a+rX /opt/t3-seed; \
     "/opt/t3-seed/slot/t3" --version; \
     printf '%s\n' "${ver}" > /opt/t3-seed/.seed-version; \
+    chmod 0644 /opt/t3-seed/.seed-version; \
     rm -rf /tmp/t3-install /tmp/t3-bin
 
 COPY --from=gateway-builder /build /opt/t3-gateway
@@ -263,10 +265,12 @@ RUN set -eux; \
     rel_app="${app_dir#/opt/t3-seed/slot/}"; \
     rel_exe="${exe_path#/opt/t3-seed/slot/}"; \
     rel_entry="${rel_app}/resources/${asar_name}/apps/server/dist/bin.mjs"; \
-    printf '#!/bin/sh\nslot_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexport T3CODE_CLI_PATH="${slot_dir}/t3-server-launcher"\nexport ELECTRON_RUN_AS_NODE=1\nexec "${slot_dir}/%s" "${slot_dir}/%s" "$@"\n' "${rel_exe}" "${rel_entry}" > /opt/t3-seed/slot/t3-server-launcher; \
-    chmod 0755 /opt/t3-seed/slot/t3-server-launcher; \
-    /opt/t3-seed/slot/t3-server-launcher --version; \
+    printf '#!/bin/sh\nslot_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexport T3CODE_CLI_PATH="${slot_dir}/$(basename "$0")"\nexport ELECTRON_RUN_AS_NODE=1\nexec "${slot_dir}/%s" "${slot_dir}/%s" "$@"\n' "${rel_exe}" "${rel_entry}" > /opt/t3-seed/slot/t3-server-launcher; \
+    cp /opt/t3-seed/slot/t3-server-launcher /opt/t3-seed/slot/t3; \
+    chmod 0755 /opt/t3-seed/slot/t3-server-launcher /opt/t3-seed/slot/t3; \
+    /opt/t3-seed/slot/t3 --version; \
     printf '%s\n' "${ver}" > /opt/t3-seed/.seed-version; \
+    chmod -R a+rX /opt/t3-seed; \
     rm -rf /tmp/t3-deb
 
 COPY --from=gateway-builder /build /opt/t3-gateway

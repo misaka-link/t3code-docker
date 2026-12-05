@@ -7,7 +7,7 @@
 专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的开箱即用容器化套件<br>
 1:1 同源 Web Admin 安全网关 · 官方原版零补丁热更新 · T3 Connect 管控 · 按需休眠 VNC 桌面，一条命令启动。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.1-111827?style=flat-square)](package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.2-111827?style=flat-square)](package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -28,7 +28,7 @@
 |---|---|
 | **1:1 同源 Web Admin** | 复刻 T3 Code 官方视觉规范；单端口（默认 `:3080`）统一承载 WebUI（`/`）、管理控制台（`/admin`）与虚拟桌面（`/vnc`），支持免重启热修改路径、编译期强类型中英双语（默认 `zh-CN`）及深浅色主题 |
 | **安全门禁与零重复签发** | 首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 基于原生 `t3_session_*` 检测与 Singleflight 互斥锁，实现输一次网关口令直进 WebUI 且绝不堆积重复会话 |
-| **原版热更新与自动回滚** | 支持 `Stable` / `Nightly` 双通道在线检测、校验官方 `SHA256SUMS` / `SHA-512`、断点续传下载、升级前自动快照与多版本秒切；新版 30s 健康探针失败自动回滚上一版本 |
+| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像自动零停机预解包 `.deb` 并同步重启 VNC 桌面，附带 SQLite 试运行快照与失败秒级回滚），亦支持 `/admin` 控制台 `Stable`/`Nightly` 多版本秒切与防误删保护 |
 | **T3 Connect 可视化管控** | 内置无头设备码（Device-Code）绑定弹窗，支持保留授权免重登随时开/关云中继隧道、隧道连通性/传输协议（QUIC/HTTP2）诊断、手机端实时进度推送开关与新接入设备审批 |
 | **按需休眠 VNC 桌面** | `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后支持 T3 官方桌面版客户端模式挂载运行中的 `t3 serve`（双端实时同步、关桌面不断任务）与有头 Chromium（闭环 `localhost` OAuth 登录） |
 | **三选一浏览器引擎** | 默认使用 T3 原生内置无头 `preview_*` 流式浏览器零额外开销；可按需切换至 `@t3-docker/desktop-browser-mcp`（有头桌面懒唤醒）或独立无头 `@playwright/mcp` |
@@ -64,8 +64,8 @@
 
 | 变体 | 浮动标签 | 版本锁定标签 | 别名 | 架构 |
 |---|---|---|---|---|
-| 完整桌面版 | `:latest` | `:0.2.1` · `:v0.2.1` | — | `linux/amd64` · `linux/arm64` |
-| 无桌面版 | `:headless` | `:0.2.1-headless` · `:v0.2.1-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| 完整桌面版 | `:latest` | `:0.2.2` · `:v0.2.2` | — | `linux/amd64` · `linux/arm64` |
+| 无桌面版 | `:headless` | `:0.2.2-headless` · `:v0.2.2-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 # 完整桌面版（默认）
@@ -154,6 +154,7 @@ services:
       ENVIRONMENT_LABEL: "T3 Code Docker" # 实例显示名称
       DEFAULT_LOCALE: "zh-CN"             # 默认语言: zh-CN | en-US
       RELEASE_CHANNEL: "stable"           # 更新通道: stable | nightly
+      RELEASE_BASE_URL: ""                # 可选: 自定义 T3 发行版下载镜像源
       PUID: "1000"                        # 工作用户 coder 的 UID（设为 0 可切换 Root 身份）
       PGID: "1000"                        # 工作用户 coder 的 GID（设为 0 可切换 Root 身份）
       TZ: "Asia/Shanghai"
@@ -292,6 +293,7 @@ docker run -d \
 | `ENVIRONMENT_LABEL` | `T3 Code Docker` | T3 环境实例显示名称（亦兼容 `T3CODE_ENVIRONMENT_LABEL`） |
 | `DEFAULT_LOCALE` | `zh-CN` | 首次启动默认界面语言（`zh-CN` / `en-US`） |
 | `RELEASE_CHANNEL` | `stable` | 默认 T3 Code 更新检测通道（`stable` / `nightly`） |
+| `RELEASE_BASE_URL` | *(空)* | 可选自定义 T3 发行版镜像源（亦兼容 `T3CODE_RELEASE_BASE_URL`，同时作用于网关版本中心与客户端联动自更新） |
 | `VERSIONS_MIN_FREE_MB` | `1536` | 安装新版本前最低剩余磁盘空间阈值（MB） |
 | `PUID` / `PGID` | `1000` / `1000` | 工作平面 `coder` 用户 UID/GID；设为 `0` / `0` 即以 Root 身份运行工作平面 |
 | `TZ` | `Asia/Shanghai` | 容器与日志时区 |

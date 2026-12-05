@@ -80,6 +80,23 @@ export const WorkerEnvConfigSchema = z.object({
 });
 export type WorkerEnvConfig = z.infer<typeof WorkerEnvConfigSchema>;
 
+export const ReleaseBaseUrlSchema = z
+  .string()
+  .trim()
+  .max(2048, "Release base URL must be at most 2048 characters")
+  .refine(
+    (val) => {
+      if (val === "") return true;
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    },
+    { message: "Release base URL must be empty or a valid http(s) URL." },
+  );
+
 const BaseGatewayPersistedConfigSchema = z.object({
   adminPath: CustomRoutePathSchema.default("/admin"),
   vncPath: CustomRoutePathSchema.default("/vnc"),
@@ -90,7 +107,7 @@ const BaseGatewayPersistedConfigSchema = z.object({
   allowPublicWebhooks: z.boolean().default(false),
   allowGuestSharing: z.boolean().default(false),
   releaseChannel: z.enum(RELEASE_CHANNELS).default("stable"),
-  releaseBaseUrl: z.string().default(""),
+  releaseBaseUrl: ReleaseBaseUrlSchema.default(""),
   autoSyncClientConfig: z.boolean().default(true),
   desktop: DesktopConfigSchema.default({}),
   workerEnv: WorkerEnvConfigSchema.default({}),
@@ -141,6 +158,8 @@ export const GatewayEnvSchema = z.object({
   T3CODE_ENVIRONMENT_LABEL: emptyToUndefined(z.string().trim().max(80)),
   DEFAULT_LOCALE: emptyToUndefined(z.enum(SUPPORTED_LOCALES)),
   RELEASE_CHANNEL: emptyToUndefined(z.enum(RELEASE_CHANNELS)),
+  RELEASE_BASE_URL: emptyToUndefined(ReleaseBaseUrlSchema),
+  T3CODE_RELEASE_BASE_URL: emptyToUndefined(ReleaseBaseUrlSchema),
   TRUST_PROXY: booleanFromEnv,
   PUBLIC_URL: emptyToUndefined(z.string()),
   ALLOW_PUBLIC_WEBHOOKS: booleanFromEnv,

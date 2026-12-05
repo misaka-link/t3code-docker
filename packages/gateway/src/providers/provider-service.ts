@@ -215,7 +215,11 @@ export class ProviderToolchainService {
       workerEnv.disableAntigravityTelemetry,
     ).catch(() => undefined);
 
-    if (restartServer && this.supervisor.getState() === "healthy") {
+    if (
+      restartServer &&
+      this.supervisor.getState() === "healthy" &&
+      !this.supervisor.isRemoteUpdateInFlight()
+    ) {
       await this.supervisor.restart();
     }
     if (

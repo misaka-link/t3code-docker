@@ -1628,14 +1628,13 @@ export class DesktopSupervisor {
     if (this.gatewayEnv.T3_DESKTOP_BIN_PATH && (await fileExists(this.gatewayEnv.T3_DESKTOP_BIN_PATH))) {
       return this.gatewayEnv.T3_DESKTOP_BIN_PATH;
     }
-    const optRoots = [
-      path.join(this.gatewayEnv.T3CODE_HOME, "runtime", "current", "opt"),
-      "/opt",
-    ];
+    const runtimeOptRoot = path.join(this.gatewayEnv.T3CODE_HOME, "runtime", "current", "opt");
+    const optRoots = [runtimeOptRoot, "/opt"];
     for (const optRoot of optRoots) {
       const dirs = await fs.readdir(optRoot, { withFileTypes: true }).catch(() => []);
       for (const entry of dirs) {
-        if (!entry.isDirectory() || !entry.name.toLowerCase().startsWith("t3 code")) continue;
+        if (!entry.isDirectory()) continue;
+        if (optRoot === "/opt" && !entry.name.toLowerCase().startsWith("t3 code")) continue;
         for (const exe of ["t3code", "t3-code", "t3-code-nightly"]) {
           const candidate = path.join(optRoot, entry.name, exe);
           if (await fileExists(candidate)) return candidate;
@@ -1660,9 +1659,11 @@ export class DesktopSupervisor {
     args: readonly string[],
     localeEnv: Readonly<Record<string, string>>,
   ): ChildProcess {
+    const cfg = this.configStore.get();
     const cleanEnv = buildCleanWorkerEnv({
       gatewayEnv: this.gatewayEnv,
-      workerEnv: this.configStore.get().workerEnv,
+      workerEnv: cfg.workerEnv,
+      releaseBaseUrl: cfg.releaseBaseUrl,
       extraEnv: {
         DISPLAY: DISPLAY_ID,
         XDG_CURRENT_DESKTOP: "GNOME",

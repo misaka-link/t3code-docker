@@ -140,7 +140,11 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (!desktopSupervisor.supported) {
       return reply.code(403).send({ ok: false, error: "CAPABILITY_UNAVAILABLE" });
     }
-    const status = await desktopSupervisor.start();
+    const supState = supervisor.getState();
+    if (supState === "updating" || supState === "maintenance") {
+      return reply.code(409).send({ ok: false, error: "Server maintenance in progress" });
+    }
+    await desktopSupervisor.start();
     await desktopSupervisor.launchChromiumBrowser().catch(() => undefined);
     return { ok: true, status: desktopSupervisor.getStatus() };
   });
@@ -157,6 +161,10 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     }
     if (!desktopSupervisor.supported) {
       return reply.code(403).send({ ok: false, error: "CAPABILITY_UNAVAILABLE" });
+    }
+    const supState = supervisor.getState();
+    if (supState === "updating" || supState === "maintenance") {
+      return reply.code(409).send({ ok: false, error: "Server maintenance in progress" });
     }
     const target = (req.body as { target?: string } | undefined)?.target;
     if (target === "chromium") {
@@ -214,7 +222,8 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (
       body.environmentLabel !== undefined &&
       body.environmentLabel !== prevEnvLabel &&
-      supervisor.getState() === "healthy"
+      supervisor.getState() === "healthy" &&
+      !supervisor.isRemoteUpdateInFlight()
     ) {
       await supervisor.restart();
       await desktopSupervisor.syncEnvironmentLabel().catch(() => undefined);
@@ -341,6 +350,7 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
   app.post(`${GATEWAY_API_PREFIX}/versions/install`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const body = InstallVersionRequestSchema.parse(req.body);
+    versionHub.assertNotBusy();
     if (body.channel) {
       await configStore.update({ releaseChannel: body.channel });
     }
@@ -453,6 +463,7 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (!(await requireAdmin(req, reply))) return;
     const body = UpdateGatewaySettingsRequestSchema.parse(req.body);
     const prevEnvLabel = configStore.get().workerEnv.environmentLabel;
+    const prevReleaseBaseUrl = configStore.get().releaseBaseUrl;
 
     const updated = await configStore.update({
       ...(body.adminPath ? { adminPath: body.adminPath } : {}),
@@ -479,11 +490,18 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
         : {}),
     });
 
-    if (body.environmentLabel !== undefined && body.environmentLabel !== prevEnvLabel) {
-      if (supervisor.getState() === "healthy") {
+    const labelChanged = body.environmentLabel !== undefined && body.environmentLabel !== prevEnvLabel;
+    const releaseMirrorChanged =
+      body.releaseBaseUrl !== undefined && body.releaseBaseUrl !== prevReleaseBaseUrl;
+    if (labelChanged || releaseMirrorChanged) {
+      if (supervisor.getState() === "healthy" && !supervisor.isRemoteUpdateInFlight()) {
         await supervisor.restart();
       }
-      await desktopSupervisor.syncEnvironmentLabel().catch(() => undefined);
+      if (labelChanged) {
+        await desktopSupervisor.syncEnvironmentLabel().catch(() => undefined);
+      } else if (releaseMirrorChanged) {
+        await desktopSupervisor.reloadRunningT3DesktopApp().catch(() => undefined);
+      }
     }
 
     if (body.newPassword) {

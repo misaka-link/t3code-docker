@@ -13,6 +13,7 @@ import {
 } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
+import { chownPathToCoderIfRoot } from "../supervisor/service-protocol.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
 import { runWorkerCommand } from "../utils/cli-runner.js";
@@ -140,9 +141,9 @@ export class SnapshotService {
     readonly note?: string;
   }): Promise<SnapshotItem> {
     return this.withMutex(async () => {
-      await fs.mkdir(this.snapshotsDir, { recursive: true });
-      const stagingBase = path.join(this.gatewayEnv.T3CODE_HOME, ".staging");
-      await fs.mkdir(stagingBase, { recursive: true });
+      await fs.mkdir(this.snapshotsDir, { recursive: true, mode: 0o700 });
+      const stagingBase = path.join(this.snapshotsDir, ".staging");
+      await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
 
       const id = `snap-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
       const stageDir = path.join(stagingBase, id);
@@ -264,7 +265,21 @@ export class SnapshotService {
   }
 
   public async restoreSnapshot(id: string, restoreScope: SnapshotScope): Promise<void> {
+    if (this.supervisor.isRemoteUpdateInFlight()) {
+      const err = new Error(
+        "Cannot restore snapshots while a linked T3 Code server update is in progress.",
+      ) as Error & { statusCode?: number };
+      err.statusCode = 409;
+      throw err;
+    }
     return this.withMutex(async () => {
+      if (this.supervisor.isRemoteUpdateInFlight()) {
+        const err = new Error(
+          "Cannot restore snapshots while a linked T3 Code server update is in progress.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
       const items = await this.listSnapshots();
       const target = items.find((item) => item.id === id);
       if (!target) {
@@ -281,9 +296,13 @@ export class SnapshotService {
       }
       await this.validateArchive(archivePath);
 
-      const stagingBase = path.join(this.gatewayEnv.T3CODE_HOME, ".staging");
-      const unpackDir = path.join(stagingBase, `restore-${Date.now()}`);
-      await fs.mkdir(unpackDir, { recursive: true });
+      const stagingBase = path.join(this.snapshotsDir, ".staging");
+      await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
+      const unpackDir = path.join(
+        stagingBase,
+        `restore-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+      );
+      await fs.mkdir(unpackDir, { recursive: true, mode: 0o700 });
 
       try {
         await tar.x({
@@ -292,7 +311,11 @@ export class SnapshotService {
         });
 
         await this.supervisor.runInMaintenance("maintenance", async () => {
-          if (this.desktopSupervisor?.supported && this.desktopSupervisor.getState() === "running") {
+          const desktopState = this.desktopSupervisor?.getState();
+          if (
+            this.desktopSupervisor?.supported &&
+            (desktopState === "running" || desktopState === "waking")
+          ) {
             await this.desktopSupervisor.stop().catch(() => undefined);
           }
 
@@ -307,11 +330,12 @@ export class SnapshotService {
 
           const unpackedUserdata = path.join(unpackDir, "userdata");
           const liveUserdata = path.join(this.gatewayEnv.T3CODE_HOME, "userdata");
-          await fs.mkdir(liveUserdata, { recursive: true });
+          await fs.mkdir(liveUserdata, { recursive: true, mode: 0o755 });
 
           if (await fileExists(unpackedUserdata)) {
             await this.applyRestoredUserdata(unpackedUserdata, liveUserdata, restoreScope);
           }
+          await chownPathToCoderIfRoot(liveUserdata, this.gatewayEnv.CODER_USER, true);
         });
       } finally {
         await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
@@ -321,9 +345,9 @@ export class SnapshotService {
 
   public async importSnapshot(sourceBuffer: Buffer, originalName?: string): Promise<SnapshotItem> {
     return this.withMutex(async () => {
-      await fs.mkdir(this.snapshotsDir, { recursive: true });
-      const stagingBase = path.join(this.gatewayEnv.T3CODE_HOME, ".staging");
-      await fs.mkdir(stagingBase, { recursive: true });
+      await fs.mkdir(this.snapshotsDir, { recursive: true, mode: 0o700 });
+      const stagingBase = path.join(this.snapshotsDir, ".staging");
+      await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
       const tmpFile = path.join(
         stagingBase,
         `import-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tar.gz`,
@@ -446,15 +470,31 @@ export class SnapshotService {
     scope: SnapshotScope,
   ): Promise<void> {
     if (scope === "full") {
-      const liveEntries = await fs.readdir(liveDir);
-      for (const name of liveEntries) {
-        if (name.includes(".sqlite")) {
-          await fs.rm(path.join(liveDir, name), { force: true });
-        }
-      }
+      await this.removeSqliteFilesRecursive(liveDir, "");
     }
 
     await this.syncRestoredDirectory(unpackedDir, liveDir, "", scope);
+  }
+
+  private async removeSqliteFilesRecursive(dirPath: string, relPrefix: string): Promise<void> {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          shouldExcludeUserdataEntry(rel, "full") &&
+          !rel.endsWith(".sqlite") &&
+          !rel.includes(".sqlite-")
+        ) {
+          continue;
+        }
+        await this.removeSqliteFilesRecursive(fullPath, rel);
+      } else if (entry.name.includes(".sqlite")) {
+        await fs.rm(fullPath, { force: true }).catch(() => undefined);
+      }
+    }
   }
 
   /**
