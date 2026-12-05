@@ -1287,6 +1287,7 @@ export class T3ProcessSupervisor {
     childToStop?: ChildProcess,
   ): Promise<void> {
     this.clearTimers();
+    this.state = this.desiredRunning ? "restarting" : "stopped";
     this.logs.push(
       "system",
       `[supervisor] Reverting linked update v${pending.fromVersion} -> v${pending.targetVersion} (${status}: ${reason})...`,

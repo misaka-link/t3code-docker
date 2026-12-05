@@ -234,7 +234,8 @@ describe("Environment Sanitizer & Gateway Security", () => {
     expect(await detectHeadlessBrowserInstalled(tmpLegacy)).toBe(true);
 
     // 4. syncT3CliBinShim overwrites stale Desktop-hardcoded versions/<ver> shim with dynamic runtime/current wrapper
-    const gatewayEnv = GatewayEnvSchema.parse({ T3CODE_HOME: tmp });
+    const coderHome = path.join(tmp, "home");
+    const gatewayEnv = GatewayEnvSchema.parse({ T3CODE_HOME: tmp, CODER_HOME: coderHome });
     const workerEnv = WorkerEnvConfigSchema.parse({});
     const binDir = path.join(tmp, "bin");
     await fs.mkdir(binDir, { recursive: true });
@@ -250,6 +251,7 @@ describe("Environment Sanitizer & Gateway Security", () => {
     expect(shimBody).toBe(buildT3CliBinShim(tmp));
     expect(shimBody).toContain("$home/runtime/current/t3-server-launcher");
     expect(shimBody).not.toContain("runtime/versions/0.1.12");
+    expect(await fs.readlink(path.join(coderHome, ".local", "bin", "t3"))).toBe(syncedShimPath);
 
     // 5. buildCleanWorkerEnv includes $T3CODE_HOME/bin on PATH
     const clean = buildCleanWorkerEnv({ gatewayEnv, workerEnv });

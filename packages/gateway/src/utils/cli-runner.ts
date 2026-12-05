@@ -56,7 +56,7 @@ export async function syncT3CliBinShim(
       command: process.execPath,
       args: [
         "-e",
-        "const fs=require('node:fs'),path=require('node:path'),p=process.argv[1],body=process.argv[2],link=process.argv[3];fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o755});const tmp=p+'.tmp.'+process.pid;fs.writeFileSync(tmp,body,{mode:0o755});fs.chmodSync(tmp,0o755);fs.renameSync(tmp,p);fs.mkdirSync(path.dirname(link),{recursive:true,mode:0o755});const ltmp=link+'.tmp.'+process.pid;try{fs.unlinkSync(ltmp);}catch{}fs.symlinkSync(p,ltmp);fs.renameSync(ltmp,link);",
+        "const fs=require('node:fs'),path=require('node:path'),p=process.argv[1],body=process.argv[2],link=process.argv[3];fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o755});const tmp=p+'.tmp.'+process.pid;fs.writeFileSync(tmp,body,{mode:0o755});fs.chmodSync(tmp,0o755);fs.renameSync(tmp,p);try{fs.mkdirSync(path.dirname(link),{recursive:true,mode:0o755});const ltmp=link+'.tmp.'+process.pid;try{fs.unlinkSync(ltmp);}catch{}fs.symlinkSync(p,ltmp);fs.renameSync(ltmp,link);}catch{}",
         shimPath,
         content,
         userLocalLinkPath,
@@ -71,11 +71,15 @@ export async function syncT3CliBinShim(
 
   await fs.mkdir(binDir, { recursive: true, mode: 0o755 });
   await writeFileAtomic(shimPath, content, 0o755);
-  await fs.mkdir(userLocalBinDir, { recursive: true, mode: 0o755 });
-  const linkTmp = `${userLocalLinkPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 8)}`;
-  await fs.rm(linkTmp, { force: true }).catch(() => undefined);
-  await fs.symlink(shimPath, linkTmp, "file");
-  await fs.rename(linkTmp, userLocalLinkPath);
+  try {
+    await fs.mkdir(userLocalBinDir, { recursive: true, mode: 0o755 });
+    const linkTmp = `${userLocalLinkPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 8)}`;
+    await fs.rm(linkTmp, { force: true }).catch(() => undefined);
+    await fs.symlink(shimPath, linkTmp, "file");
+    await fs.rename(linkTmp, userLocalLinkPath);
+  } catch {
+    // Non-fatal in local non-container environments where CODER_HOME (/home/coder) does not exist
+  }
   return shimPath;
 }
 
