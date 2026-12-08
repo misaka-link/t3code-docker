@@ -27,6 +27,7 @@ const LOCALE_DISPLAY_NAMES: Record<string, string> = {
   ru: "Русский (ru)",
   "pt-BR": "Português (pt-BR)",
   pl: "Polski (pl)",
+  sv: "Svenska (sv)",
 };
 
 function formatSleepCountdown(sec: number): string {

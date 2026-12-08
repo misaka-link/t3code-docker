@@ -373,14 +373,33 @@ export class ProviderToolchainService {
     if (versionOverride !== undefined) {
       return versionOverride;
     }
-    try {
-      const linkTarget = await fs.readlink(
-        path.join(this.gatewayEnv.T3CODE_HOME, "runtime", "current"),
-      );
-      const base = path.basename(linkTarget);
-      if (base) return base;
-    } catch {
-      // Symlink may not exist in dev/test environments
+    const semverRe = /^v?\d+\.\d+\.\d+/;
+    if (!this.gatewayEnv.T3_BIN_PATH) {
+      try {
+        const sentinelPath = path.join(
+          this.gatewayEnv.T3CODE_HOME,
+          "runtime",
+          "current",
+          ".install-complete",
+        );
+        const raw = (await fs.readFile(sentinelPath, "utf8")).trim();
+        if (raw && semverRe.test(raw)) return raw;
+      } catch {
+        // Sentinel may not exist in dev/test environments
+      }
+      try {
+        const linkTarget = await fs.readlink(
+          path.join(this.gatewayEnv.T3CODE_HOME, "runtime", "current"),
+        );
+        const base = path.basename(linkTarget);
+        if (base && semverRe.test(base)) return base;
+      } catch {
+        // Symlink may not exist in dev/test environments
+      }
+    }
+    const cachedVersion = this.supervisor.getActiveVersion?.() ?? null;
+    if (cachedVersion) {
+      return cachedVersion;
     }
     const status = await this.supervisor.getStatus().catch(() => null);
     if (status?.activeVersion) {
@@ -634,6 +653,21 @@ export class ProviderToolchainService {
         return ver;
       }
     }
+
+    if (item.id === "codex") {
+      const managedCodexVer = await this.probeManagedCodexVersion();
+      if (managedCodexVer) {
+        return managedCodexVer;
+      }
+    }
+
+    if (item.id === "cursor") {
+      const activeT3Version = await this.resolveActiveT3Version();
+      if (supportsNativeT3McpServers(activeT3Version)) {
+        return "built-in SDK";
+      }
+    }
+
     return null;
   }
 
@@ -657,6 +691,151 @@ export class ProviderToolchainService {
         return candidate;
       }
     }
+    return null;
+  }
+
+  private async isContainedExecutableFile(
+    targetPath: string,
+    containedRootRealPath: string,
+  ): Promise<boolean> {
+    try {
+      const lst = await fs.lstat(targetPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) return false;
+      const realTarget = await fs.realpath(targetPath);
+      if (!realTarget.startsWith(`${containedRootRealPath}${path.sep}`)) {
+        return false;
+      }
+      if (process.platform !== "win32") {
+        await fs.access(realTarget, fs.constants.X_OK);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async findManagedCodexBinary(
+    versionDir: string,
+    expectedVersion: string,
+    rootRealPath: string,
+  ): Promise<string | null> {
+    try {
+      const dirLst = await fs.lstat(versionDir);
+      if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) return null;
+      const dirReal = await fs.realpath(versionDir);
+      if (!dirReal.startsWith(`${rootRealPath}${path.sep}`)) return null;
+
+      const completePath = path.join(versionDir, ".install-complete.json");
+      const completeLst = await fs.lstat(completePath);
+      if (completeLst.isSymbolicLink() || !completeLst.isFile() || completeLst.size > 8192) {
+        return null;
+      }
+      const completeRaw = await fs.readFile(completePath, "utf8");
+      const completeDoc = JSON.parse(completeRaw) as { version?: unknown };
+      if (typeof completeDoc.version !== "string" || completeDoc.version !== expectedVersion) {
+        return null;
+      }
+    } catch {
+      // Upstream CodexInstallation writes `.install-complete.json` only after extraction & verification succeed
+      return null;
+    }
+
+    try {
+      const pkgPath = path.join(versionDir, "codex-package.json");
+      const pkgLst = await fs.lstat(pkgPath);
+      if (!pkgLst.isSymbolicLink() && pkgLst.isFile() && pkgLst.size <= 8192) {
+        const pkgRaw = await fs.readFile(pkgPath, "utf8");
+        const pkgDoc = JSON.parse(pkgRaw) as { version?: unknown; entrypoint?: unknown };
+        if (typeof pkgDoc.version === "string" && pkgDoc.version !== expectedVersion) {
+          return null;
+        }
+        if (typeof pkgDoc.entrypoint === "string" && pkgDoc.entrypoint.trim()) {
+          const relEntry = pkgDoc.entrypoint.trim();
+          if (
+            !path.isAbsolute(relEntry) &&
+            !relEntry.split(/[\\/]/).some((seg) => seg === ".." || seg === "." || seg === "")
+          ) {
+            const entryCandidate = path.join(versionDir, relEntry);
+            if (await this.isContainedExecutableFile(entryCandidate, rootRealPath)) {
+              return entryCandidate;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback to standard binary paths inside `<version>/`
+    }
+
+    for (const rel of ["bin/codex", "bin/codex.exe", "codex", "codex.exe"]) {
+      const candidate = path.join(versionDir, rel);
+      if (await this.isContainedExecutableFile(candidate, rootRealPath)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Detects T3 Code's native managed OpenAI Codex runtime installed under
+   * `$T3CODE_HOME/tools/codex/` or `$T3CODE_HOME/userdata/tools/codex/` (`CodexInstallation.ts`).
+   */
+  public async probeManagedCodexVersion(): Promise<string | null> {
+    const safeVersionRe = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/;
+    const candidateRoots = [
+      path.join(this.gatewayEnv.T3CODE_HOME, "tools", "codex"),
+      path.join(this.gatewayEnv.T3CODE_HOME, "userdata", "tools", "codex"),
+    ];
+
+    for (const codexRoot of candidateRoots) {
+      let rootRealPath: string;
+      try {
+        const rootLst = await fs.lstat(codexRoot);
+        if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) continue;
+        rootRealPath = await fs.realpath(codexRoot);
+      } catch {
+        continue;
+      }
+
+      const activeFile = path.join(codexRoot, "active.json");
+      try {
+        const activeLst = await fs.lstat(activeFile);
+        if (!activeLst.isSymbolicLink() && activeLst.isFile() && activeLst.size <= 8192) {
+          const raw = JSON.parse(await fs.readFile(activeFile, "utf8")) as { version?: unknown };
+          const ver = typeof raw.version === "string" ? raw.version.trim() : "";
+          if (safeVersionRe.test(ver) && !ver.includes("..")) {
+            const versionDir = path.join(codexRoot, ver);
+            if (await this.findManagedCodexBinary(versionDir, ver, rootRealPath)) {
+              return `${ver} (managed)`;
+            }
+          }
+        }
+      } catch {
+        // Fallback to scanning completed version directories
+      }
+
+      try {
+        const entries = (await fs.readdir(codexRoot, { withFileTypes: true }))
+          .filter(
+            (e) =>
+              e.isDirectory() &&
+              !e.isSymbolicLink() &&
+              safeVersionRe.test(e.name) &&
+              !e.name.includes(".."),
+          )
+          .sort((a, b) =>
+            b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: "base" }),
+          );
+        for (const entry of entries) {
+          const versionDir = path.join(codexRoot, entry.name);
+          if (await this.findManagedCodexBinary(versionDir, entry.name, rootRealPath)) {
+            return `${entry.name} (managed)`;
+          }
+        }
+      } catch {
+        // Ignore scan error
+      }
+    }
+
     return null;
   }
 

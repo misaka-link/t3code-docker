@@ -34,11 +34,13 @@ type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
 
 const ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA = new Set([
   "tools",
+  "caches",
   "logs",
   "browser-artifacts",
   "worktrees",
   "worktree-checkouts",
   "provider-status-cache",
+  "audio-cpp",
 ]);
 
 /**
@@ -58,13 +60,24 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
     return true;
   }
 
-  // Always exclude SQLite WAL/SHM/journal sidecar files (consistent backup handles main DB)
-  if (base.endsWith("-wal") || base.endsWith("-shm") || base.endsWith("-journal")) {
+  // Always exclude SQLite WAL/SHM/journal sidecar files & transient partial download `.part` files
+  if (
+    base.endsWith("-wal") ||
+    base.endsWith("-shm") ||
+    base.endsWith("-journal") ||
+    base.endsWith(".part")
+  ) {
     return true;
   }
 
-  // Local Whisper / Silero VAD ONNX speech models (hundreds of MB to GBs, re-downloadable)
-  if (top === "speech" && segments[1] === "models") {
+  // Local Whisper / Silero VAD ONNX / audio.cpp TTS models & runtime caches (hundreds of MB to GBs, re-downloadable)
+  if (
+    top === "speech" &&
+    (segments[1] === "models" ||
+      segments[1] === "runtime" ||
+      segments[1] === "cache" ||
+      segments[1] === "audio-cpp")
+  ) {
     return true;
   }
 
@@ -74,6 +87,16 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
       segments.includes("antigravity-acp") &&
       (segments.includes("versions") ||
         segments.includes(".staging") ||
+        base === "active.json")
+    ) {
+      return true;
+    }
+    if (
+      segments[1] === "codex" &&
+      (segments[2] === "versions" ||
+        segments[2] === ".staging" ||
+        (typeof segments[2] === "string" &&
+          /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(segments[2])) ||
         base === "active.json")
     ) {
       return true;

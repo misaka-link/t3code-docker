@@ -27,7 +27,19 @@ const SYNCABLE_WEB_EXTRA_KEYS = [
   "t3code:sidebar:working-expanded",
   "t3code:sidebar:settled-expanded",
   "t3code:sidebar:snoozed-expanded",
+  "t3code:sidebar:collapsed-groups",
   "t3code:right-panel-state:v2",
+  "t3code:diff-file-tree-width",
+  "t3code:diff-panel-state:v1",
+  "t3code:preview-panel-width",
+  "t3code:issue-panel-width",
+  "t3code:pull-request-panel-width",
+  "t3code:pull-request-comment-filter:v1",
+  "t3code:usage-page-preferences:v1",
+  "t3code:prompt-stash:v2",
+  "t3code:prompt-link-opener",
+  "t3code:last-editor",
+  "t3code:connect-onboarding-opt-out:v1",
 ] as const;
 
 interface T3CatalogDocument {

@@ -19,7 +19,12 @@ export function syncBrowserT3ClientLanguage(bcp47Locale: string): void {
     else if (lower.startsWith("es")) targetLang = "es";
     else if (lower.startsWith("fr")) targetLang = "fr";
     else if (lower.startsWith("de")) targetLang = "de";
-    else if (lower === "pt-br" || lower === "pt_br") targetLang = "pt-BR";
+    else if (lower.startsWith("ru")) targetLang = "ru";
+    else if (lower.startsWith("pl")) targetLang = "pl";
+    else if (lower.startsWith("sv")) targetLang = "sv";
+    else if (lower === "pt" || lower.startsWith("pt-") || lower.startsWith("pt_")) {
+      targetLang = "pt-BR";
+    }
 
     const raw = localStorage.getItem(key);
     let parsed: Record<string, unknown> = {};

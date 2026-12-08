@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.2";
+export const SUITE_VERSION = "0.2.3";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -52,6 +52,7 @@ export const CHROMIUM_SUPPORTED_LOCALES = [
   "ru",
   "pt-BR",
   "pl",
+  "sv",
 ] as const;
 
 export const DESKTOP_RESOLUTION_PRESETS = [
@@ -107,6 +108,15 @@ export const AGENT_PROVIDER_CATALOG: readonly AgentProviderCatalogItem[] = [
     defaultPreinstall: false,
   },
   {
+    id: "cursor",
+    name: "Cursor",
+    binary: "cursor-agent",
+    alternateBinaries: ["agent"],
+    managedByT3: true,
+    installHint: "Built into T3 Code (Settings → Providers → Cursor)",
+    defaultPreinstall: false,
+  },
+  {
     id: "pi",
     name: "Pi Coding Agent",
     binary: "pi",
@@ -133,14 +143,6 @@ export const AGENT_PROVIDER_CATALOG: readonly AgentProviderCatalogItem[] = [
     name: "fx Agent",
     binary: "fx",
     installHint: "Install fx CLI (https://fx.sh)",
-    defaultPreinstall: false,
-  },
-  {
-    id: "grok",
-    name: "Grok CLI",
-    binary: "grok",
-    npmPackage: "@vibe-kit/grok-cli",
-    installHint: "Configure XAI_API_KEY",
     defaultPreinstall: false,
   },
 ] as const;

@@ -35,7 +35,7 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.2.2
+ARG SUITE_VERSION=0.2.3
 LABEL org.opencontainers.image.version="${SUITE_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -95,7 +95,8 @@ RUN set -eux; \
       libxkbcommon0 \
       libgbm1 \
       libasound2t64 \
-      libexpat1; \
+      libexpat1 \
+      libvulkan1; \
     # Install GitHub CLI (gh)
     mkdir -p -m 755 /etc/apt/keyrings; \
     curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
@@ -104,10 +105,18 @@ RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends gh; \
     # Generate multi-language UTF-8 locales (NEVER lock global LC_ALL or LANGUAGE!)
     sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(en_GB.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     sed -i 's/^# *\(zh_TW.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     sed -i 's/^# *\(ja_JP.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(ko_KR.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(es_ES.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(fr_FR.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(de_DE.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(ru_RU.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(pt_BR.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     sed -i 's/^# *\(pl_PL.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
+    sed -i 's/^# *\(sv_SE.UTF-8 UTF-8\)/\1/' /etc/locale.gen; \
     locale-gen; \
     # Lock Fontconfig fallback priority: CJK -> Noto Color Emoji -> Symbola (zero tofu / zero monochrome downgrade)
     mkdir -p /etc/fonts; \
@@ -226,7 +235,7 @@ RUN set -eux; \
     find /usr/lib/chromium/locales -mindepth 1 -maxdepth 1 -type f \
       ! -name 'zh-CN.pak' ! -name 'zh-TW.pak' ! -name 'en-US.pak' ! -name 'en-GB.pak' \
       ! -name 'ja.pak' ! -name 'ko.pak' ! -name 'es.pak' ! -name 'fr.pak' \
-      ! -name 'de.pak' ! -name 'ru.pak' ! -name 'pt-BR.pak' ! -name 'pl.pak' -delete 2>/dev/null || true; \
+      ! -name 'de.pak' ! -name 'ru.pak' ! -name 'pt-BR.pak' ! -name 'pl.pak' ! -name 'sv.pak' -delete 2>/dev/null || true; \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # 2. Seed official T3 Code Desktop (.deb) unpacked cleanly for dual WebUI + VNC Desktop use

@@ -180,6 +180,37 @@ export const ConnectReachabilitySchema = z.discriminatedUnion("status", [
 ]);
 export type ConnectReachability = z.infer<typeof ConnectReachabilitySchema>;
 
+export const ConnectHostRequestStatusEnum = z.enum([
+  "pending",
+  "approved",
+  "linked",
+  "cancelled",
+  "rejected",
+  "expired",
+  "failed",
+]);
+export type ConnectHostRequestStatus = z.infer<typeof ConnectHostRequestStatusEnum>;
+
+export const ConnectHostRequestSchema = z.object({
+  requestId: z.string(),
+  status: ConnectHostRequestStatusEnum,
+  code: z.string(),
+  forAddress: z.string(),
+  expiresAt: z.string(),
+  lastError: z.string().nullable(),
+});
+export type ConnectHostRequest = z.infer<typeof ConnectHostRequestSchema>;
+
+export const ConnectHostEnrollRequestSchema = z.object({
+  email: z
+    .string()
+    .trim()
+    .min(3)
+    .max(254)
+    .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/u, "Enter a valid email address."),
+});
+export type ConnectHostEnrollRequest = z.infer<typeof ConnectHostEnrollRequestSchema>;
+
 export const ConnectStatusSchema = z.object({
   state: ConnectStateEnum,
   desired: z.boolean(),
@@ -191,6 +222,8 @@ export const ConnectStatusSchema = z.object({
   publishAgentActivity: z.boolean(),
   holdWebhooksWhileOffline: z.boolean().nullable(),
   reachability: ConnectReachabilitySchema.nullable().optional(),
+  hostRequestSupported: z.boolean().optional(),
+  hostRequest: ConnectHostRequestSchema.nullable().optional(),
   deviceAuth: z
     .object({
       verificationUrl: z.string().nullable(),

@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   ClientSyncPushRequestSchema,
   ConnectDeviceActionSchema,
+  ConnectHostEnrollRequestSchema,
   ConnectPreferencesRequestSchema,
   ConnectToggleRequestSchema,
   CreateSnapshotRequestSchema,
@@ -418,6 +419,17 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
   app.post(`${GATEWAY_API_PREFIX}/connect/logout`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     return connectService.logout(extractConnectCookie(req));
+  });
+
+  app.post(`${GATEWAY_API_PREFIX}/connect/host-request`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const body = ConnectHostEnrollRequestSchema.parse(req.body);
+    return connectService.requestHostEnrollment(body.email, extractConnectCookie(req));
+  });
+
+  app.delete(`${GATEWAY_API_PREFIX}/connect/host-request`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    return connectService.cancelHostEnrollment(extractConnectCookie(req));
   });
 
   app.get(`${GATEWAY_API_PREFIX}/access/sessions`, async (req, reply) => {

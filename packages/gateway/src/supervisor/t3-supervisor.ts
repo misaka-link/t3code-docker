@@ -220,6 +220,10 @@ export class T3ProcessSupervisor {
     return this.state;
   }
 
+  public getActiveVersion(): string | null {
+    return this.activeVersion;
+  }
+
   public getSessionCookieName(): string | null {
     return this.sessionCookieName;
   }

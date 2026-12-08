@@ -1,11 +1,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type {
+  ConnectHostRequest,
   ConnectReachability,
   ConnectState,
   ConnectStatus,
   GatewayEnv,
 } from "@t3-docker/shared";
-import { ConnectReachabilitySchema } from "@t3-docker/shared";
+import {
+  ConnectHostEnrollRequestSchema,
+  ConnectHostRequestSchema,
+  ConnectReachabilitySchema,
+} from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
@@ -22,6 +29,49 @@ const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 export function stripAnsi(input: string): string {
   return input.replace(ANSI_ESCAPE_RE, "");
 }
+
+/**
+ * Returns whether the active T3 Code runtime supports email-based host enrollment
+ * (`t3 connect --for <email>` / `t3 connect request status|cancel`, introduced in `v0.1.15`).
+ */
+export function supportsHostEnrollment(version: string | null): boolean {
+  if (version === null) return true;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  const major = Number.parseInt(match[1]!, 10);
+  const minor = Number.parseInt(match[2]!, 10);
+  const patch = Number.parseInt(match[3]!, 10);
+  return major > 0 || minor > 1 || (minor === 1 && patch >= 15);
+}
+
+function createBadRequestError(message: string): Error & { statusCode: number } {
+  return Object.assign(new Error(message), { statusCode: 400 });
+}
+
+function createGatewayTimeoutError(message: string): Error & { statusCode: number } {
+  return Object.assign(new Error(message), { statusCode: 504 });
+}
+
+function extractCliErrorDetail(stdout: string, stderr: string, fallback: string): string {
+  for (const raw of [stdout, stderr]) {
+    const parsed = parseJsonFromCliStdout<Record<string, unknown>>(raw);
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return stripAnsi(parsed.message).trim();
+      }
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return stripAnsi(parsed.error).trim();
+      }
+    }
+  }
+  const cleanErr = stripAnsi(stderr).trim();
+  if (cleanErr) return cleanErr;
+  const cleanOut = stripAnsi(stdout).trim();
+  if (cleanOut) return cleanOut;
+  return fallback;
+}
+
+const SEMVER_PREFIX_RE = /^v?\d+\.\d+\.\d+/;
 
 export function parseDeviceCodeOutput(rawText: string): {
   verificationUrl: string | null;
@@ -71,6 +121,7 @@ export class T3ConnectService {
   private authProc: ChildProcess | null = null;
   private authBuffer = "";
   private authError: string | null = null;
+  private mutationMutex: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
@@ -79,8 +130,13 @@ export class T3ConnectService {
   ) {}
 
   public async getStatus(upstreamCookieHeader?: string): Promise<ConnectStatus> {
-    const bin = await resolveT3Binary(this.gatewayEnv);
-    const [statusRes, liveState, devices] = await Promise.all([
+    const [bin, activeVersion] = await Promise.all([
+      resolveT3Binary(this.gatewayEnv),
+      this.resolveActiveT3Version(),
+    ]);
+    const hostRequestSupported = supportsHostEnrollment(activeVersion);
+
+    const [statusRes, liveState, devices, rawHostRequest] = await Promise.all([
       runWorkerCommand({
         command: bin,
         args: ["connect", "status", "--base-dir", this.gatewayEnv.T3CODE_HOME, "--json"],
@@ -90,6 +146,7 @@ export class T3ConnectService {
       }).catch(() => ({ code: 1, stdout: "", stderr: "" })),
       this.readLivePreferences(upstreamCookieHeader),
       this.listDevices(),
+      hostRequestSupported ? this.readHostRequestStatus(bin) : Promise.resolve(null),
     ]);
 
     const rawJson = parseJsonFromCliStdout<Record<string, unknown>>(statusRes.stdout) ?? {};
@@ -124,6 +181,9 @@ export class T3ConnectService {
         ? parseDeviceCodeOutput(this.authBuffer)
         : null;
 
+    const hostRequest =
+      linked || rawHostRequest?.status === "linked" ? null : rawHostRequest;
+
     return {
       state,
       desired,
@@ -138,6 +198,8 @@ export class T3ConnectService {
         liveState?.publishAgentActivity ?? (rawJson.publishAgentActivity === true),
       holdWebhooksWhileOffline: liveState?.holdWebhooksWhileOffline ?? null,
       ...(liveState?.reachability !== undefined ? { reachability: liveState.reachability } : {}),
+      hostRequestSupported,
+      hostRequest,
       deviceAuth: parsedAuth
         ? {
             verificationUrl: parsedAuth.verificationUrl,
@@ -247,51 +309,92 @@ export class T3ConnectService {
     restartImmediately = true,
     upstreamCookieHeader?: string,
   ): Promise<ConnectStatus> {
-    const bin = await resolveT3Binary(this.gatewayEnv);
+    return this.withMutationMutex(async () => {
+      const bin = await resolveT3Binary(this.gatewayEnv);
 
-    if (!enabled) {
-      const before = await this.getStatus(upstreamCookieHeader);
-      this.cancelDeviceAuth();
-      if (before.desired || before.linked) {
+      if (!enabled) {
+        const before = await this.getStatus(upstreamCookieHeader);
+        this.cancelDeviceAuth();
+        if (
+          before.hostRequest &&
+          (before.hostRequest.status === "pending" || before.hostRequest.status === "approved")
+        ) {
+          await runWorkerCommand({
+            command: bin,
+            args: [
+              "connect",
+              "request",
+              "cancel",
+              "--base-dir",
+              this.gatewayEnv.T3CODE_HOME,
+              "--json",
+            ],
+            gatewayEnv: this.gatewayEnv,
+            workerEnv: this.configStore.get().workerEnv,
+            timeoutMs: 10_000,
+          }).catch(() => undefined);
+        }
+        if (before.desired || before.linked) {
+          await runWorkerCommand({
+            command: bin,
+            args: ["connect", "unlink", "--base-dir", this.gatewayEnv.T3CODE_HOME],
+            gatewayEnv: this.gatewayEnv,
+            workerEnv: this.configStore.get().workerEnv,
+            timeoutMs: 15_000,
+          });
+          if (
+            restartImmediately &&
+            before.linked &&
+            this.supervisor.getState() === "healthy" &&
+            !this.supervisor.isRemoteUpdateInFlight()
+          ) {
+            await this.supervisor.restart();
+          }
+        }
+        return this.getStatus(upstreamCookieHeader);
+      }
+
+      const current = await this.getStatus(upstreamCookieHeader);
+      if (
+        current.hostRequest &&
+        (current.hostRequest.status === "pending" || current.hostRequest.status === "approved")
+      ) {
         await runWorkerCommand({
           command: bin,
-          args: ["connect", "unlink", "--base-dir", this.gatewayEnv.T3CODE_HOME],
+          args: [
+            "connect",
+            "request",
+            "cancel",
+            "--base-dir",
+            this.gatewayEnv.T3CODE_HOME,
+            "--json",
+          ],
           gatewayEnv: this.gatewayEnv,
           workerEnv: this.configStore.get().workerEnv,
-          timeoutMs: 15_000,
-        });
+          timeoutMs: 10_000,
+        }).catch(() => undefined);
+      }
+
+      if (current.authenticated && !current.revoked) {
+        await this.runConnectSubcommandWithConfirm(bin, [
+          "connect",
+          "link",
+          "--base-dir",
+          this.gatewayEnv.T3CODE_HOME,
+        ]);
         if (
           restartImmediately &&
-          before.linked &&
           this.supervisor.getState() === "healthy" &&
           !this.supervisor.isRemoteUpdateInFlight()
         ) {
           await this.supervisor.restart();
         }
+        return this.getStatus(upstreamCookieHeader);
       }
-      return this.getStatus(upstreamCookieHeader);
-    }
 
-    const current = await this.getStatus(upstreamCookieHeader);
-    if (current.authenticated && !current.revoked) {
-      await this.runConnectSubcommandWithConfirm(bin, [
-        "connect",
-        "link",
-        "--base-dir",
-        this.gatewayEnv.T3CODE_HOME,
-      ]);
-      if (
-        restartImmediately &&
-        this.supervisor.getState() === "healthy" &&
-        !this.supervisor.isRemoteUpdateInFlight()
-      ) {
-        await this.supervisor.restart();
-      }
+      await this.startHeadlessDeviceCodeFlow(bin, restartImmediately);
       return this.getStatus(upstreamCookieHeader);
-    }
-
-    await this.startHeadlessDeviceCodeFlow(bin, restartImmediately);
-    return this.getStatus(upstreamCookieHeader);
+    });
   }
 
   public async updatePreferences(
@@ -353,7 +456,7 @@ export class T3ConnectService {
           args: [
             "connect",
             "publish",
-            input.publishAgentActivity ? "on" : "off",
+            ...(input.publishAgentActivity ? [] : ["--disable"]),
             "--base-dir",
             this.gatewayEnv.T3CODE_HOME,
           ],
@@ -361,14 +464,19 @@ export class T3ConnectService {
           workerEnv: this.configStore.get().workerEnv,
           timeoutMs: 10_000,
         }).catch(() => ({ code: 1, stdout: "", stderr: "Failed to run t3 connect publish" }));
-        if (cliRes.code !== 0 && input.holdWebhooksWhileOffline === undefined) {
+        if (cliRes.code !== 0) {
           throw new Error(
-            stripAnsi(cliRes.stderr).trim() ||
+            extractCliErrorDetail(
+              cliRes.stdout,
+              cliRes.stderr,
               `Failed to update Live Activities preference (HTTP ${prefHttpStatus ?? "unreachable"})`,
+            ),
           );
         }
       }
-    } else if (!updatedViaHttp && input.holdWebhooksWhileOffline !== undefined) {
+    }
+
+    if (!updatedViaHttp && input.holdWebhooksWhileOffline !== undefined) {
       throw new Error(
         `Failed to update webhook offline-hold preference (upstream HTTP ${prefHttpStatus ?? "unreachable"}).`,
       );
@@ -400,20 +508,160 @@ export class T3ConnectService {
     return this.getStatus(upstreamCookieHeader);
   }
 
-  public async logout(upstreamCookieHeader?: string): Promise<ConnectStatus> {
-    this.cancelDeviceAuth();
-    const bin = await resolveT3Binary(this.gatewayEnv);
-    await runWorkerCommand({
-      command: bin,
-      args: ["connect", "logout", "--base-dir", this.gatewayEnv.T3CODE_HOME],
-      gatewayEnv: this.gatewayEnv,
-      workerEnv: this.configStore.get().workerEnv,
-      timeoutMs: 15_000,
+  /**
+   * Files a zero-sign-in email host enrollment request (`t3 connect --for <email> --json`).
+   * The running `t3` server polls `HostEnrollment` in the background and links automatically
+   * once approved on a device signed in to that account, without ever storing account tokens here.
+   */
+  public async requestHostEnrollment(
+    rawEmail: string,
+    upstreamCookieHeader?: string,
+  ): Promise<ConnectStatus> {
+    const { email } = ConnectHostEnrollRequestSchema.parse({ email: rawEmail });
+    return this.withMutationMutex(async () => {
+      const activeVersion = await this.resolveActiveT3Version();
+      if (!supportsHostEnrollment(activeVersion)) {
+        throw createBadRequestError(
+          `Active T3 Code version (${activeVersion ?? "unknown"}) does not support email host enrollment (requires >= 0.1.15).`,
+        );
+      }
+
+      this.cancelDeviceAuth();
+      const bin = await resolveT3Binary(this.gatewayEnv);
+      let res: { code: number; stdout: string; stderr: string };
+      try {
+        res = await runWorkerCommand({
+          command: bin,
+          args: ["connect", "--for", email, "--base-dir", this.gatewayEnv.T3CODE_HOME, "--json"],
+          gatewayEnv: this.gatewayEnv,
+          workerEnv: this.configStore.get().workerEnv,
+          timeoutMs: 60_000,
+        });
+      } catch (err) {
+        if (err instanceof Error && /Command timed out/i.test(err.message)) {
+          throw createGatewayTimeoutError(
+            "Timed out talking to T3 Connect relay while requesting host enrollment.",
+          );
+        }
+        throw err;
+      }
+
+      if (res.code !== 0) {
+        throw createBadRequestError(
+          extractCliErrorDetail(
+            res.stdout,
+            res.stderr,
+            "Failed to create T3 Connect host enrollment request.",
+          ),
+        );
+      }
+
+      const outJson = parseJsonFromCliStdout<Record<string, unknown>>(res.stdout);
+      if (this.supervisor.getState?.() === "stopped") {
+        await this.supervisor.start?.().catch(() => undefined);
+      }
+
+      const nextStatus = await this.getStatus(upstreamCookieHeader);
+      if (outJson?.status === "already_linked" && !nextStatus.linked) {
+        const msg =
+          typeof outJson.message === "string" && outJson.message.trim()
+            ? outJson.message.trim()
+            : "This machine already has a stored T3 Connect link record. Sign out first to enroll under another account.";
+        throw createBadRequestError(msg);
+      }
+
+      return nextStatus;
     });
-    if (this.supervisor.getState() === "healthy" && !this.supervisor.isRemoteUpdateInFlight()) {
-      await this.supervisor.restart();
-    }
-    return this.getStatus(upstreamCookieHeader);
+  }
+
+  /**
+   * Cancels an active email host enrollment request (`t3 connect request cancel --json`).
+   */
+  public async cancelHostEnrollment(upstreamCookieHeader?: string): Promise<ConnectStatus> {
+    return this.withMutationMutex(async () => {
+      const activeVersion = await this.resolveActiveT3Version();
+      if (!supportsHostEnrollment(activeVersion)) {
+        throw createBadRequestError(
+          `Active T3 Code version (${activeVersion ?? "unknown"}) does not support email host enrollment (requires >= 0.1.15).`,
+        );
+      }
+
+      const bin = await resolveT3Binary(this.gatewayEnv);
+      let res: { code: number; stdout: string; stderr: string };
+      try {
+        res = await runWorkerCommand({
+          command: bin,
+          args: [
+            "connect",
+            "request",
+            "cancel",
+            "--base-dir",
+            this.gatewayEnv.T3CODE_HOME,
+            "--json",
+          ],
+          gatewayEnv: this.gatewayEnv,
+          workerEnv: this.configStore.get().workerEnv,
+          timeoutMs: 15_000,
+        });
+      } catch (err) {
+        if (err instanceof Error && /Command timed out/i.test(err.message)) {
+          throw createGatewayTimeoutError(
+            "Timed out talking to T3 Connect relay while cancelling host enrollment.",
+          );
+        }
+        throw err;
+      }
+
+      if (res.code !== 0) {
+        const detail = extractCliErrorDetail(
+          res.stdout,
+          res.stderr,
+          "Failed to cancel T3 Connect host enrollment request.",
+        );
+        if (!/No (?:active |pending )?T3 Connect request/i.test(detail)) {
+          throw createBadRequestError(detail);
+        }
+      }
+
+      return this.getStatus(upstreamCookieHeader);
+    });
+  }
+
+  public async logout(upstreamCookieHeader?: string): Promise<ConnectStatus> {
+    return this.withMutationMutex(async () => {
+      this.cancelDeviceAuth();
+      const [bin, activeVersion] = await Promise.all([
+        resolveT3Binary(this.gatewayEnv),
+        this.resolveActiveT3Version(),
+      ]);
+      if (supportsHostEnrollment(activeVersion)) {
+        await runWorkerCommand({
+          command: bin,
+          args: [
+            "connect",
+            "request",
+            "cancel",
+            "--base-dir",
+            this.gatewayEnv.T3CODE_HOME,
+            "--json",
+          ],
+          gatewayEnv: this.gatewayEnv,
+          workerEnv: this.configStore.get().workerEnv,
+          timeoutMs: 10_000,
+        }).catch(() => undefined);
+      }
+      await runWorkerCommand({
+        command: bin,
+        args: ["connect", "logout", "--base-dir", this.gatewayEnv.T3CODE_HOME],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        timeoutMs: 15_000,
+      });
+      if (this.supervisor.getState() === "healthy" && !this.supervisor.isRemoteUpdateInFlight()) {
+        await this.supervisor.restart();
+      }
+      return this.getStatus(upstreamCookieHeader);
+    });
   }
 
   private async runConnectSubcommandWithConfirm(
@@ -484,6 +732,7 @@ export class T3ConnectService {
 
     let answeredRelayPrompt = false;
     const onChunk = (chunk: Buffer) => {
+      if (this.authProc !== proc) return;
       const str = chunk.toString("utf8");
       this.authBuffer += str;
       // Auto-accept T3's first-run cloudflared relay client installation prompt (`(y/N)`)
@@ -500,9 +749,11 @@ export class T3ConnectService {
     proc.stderr?.on("data", onChunk);
 
     proc.on("close", (code) => {
-      if (this.authProc === proc) {
-        this.authProc = null;
+      // Ignore asynchronous close events from explicitly cancelled or superseded processes
+      if (this.authProc !== proc) {
+        return;
       }
+      this.authProc = null;
       const parsed = parseDeviceCodeOutput(this.authBuffer);
       if (code === 0 || parsed.authorized) {
         this.authBuffer = "";
@@ -538,6 +789,93 @@ export class T3ConnectService {
     }
     this.authBuffer = "";
     this.authError = null;
+  }
+
+  private async withMutationMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.mutationMutex;
+    let release!: () => void;
+    this.mutationMutex = new Promise<void>((r) => {
+      release = r;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async resolveActiveT3Version(): Promise<string | null> {
+    const cached = this.supervisor.getActiveVersion?.() ?? null;
+    if (cached) return cached;
+    if (!this.gatewayEnv.T3_BIN_PATH) {
+      try {
+        const sentinelPath = path.join(
+          this.gatewayEnv.T3CODE_HOME,
+          "runtime",
+          "current",
+          ".install-complete",
+        );
+        const raw = (await fs.readFile(sentinelPath, "utf8")).trim();
+        if (raw && SEMVER_PREFIX_RE.test(raw)) return raw;
+      } catch {
+        // Sentinel may not exist
+      }
+      try {
+        const linkTarget = await fs.readlink(
+          path.join(this.gatewayEnv.T3CODE_HOME, "runtime", "current"),
+        );
+        const base = path.basename(linkTarget);
+        if (base && SEMVER_PREFIX_RE.test(base)) return base;
+      } catch {
+        // Symlink may not exist in dev/test environments
+      }
+    }
+    return (await this.supervisor.detectInstalledVersion?.().catch(() => null)) ?? null;
+  }
+
+  private parseHostRequestJson(raw: unknown): ConnectHostRequest | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const forAddress =
+      typeof obj.for === "string"
+        ? obj.for
+        : typeof obj.forAddress === "string"
+          ? obj.forAddress
+          : null;
+    const normalizedStatus = obj.status === "canceled" ? "cancelled" : obj.status;
+    const parsed = ConnectHostRequestSchema.safeParse({
+      requestId: obj.requestId,
+      status: normalizedStatus,
+      code: typeof obj.code === "string" ? obj.code : "",
+      forAddress,
+      expiresAt: typeof obj.expiresAt === "string" ? obj.expiresAt : "",
+      lastError: typeof obj.lastError === "string" ? obj.lastError : null,
+    });
+    return parsed.success ? parsed.data : null;
+  }
+
+  private async readHostRequestStatus(bin: string): Promise<ConnectHostRequest | null> {
+    try {
+      const res = await runWorkerCommand({
+        command: bin,
+        args: [
+          "connect",
+          "request",
+          "status",
+          "--base-dir",
+          this.gatewayEnv.T3CODE_HOME,
+          "--json",
+        ],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        timeoutMs: 8_000,
+      });
+      if (res.code !== 0) return null;
+      return this.parseHostRequestJson(parseJsonFromCliStdout<unknown>(res.stdout));
+    } catch {
+      return null;
+    }
   }
 
   private async readLivePreferences(upstreamCookieHeader?: string): Promise<{

@@ -7,7 +7,7 @@
 公式 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 向けの本番コンテナスイート<br>
 T3 公式スタイル Web Admin ゲートウェイ · 無改変ホットアップデート · T3 Connect 管理 · オンデマンド VNC デスクトップを 1 コマンドで起動。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.2-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.3-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -29,7 +29,7 @@ T3 公式スタイル Web Admin ゲートウェイ · 無改変ホットアッ�
 | **公式同源 Web Admin** | 単一ポート（`:3080`）で WebUI（`/`）・管理画面（`/admin`）・VNC デスクトップ（`/vnc`）を提供。パス動的変更・日英中フォント・ダーク/ライトテーマ対応 |
 | **認証ゲート & 重複セッション防止** | 初回セットアップウィザード（`scrypt` ハッシュ + IP レート制限）。`T3AuthBridge` が `t3_session_*` と Singleflight ロックで重複トークン発行を防止 |
 | **無改変ホット & 連動アップデート** | 上流 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`）に完全対応。デスクトップ/モバイルからの **Update everything** 一括更新（`:latest` では無停止 `.deb` 事前展開 + VNC デスクトップ自動同期 + SQLite 試行バックアップ/自動ロールバック）および `/admin` での高速切替をサポート |
-| **T3 Connect 可視化管理** | デバイスコード認証、認証保持オン/オフ切替、トンネル疎通/プロトコル（QUIC/HTTP2）診断、Live Activities 設定、接続デバイス承認 |
+| **T3 Connect 可視化管理** | 本機サインイン不要のメール登録リクエスト（`t3 connect --for <email>`）とデバイスコード認証、認証保持オン/オフ切替、トンネル疎通/プロトコル（QUIC/HTTP2）診断、Live Activities 設定、接続デバイス承認 |
 | **オンデマンド VNC デスクトップ** | `:latest` は待機時 **0 MB RAM** で休止。起動時は稼働中の `t3 serve` に接続する T3 Desktop と有頭 Chromium（`localhost` OAuth 用）を提供 |
 | **3 モードブラウザ切替** | デフォルトの T3 内蔵 `preview_*` に加え、遅延起動型 `@t3-docker/desktop-browser-mcp` や独立ヘッドレス `@playwright/mcp` へ切替可能 |
 | **フル開発基盤 & 権限モード** | 両イメージ共通で `build-essential`/`git`/`gh`/`Node 22`/`Python3+uv`/`mise`/`op`/カラー絵文字を搭載。標準の非 root 隔離に加え [Root 権限起動](#root-権限でのコンテナオーケストレーション)にも対応 |

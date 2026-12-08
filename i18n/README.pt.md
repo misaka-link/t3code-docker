@@ -7,7 +7,7 @@
 Suíte Docker pronta para produção para o [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) oficial<br>
 Gateway Web Admin no estilo T3 · Atualizações a quente sem patches · Controle T3 Connect · Desktop VNC sob demanda em um comando.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.2-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.3-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -27,7 +27,7 @@ Gateway Web Admin no estilo T3 · Atualizações a quente sem patches · Control
 | **Web Admin estilo T3** | Porta única (`:3080`) para WebUI (`/`), console (`/admin`) e VNC (`/vnc`), rotas editáveis a quente, UI bilíngue e temas claro/escuro |
 | **Gateway seguro & pareamento idempotente** | Assistente inicial (`scrypt` + limite de taxa por IP); `T3AuthBridge` reutiliza `t3_session_*` sem acumular sessões duplicadas |
 | **Atualizações a quente & vinculadas (Protocol 4)** | Suporte completo ao **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) para **Update everything** a partir do cliente (staging `.deb` sem downtime + sincronização VNC na `:latest`, backup SQLite de teste e rollback automático) e troca rápida em `/admin` |
-| **Controle visual do T3 Connect** | Pareamento Device-Code, alternância sem refazer login, diagnóstico de conectividade/protocolo (`QUIC`/`HTTP2`), Live Activities e aprovação de dispositivos |
+| **Controle visual do T3 Connect** | Solicitação de host por e-mail sem login local (`t3 connect --for <email>`) e Device-Code, alternância sem refazer login, diagnóstico de conectividade/protocolo (`QUIC`/`HTTP2`), Live Activities e aprovação de dispositivos |
 | **Desktop VNC sob demanda** | `:latest` hiberna em **0 MB de RAM**; ao despertar executa T3 Desktop conectado ao servidor ativo e Chromium para OAuth em `localhost` |
 | **Base completa & modo Root opcional** | Toolchain completo (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, fontes CJK e Emoji); isolamento dual-UID padrão e [orquestração Root](#orquestração-com-permissões-root) opcional |
 | **Snapshots seguros** | Backups SQLite consistentes (excluindo modelos de voz, worktrees e caches binários de provedores), validação Zip-Slip e restauração com bloqueio |

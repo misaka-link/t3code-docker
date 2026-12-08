@@ -30,6 +30,8 @@ const EXPLICIT_LOCALE_MAP: Readonly<Record<string, string>> = {
   "ru-ru": "ru",
   pl: "pl",
   "pl-pl": "pl",
+  sv: "sv",
+  "sv-se": "sv",
   pt: "pt-BR",
   "pt-br": "pt-BR",
 };
@@ -60,7 +62,7 @@ export function normalizeBrowserLocale(raw: string | undefined | null): string {
   if (lower.startsWith("en")) {
     return lower.includes("gb") || lower.includes("uk") ? "en-GB" : "en-US";
   }
-  for (const prefix of ["ja", "ko", "es", "fr", "de", "ru", "pl"]) {
+  for (const prefix of ["ja", "ko", "es", "fr", "de", "ru", "pl", "sv"]) {
     if (lower === prefix || lower.startsWith(`${prefix}-`)) {
       return prefix;
     }
@@ -80,7 +82,9 @@ export function buildBrowserLocaleBundle(bcp47Locale: string): BrowserLocaleBund
       ? "ja_JP"
       : normalized === "ko"
         ? "ko_KR"
-        : `${normalized}_${normalized.toUpperCase()}`;
+        : normalized === "sv"
+          ? "sv_SE"
+          : `${normalized}_${normalized.toUpperCase()}`;
 
   const acceptLang = primary !== normalized ? `${normalized},${primary};q=0.9` : normalized;
 

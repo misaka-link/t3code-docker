@@ -132,6 +132,17 @@ export const gatewayApi = {
 
   logoutConnect: () => requestJson<ConnectStatus>("/connect/logout", { method: "POST" }),
 
+  requestConnectHostEnrollment: (email: string) =>
+    requestJson<ConnectStatus>("/connect/host-request", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
+
+  cancelConnectHostEnrollment: () =>
+    requestJson<ConnectStatus>("/connect/host-request", {
+      method: "DELETE",
+    }),
+
   getAccessSessions: () =>
     requestJson<{
       sessions: Array<{ id: string; label?: string; createdAt?: string; expiresAt?: string }>;

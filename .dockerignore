@@ -1,0 +1,33 @@
+# Git, CI & agent metadata
+.git
+.github
+.agents
+.agent
+
+# Local runtime volumes & workspaces (prevents 0700 permission errors & multi-GB context uploads)
+data
+workspace
+.local-test
+.staging
+
+# Local build outputs, dependencies & test suites
+node_modules
+packages/*/node_modules
+dist
+packages/*/dist
+packages/*/test
+*.tsbuildinfo
+.vitest
+coverage
+
+# Local secrets, logs, archives & docs not needed in image build context
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.log
+*.tar.gz
+docs
+i18n
+README.md

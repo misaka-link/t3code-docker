@@ -11,6 +11,7 @@ import {
   Link2,
   Loader2,
   LogOut,
+  Mail,
   RefreshCw,
   Repeat,
   Trash2,
@@ -54,7 +55,9 @@ export function ConnectAccessTab(props: {
   const [reachability, setReachability] = useState<ConnectReachability | null>(null);
   const [checkingReachability, setCheckingReachability] = useState(false);
   const [connectBusyKey, setConnectBusyKey] = useState<string | null>(null);
+  const [hostRequestEmail, setHostRequestEmail] = useState("");
   const reachabilityReqIdRef = useRef(0);
+  const connectMutationEpochRef = useRef(0);
   const [syncState, setSyncState] = useState<ClientSyncState | null>(null);
   const [syncBusy, setSyncBusy] = useState<"pull" | "push" | null>(null);
   const [justSynced, setJustSynced] = useState<"pull" | "push" | null>(null);
@@ -121,21 +124,44 @@ export function ConnectAccessTab(props: {
   }, []);
 
   useEffect(() => {
-    if (connect?.state !== "authorizing") return undefined;
+    const authorizing = connect?.state === "authorizing";
+    const pendingLink = connect?.state === "pending";
+    const waitingHostReq =
+      !connect?.linked &&
+      (connect?.hostRequest?.status === "pending" ||
+        connect?.hostRequest?.status === "approved");
+    if (!authorizing && !pendingLink && !waitingHostReq) return undefined;
+
+    const intervalMs = authorizing ? 1500 : 2500;
+    let cancelled = false;
+    let inFlight = false;
+
     const timer = setInterval(() => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      inFlight = true;
+      const epochAtStart = connectMutationEpochRef.current;
       void gatewayApi
         .getConnectStatus()
         .then((next) => {
+          if (cancelled || connectMutationEpochRef.current !== epochAtStart) return;
           setConnect(next);
           setReachability(next.linked ? (next.reachability ?? null) : null);
           if (next.deviceAuth?.error && next.state !== "authorizing") {
             setError(next.deviceAuth.error);
           }
         })
-        .catch(() => undefined);
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [connect?.state]);
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
+    }, intervalMs);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [connect?.state, connect?.linked, connect?.hostRequest?.status]);
 
   const copyText = async (key: string, val: string) => {
     try {
@@ -161,15 +187,17 @@ export function ConnectAccessTab(props: {
 
   const handleToggleConnect = async (enabled: boolean) => {
     setError(null);
+    connectMutationEpochRef.current += 1;
     reachabilityReqIdRef.current += 1;
     setReachability(null);
     setTogglingConnect(true);
     setTogglingTarget(enabled);
     try {
       const next = await gatewayApi.toggleConnect(enabled, true);
+      connectMutationEpochRef.current += 1;
       setConnect(next);
       setReachability(next.linked ? (next.reachability ?? null) : null);
-      if (next.deviceAuth?.error && next.state === "off") {
+      if (next.deviceAuth?.error && next.state !== "authorizing") {
         setError(next.deviceAuth.error);
       }
     } catch (err) {
@@ -205,9 +233,11 @@ export function ConnectAccessTab(props: {
     holdWebhooksWhileOffline?: boolean;
   }) => {
     setError(null);
+    connectMutationEpochRef.current += 1;
     setConnectBusyKey("prefs");
     try {
       const next = await gatewayApi.updateConnectPreferences(prefs);
+      connectMutationEpochRef.current += 1;
       setConnect(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
@@ -218,9 +248,11 @@ export function ConnectAccessTab(props: {
 
   const handleManageConnectDevice = async (code: string, action: "approve" | "revoke") => {
     setError(null);
+    connectMutationEpochRef.current += 1;
     setConnectBusyKey(`dev:${code}`);
     try {
       const next = await gatewayApi.manageConnectDevice(code, action);
+      connectMutationEpochRef.current += 1;
       setConnect(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
@@ -231,11 +263,48 @@ export function ConnectAccessTab(props: {
 
   const handleLogoutConnect = async () => {
     setError(null);
+    connectMutationEpochRef.current += 1;
     reachabilityReqIdRef.current += 1;
     setReachability(null);
     setConnectBusyKey("logout");
     try {
       const next = await gatewayApi.logoutConnect();
+      connectMutationEpochRef.current += 1;
+      setConnect(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      setConnectBusyKey(null);
+    }
+  };
+
+  const handleSubmitHostRequest = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = hostRequestEmail.trim();
+    if (!trimmed) return;
+    setError(null);
+    connectMutationEpochRef.current += 1;
+    setConnectBusyKey("host-req-submit");
+    try {
+      const next = await gatewayApi.requestConnectHostEnrollment(trimmed);
+      connectMutationEpochRef.current += 1;
+      setConnect(next);
+      setReachability(next.linked ? (next.reachability ?? null) : null);
+      setHostRequestEmail("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      setConnectBusyKey(null);
+    }
+  };
+
+  const handleCancelHostRequest = async () => {
+    setError(null);
+    connectMutationEpochRef.current += 1;
+    setConnectBusyKey("host-req-cancel");
+    try {
+      const next = await gatewayApi.cancelConnectHostEnrollment();
+      connectMutationEpochRef.current += 1;
       setConnect(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
@@ -430,19 +499,32 @@ export function ConnectAccessTab(props: {
     }
   };
 
+  const isHostRequestActive =
+    !connect?.linked &&
+    (connect?.hostRequest?.status === "pending" ||
+      connect?.hostRequest?.status === "approved");
+
   const isConnectSwitchOn =
-    connect?.state === "on" || connect?.state === "pending" || connect?.state === "authorizing";
+    connect?.state === "on" ||
+    connect?.state === "pending" ||
+    connect?.state === "authorizing" ||
+    isHostRequestActive;
 
   const connectBadge =
     connect?.state === "on"
       ? { tone: "success" as const, text: t.connect.stateOn }
       : connect?.state === "authorizing"
         ? { tone: "warning" as const, text: t.connect.stateAuthorizing }
-        : connect?.state === "pending"
-          ? { tone: "info" as const, text: t.connect.statePending }
-          : connect?.state === "signin"
-            ? { tone: "warning" as const, text: t.connect.stateSignin }
-            : { tone: "neutral" as const, text: t.connect.stateOff };
+        : isHostRequestActive
+          ? {
+              tone: "info" as const,
+              text: t.connect.hostRequestStatuses[connect!.hostRequest!.status],
+            }
+          : connect?.state === "pending"
+            ? { tone: "info" as const, text: t.connect.statePending }
+            : connect?.state === "signin"
+              ? { tone: "warning" as const, text: t.connect.stateSignin }
+              : { tone: "neutral" as const, text: t.connect.stateOff };
 
   return (
     <div className="space-y-5">
@@ -475,7 +557,7 @@ export function ConnectAccessTab(props: {
             )}
             <Switch
               checked={isConnectSwitchOn}
-              disabled={togglingConnect}
+              disabled={togglingConnect || connectBusyKey !== null}
               onChange={(next) => void handleToggleConnect(next)}
             />
           </div>
@@ -490,7 +572,7 @@ export function ConnectAccessTab(props: {
           </div>
         )}
 
-        {connect?.deviceAuth?.userCode && (
+        {connect?.state === "authorizing" && connect?.deviceAuth?.userCode && (
           <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-4 space-y-3">
             <div className="text-xs font-medium">{t.connect.deviceCodePrompt}</div>
             <div className="flex flex-wrap items-center gap-3">
@@ -516,6 +598,152 @@ export function ConnectAccessTab(props: {
                 </a>
               )}
             </div>
+          </div>
+        )}
+
+        {connect &&
+          !connect.linked &&
+          connect.state !== "authorizing" &&
+          connect.hostRequestSupported !== false && (
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--muted)]/25 p-3.5 space-y-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Mail className="h-3.5 w-3.5 text-[var(--primary)]" />
+                <span className="text-xs font-semibold">{t.connect.hostRequestTitle}</span>
+              </div>
+              <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+                {t.connect.hostRequestDesc}
+              </p>
+            </div>
+
+            {connect.hostRequest &&
+            (connect.hostRequest.status === "pending" ||
+              connect.hostRequest.status === "approved") ? (
+              <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge
+                      tone={connect.hostRequest.status === "approved" ? "success" : "info"}
+                    >
+                      {t.connect.hostRequestStatuses[connect.hostRequest.status]}
+                    </Badge>
+                    <span className="text-[11px] text-[var(--muted-foreground)]">
+                      {t.connect.hostRequestForLabel}:{" "}
+                      <code className="font-mono text-[var(--foreground)]">
+                        {connect.hostRequest.forAddress}
+                      </code>
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[var(--muted-foreground)]">
+                    {t.connect.hostRequestExpiresLabel}:{" "}
+                    {Number.isNaN(Date.parse(connect.hostRequest.expiresAt))
+                      ? connect.hostRequest.expiresAt
+                      : new Date(connect.hostRequest.expiresAt).toLocaleTimeString()}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-[11px] text-[var(--muted-foreground)]">
+                    {t.connect.hostRequestCodeLabel}:
+                  </span>
+                  <code className="px-3 py-1 rounded-md bg-[var(--code-bg)] border border-[var(--border)] font-mono text-sm font-bold tracking-widest">
+                    {connect.hostRequest.code}
+                  </code>
+                  <Button
+                    size="sm"
+                    onClick={() =>
+                      void copyText("host-req-code", connect.hostRequest!.code)
+                    }
+                  >
+                    {copiedKey === "host-req-code" ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copiedKey === "host-req-code" ? t.common.copied : t.common.copy}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={togglingConnect || connectBusyKey !== null}
+                    onClick={() => void handleCancelHostRequest()}
+                  >
+                    {connectBusyKey === "host-req-cancel" && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
+                    <span>
+                      {connectBusyKey === "host-req-cancel"
+                        ? t.connect.hostRequestCancellingBtn
+                        : t.connect.hostRequestCancelBtn}
+                    </span>
+                  </Button>
+                </div>
+
+                <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+                  {t.connect.hostRequestWaitingHint}
+                </p>
+
+                {connect.hostRequest.lastError && (
+                  <div className="text-[11px] text-amber-400 break-words">
+                    {connect.hostRequest.lastError}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {connect.hostRequest &&
+                  connect.hostRequest.status !== "cancelled" &&
+                  connect.hostRequest.status !== "linked" && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <Badge tone="warning">
+                        {t.connect.hostRequestStatuses[connect.hostRequest.status]}
+                      </Badge>
+                      <span className="font-mono text-[var(--muted-foreground)]">
+                        {connect.hostRequest.forAddress}
+                      </span>
+                      {connect.hostRequest.lastError && (
+                        <span className="text-amber-400 break-words">
+                          {connect.hostRequest.lastError}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                <form
+                  onSubmit={(e) => void handleSubmitHostRequest(e)}
+                  className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+                >
+                  <Input
+                    type="email"
+                    required
+                    placeholder={t.connect.hostRequestEmailPlaceholder}
+                    value={hostRequestEmail}
+                    disabled={togglingConnect || connectBusyKey !== null}
+                    onChange={(e) => setHostRequestEmail(e.target.value)}
+                    className="flex-1"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    disabled={
+                      !hostRequestEmail.trim() || togglingConnect || connectBusyKey !== null
+                    }
+                  >
+                    {connectBusyKey === "host-req-submit" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Mail className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {connectBusyKey === "host-req-submit"
+                        ? t.connect.hostRequestSubmittingBtn
+                        : t.connect.hostRequestSubmitBtn}
+                    </span>
+                  </Button>
+                </form>
+              </div>
+            )}
           </div>
         )}
 
@@ -630,7 +858,7 @@ export function ConnectAccessTab(props: {
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={connectBusyKey !== null}
+                      disabled={togglingConnect || connectBusyKey !== null}
                       onClick={() => void handleManageConnectDevice(dev.code!, "approve")}
                     >
                       {t.connect.approveBtn}
@@ -639,7 +867,7 @@ export function ConnectAccessTab(props: {
                   <Button
                     size="sm"
                     variant="danger"
-                    disabled={connectBusyKey !== null}
+                    disabled={togglingConnect || connectBusyKey !== null}
                     onClick={() => void handleManageConnectDevice(dev.code ?? dev.id, "revoke")}
                   >
                     {t.connect.revokeBtn}

@@ -172,7 +172,7 @@ sequenceDiagram
 - **浏览器与 Electron 多语言精确同步（根治 Linux `LANGUAGE` 环境变量压制 `--lang` 问题）**：
   - **历史痛点规避**：在 Debian/Linux 下，一是不装 `chromium-l10n` 会导致仅剩英文 `en-US.pak` 使 `--lang` 完全失效；二是 Glibc/GTK 下环境变量优先级为 `LANGUAGE > LC_ALL > LANG > --lang`，若容器写死全局 `LC_ALL` 或 `LANGUAGE`，浏览器 UI 语言将无法随设置切换。
   - **统一 `BrowserLocaleResolver` 三件套注入**：
-    1. 镜像预生成 `C.UTF-8`、`zh_CN.UTF-8`、`en_US.UTF-8` 等多套系统 Locale，**严禁在全局锁死 `LC_ALL` 与 `LANGUAGE`**；Full 镜像内置 `chromium-l10n` 并保留主流 10+ 语言 `.pak` 包；
+    1. 镜像预生成 `C.UTF-8`、`zh_CN.UTF-8`、`en_US.UTF-8`、`sv_SE.UTF-8` 等 13 套完整系统 UTF-8 Locale，**严禁在全局锁死 `LC_ALL` 与 `LANGUAGE`**；Full 镜像内置 `chromium-l10n` 并保留与官方客户端 1:1 对齐的全部 13 套语言 `.pak` 包（含 `sv.pak`）；
     2. 解析优先级：`桌面显式语言覆盖` > `T3 客户端语言偏好` > `网关当前激活语言 (默认 zh-CN)`；
     3. 启动有头 Chromium 与 T3 Desktop 子进程时，同步注入：**① 命令行 `--lang=<bcp47>`（置于 URL 之前）**、**② `--accept-lang=<bcp47>,<primary>`（同步网页 `Accept-Language` 与 `navigator.languages`）**、**③ 子进程局部环境变量 `LANG=<posix>.UTF-8` 与 `LANGUAGE=<posix>:<primary>`**；后台切换语言时若桌面运行中支持平滑重启桌面同步 UI 语言。
 - **智能空闲休眠**：实时追踪 `/vnc` 的活跃 WebSocket 连接数与有头浏览器 MCP 活动时间戳；当空闲超过设定阈值（默认 30 分钟，支持调整或设为 `0` 常驻）自动优雅休眠回收全部 GUI 内存。
@@ -190,9 +190,10 @@ sequenceDiagram
 
 ### 4.5 `T3ConnectService`（控制台原生管控 T3 Connect 开关）
 针对自托管域名下官方 WebUI 无法直接唤起 Clerk 登录的问题，在 `/admin` 原生封装完整生命周期：
-- **总开关控制（免重复扫码）**：
-  - **首次开启**（未绑定授权）：后台启动 `t3 connect link --headless` 子任务，实时解析流式输出并通过 SSE/轮询向前端弹窗展示 **授权跳转链接 + 8 位确认码（一键复制）**；授权通过后自动平滑生效。
-  - **日常关闭开关**：调用 `t3 connect unlink --base-dir /data/t3`（断开云中继隧道，但保留本地账号授权凭据）。
+- **总开关与免本机登录接入控制**：
+  - **免本机登录邮箱接入 (`t3 connect --for <email>`)**：在控制台输入已验证 T3 账号邮箱即可生成核对验证码，容器侧不存储任何账号登录凭据；在已登录手机或桌面端核对批准后，运行中的 `t3` 后台 `HostEnrollment` 轮询自动完成隧道上线，支持随时查询状态或一键取消请求。
+  - **无头设备码首次开启**（`t3 connect link --headless`）：实时解析流式输出并展示 **授权跳转链接 + 8 位确认码（一键复制）**；授权通过后自动平滑生效。
+  - **日常关闭开关**：调用 `t3 connect unlink --base-dir /data/t3`（断开云中继隧道，同时自动清理未决接入请求，保留本地已授权凭据）。
   - **日常重新开启**：检测到本地已有有效授权时，直接调用 `t3 connect link --base-dir /data/t3` 快速恢复隧道，无需再次扫码验证。
   - **活跃任务保护**：若状态切换需重启 `t3 serve` 且检测到活跃任务，提供「待空闲时自动生效」与「立即重启生效」双选项。
 - **免重启实时子开关 & 设备审批**：
@@ -201,7 +202,7 @@ sequenceDiagram
   - 提供独立危险操作「彻底退出并清除账号授权（`t3 connect logout`）」。
 
 ### 4.6 `ProviderToolchainService`（Agent 生态与 `mise` 工具链）
-- **全生态 Agent CLI 管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Pi`、`Grok` 清单。统一安装于持久化卷 `/data/providers`（规避闭源 CLI 镜像预打包协议限制），支持 `T3_PREINSTALL=core|none|all` 首次启动后台自动安装，以及控制台一键安装、升级、卸载与版本探测。
+- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、`Pi`、`Kiro`、`Muse`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK 以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
 - **工作平面出站代理隔离注入**：统一管理出站代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`），仅向 `coder` 工作平面注入并与网关凭据严格物理隔离。
 - **`mise` 多语言工具链面板**：基于底座内置的 `mise` 与 `uv`，在控制台提供 `Go`、`Rust`、`Bun`、`Deno`、`glab` (GitLab)、`fj` (Forgejo)、`gt` (Gitea)、`1password-cli` (`op`) 的状态查看与按需一键持久化安装。
 
@@ -245,7 +246,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     Builder["Stage 1: gateway-builder\n编译 TS 网关与 React 控制台"] --> BaseDev
-    BaseDev["Stage 2: base-dev (100% 满血共享研发底座)\nDebian 13 Trixie + tini + su-exec + 多语言 Locales\nbuild-essential + git + git-lfs + gh + ssh\nNode 22 LTS (corepack) + Python3 + uv + mise\nrg + fd + jq + curl + rsync + 7z + pigz + sqlite3 + ffmpeg\n无头预览基础库 + 文泉驿正黑/微米黑 + Noto Color Emoji 全彩表情"]
+    BaseDev["Stage 2: base-dev (100% 满血共享研发底座)\nDebian 13 Trixie + tini + gosu + 13 套 UTF-8 Locales\nbuild-essential + git + git-lfs + gh + ssh\nNode 22 LTS (corepack) + Python3 + uv + mise\nrg + fd + jq + curl + rsync + 7z + pigz + sqlite3 + ffmpeg + libvulkan1\n无头预览基础库 + 文泉驿正黑/微米黑 + Noto Color Emoji 全彩表情"]
     BaseDev --> Headless["Stage 3A: runtime-headless (:headless / :slim)\n内置官方纯服务端 t3-*-linux-*.tar.gz\nT3GW_VARIANT=headless"]
     BaseDev --> Full["Stage 3B: runtime-full (:latest 默认完整版)\n叠加 Xvfb + openbox + x11vnc + noVNC + websockify\n有头 Chromium + chromium-l10n 多语言包 + T3-Code-*.deb\nT3GW_VARIANT=full (桌面默认休眠 0 内存)"]
 ```
