@@ -7,7 +7,7 @@
 公式 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 向けの本番コンテナスイート<br>
 T3 公式スタイル Web Admin ゲートウェイ · 無改変ホットアップデート · T3 Connect 管理 · オンデマンド VNC デスクトップを 1 コマンドで起動。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.3-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.4-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -33,7 +33,7 @@ T3 公式スタイル Web Admin ゲートウェイ · 無改変ホットアッ�
 | **オンデマンド VNC デスクトップ** | `:latest` は待機時 **0 MB RAM** で休止。起動時は稼働中の `t3 serve` に接続する T3 Desktop と有頭 Chromium（`localhost` OAuth 用）を提供 |
 | **3 モードブラウザ切替** | デフォルトの T3 内蔵 `preview_*` に加え、遅延起動型 `@t3-docker/desktop-browser-mcp` や独立ヘッドレス `@playwright/mcp` へ切替可能 |
 | **フル開発基盤 & 権限モード** | 両イメージ共通で `build-essential`/`git`/`gh`/`Node 22`/`Python3+uv`/`mise`/`op`/カラー絵文字を搭載。標準の非 root 隔離に加え [Root 権限起動](#root-権限でのコンテナオーケストレーション)にも対応 |
-| **安全なスナップショット** | オンライン整合 SQLite バックアップ（音声モデル・worktree・管理バイナリキャッシュを自動除外）、Zip-Slip 検証、保守ロック復元 |
+| **安全なスナップショット** | オンライン整合 SQLite & カスタム **Workflows (`$T3CODE_HOME/workflows`)** バックアップ（音声/ONNX モデル・worktree・管理バイナリキャッシュを自動除外）、2 GiB 大容量添付プロキシ・ACP Registry 対応、Zip-Slip 検証、保守ロック復元 |
 
 ---
 

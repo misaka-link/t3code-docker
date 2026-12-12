@@ -1,9 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-  ClientSyncPushRequest,
-  ClientSyncState,
-  GatewayEnv,
+import {
+  SYNCABLE_WEB_EXTRA_KEYS,
+  type ClientSyncPushRequest,
+  type ClientSyncState,
+  type GatewayEnv,
 } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
@@ -11,34 +12,7 @@ import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { writeFileAtomic } from "../utils/atomic-fs.js";
 import { runWorkerCommand } from "../utils/cli-runner.js";
 
-const ALLOWED_WEB_EXTRA_EXACT_KEYS = new Set([
-  "t3code:theme",
-  "t3code:theme-appearance-mode",
-  "t3code:theme-follow-system",
-  "t3code:theme-halves:v1",
-  "t3code:themes:v1",
-  "t3code:environment-themes:v1",
-  "t3code:typography-advanced",
-  "t3code:ui-state:v1",
-  "t3code:host-pressure-dismissals",
-  "t3code:last-enabled-project-grouping-mode",
-  "t3code:sidebar:working-expanded",
-  "t3code:sidebar:settled-expanded",
-  "t3code:sidebar:snoozed-expanded",
-  "t3code:sidebar:collapsed-groups",
-  "t3code:right-panel-state:v2",
-  "t3code:diff-file-tree-width",
-  "t3code:diff-panel-state:v1",
-  "t3code:preview-panel-width",
-  "t3code:issue-panel-width",
-  "t3code:pull-request-panel-width",
-  "t3code:pull-request-comment-filter:v1",
-  "t3code:usage-page-preferences:v1",
-  "t3code:prompt-stash:v2",
-  "t3code:prompt-link-opener",
-  "t3code:last-editor",
-  "t3code:connect-onboarding-opt-out:v1",
-]);
+const ALLOWED_WEB_EXTRA_EXACT_KEYS = new Set<string>(SYNCABLE_WEB_EXTRA_KEYS);
 
 const LEVELDB_BLOCK_SIZE = 32_768;
 const LEVELDB_HEADER_SIZE = 7;

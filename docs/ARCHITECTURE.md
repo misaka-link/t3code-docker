@@ -97,10 +97,10 @@ flowchart TB
 | **网关内部固定端点** | `/_t3gw/*` | 系统保留常量 | 承载控制台静态资源 `/_t3gw/assets/*`、网关 REST/SSE API `/_t3gw/api/*`、登录与初始化接口。**因内部 API 前缀固定，用户在后台任意热修改 `/admin` 路径均无需重新构建前端静态包**。 |
 | **管理控制台入口** | `/admin` | `ADMIN_PATH` 或后台设置 | 渲染 T3 风格管理控制台 SPA（未认证跳登录页，未初始化跳引导页）。 |
 | **虚拟桌面入口** | `/vnc` | `VNC_PATH` 或后台设置 | Full 镜像下：若桌面休眠则展示唤醒页并触发启动，运行中则反代至回环 `noVNC/websockify`（带静态资源版本前缀防缓存）；Headless 镜像下硬阻断返回 `404`。 |
-| **主工作区（兜底）** | `/` 及其余路径 | 原生保持 | 通过网关会话校验后，全双工反向代理（HTTP + WebSocket Upgrade）至 `127.0.0.1:3773`（T3 Code 官方 WebUI）。 |
+| **主工作区（兜底）** | `/` 及其余路径 | 原生保持 | 通过网关会话校验后，全双工反向代理（HTTP + WebSocket Upgrade，`keepAliveTimeout: 95s` / `headersTimeout: 100s`）至 `127.0.0.1:3773`（T3 Code 官方 WebUI），并精确归一化 Docker 网桥回环与 Tailscale Serve 的 `X-Forwarded-For` 以完整放行直连 **2 GiB 大附件流式上传**。 |
 
 > [!IMPORTANT]
-> **保留路由冲突校验**：Zod 配置校验器禁止将 `ADMIN_PATH` 或 `VNC_PATH` 设置为 `/`、`/pair`、`/api`、`/mcp`、`/.well-known`、`/assets`、`/_t3gw` 或两者相同的值，防止遮蔽 T3 Code WebUI 核心路由。
+> **保留路由冲突校验**：Zod 配置校验器禁止将 `ADMIN_PATH` 或 `VNC_PATH` 设置为 `/`、`/pair`、`/api`、`/mcp`、`/.well-known`、`/assets`、`/_t3gw`、`/ws`、`/oauth`、`/settings`、`/guest`、`/share`、`/threads`、`/projects`、`/workflows`、`/connect`、`/connect-agent`、`/approve-agent`、`/welcome`、`/issues`、`/pull-requests`、`/usage`、`/draft`、`/linked`、`/new` 或两者相同的值，防止遮蔽 T3 Code WebUI 核心路由。
 
 ### 3.2 `T3AuthBridge` 零重复签发（幂等配对与会话复用）
 
@@ -202,14 +202,14 @@ sequenceDiagram
   - 提供独立危险操作「彻底退出并清除账号授权（`t3 connect logout`）」。
 
 ### 4.6 `ProviderToolchainService`（Agent 生态与 `mise` 工具链）
-- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、`Pi`、`Kiro`、`Muse`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK 以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
+- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、**`ACP Registry`**（Kimi / Copilot / Devin 等）、`Pi`、`Kiro`、`Muse`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK、`ACP Registry`（统计 `$T3CODE_HOME/caches/acp-registry/package-installs` 与 `$T3CODE_HOME/tools/<agentId>` 下已安装的 `npx`/`uvx`/二进制受管 Agent）以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
 - **工作平面出站代理隔离注入**：统一管理出站代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`），仅向 `coder` 工作平面注入并与网关凭据严格物理隔离。
 - **`mise` 多语言工具链面板**：基于底座内置的 `mise` 与 `uv`，在控制台提供 `Go`、`Rust`、`Bun`、`Deno`、`glab` (GitLab)、`fj` (Forgejo)、`gt` (Gitea)、`1password-cli` (`op`) 的状态查看与按需一键持久化安装。
 
 ### 4.7 `SnapshotService`（SQLite 安全快照与防呆还原）
 - **双粒度快照**：
-  - `config`（轻量配置级）：备份网关设置、`userdata` JSON 配置、自定义主题与 Provider 配置；
-  - `full`（全量状态级）：额外包含 T3 SQLite 核心数据库（采用 SQLite 在线备份机制生成一致性副本，备份过程无需停服！自动排除可重新下载的 `runtime/versions` 二进制目录以保持快照小巧）。
+  - `config`（轻量配置级）：备份网关设置、`userdata` JSON 配置、自定义主题、Provider 配置与用户编写的 **自定义 Workflows (`$T3CODE_HOME/workflows`)**（自动排除 `.venv`、`node_modules` 等虚拟环境与依赖缓存）；
+  - `full`（全量状态级）：额外包含 T3 SQLite 核心数据库（采用 SQLite 在线备份机制生成一致性副本，备份过程无需停服！自动排除可重新下载的 `runtime/versions` 二进制目录、本地 Whisper/VAD/`audio.cpp`/`speech/cleanup` ONNX 模型及受管 Provider 二进制缓存以保持快照小巧）。
 - **防呆还原机制**：
   - 归档导入前严格执行安全扫描：校验 `manifest.json` 版本与 SHA256、拒绝任何含 `..` 或绝对路径或越界软链的条目（防 Zip-Slip）、限制最大条目数与解压总大小；
   - 执行还原时强制获取 `T3ProcessSupervisor` 的 `maintenance` 独占锁，平滑停止 `t3 serve` 与桌面客户端，清理残留 `-wal`/`-shm` 文件后原子替换，最后重新拉起服务并过健康探针。

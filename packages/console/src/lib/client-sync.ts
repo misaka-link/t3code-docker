@@ -1,7 +1,8 @@
-import type {
-  ClientSyncPushRequest,
-  ClientSyncState,
-  PortableEnvironmentBundle,
+import {
+  SYNCABLE_WEB_EXTRA_KEYS,
+  type ClientSyncPushRequest,
+  type ClientSyncState,
+  type PortableEnvironmentBundle,
 } from "@t3-docker/shared";
 import { gatewayApi } from "./api";
 
@@ -12,35 +13,6 @@ const IDB_VERSION = 5;
 const IDB_OPEN_TIMEOUT_MS = 3_000;
 const CATALOG_STORE = "catalog";
 const CATALOG_DOC_KEY = "document";
-
-const SYNCABLE_WEB_EXTRA_KEYS = [
-  "t3code:theme",
-  "t3code:theme-appearance-mode",
-  "t3code:theme-follow-system",
-  "t3code:theme-halves:v1",
-  "t3code:themes:v1",
-  "t3code:environment-themes:v1",
-  "t3code:typography-advanced",
-  "t3code:ui-state:v1",
-  "t3code:host-pressure-dismissals",
-  "t3code:last-enabled-project-grouping-mode",
-  "t3code:sidebar:working-expanded",
-  "t3code:sidebar:settled-expanded",
-  "t3code:sidebar:snoozed-expanded",
-  "t3code:sidebar:collapsed-groups",
-  "t3code:right-panel-state:v2",
-  "t3code:diff-file-tree-width",
-  "t3code:diff-panel-state:v1",
-  "t3code:preview-panel-width",
-  "t3code:issue-panel-width",
-  "t3code:pull-request-panel-width",
-  "t3code:pull-request-comment-filter:v1",
-  "t3code:usage-page-preferences:v1",
-  "t3code:prompt-stash:v2",
-  "t3code:prompt-link-opener",
-  "t3code:last-editor",
-  "t3code:connect-onboarding-opt-out:v1",
-] as const;
 
 interface T3CatalogDocument {
   schemaVersion: 1;

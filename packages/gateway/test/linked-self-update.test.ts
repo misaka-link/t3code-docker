@@ -812,13 +812,13 @@ describe("Linked Self-Update (Service Launcher Protocol 4) Adaptation", () => {
             desktopState = "hibernated";
           },
           start: async () => {
-            desktopStartCalls += 1;
             // Assert upstream server is ALREADY reachable on port 3773 when VNC Desktop starts!
             const probe = await fetch(`http://127.0.0.1:${upstreamPort}/.well-known/t3/environment`).catch(
               () => null,
             );
             upstreamHealthyDuringDesktopStart = Boolean(probe?.ok);
             desktopState = "running";
+            desktopStartCalls += 1;
           },
           restart: async () => {
             desktopStopCalls += 1;

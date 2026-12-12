@@ -41,6 +41,7 @@ const ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA = new Set([
   "worktree-checkouts",
   "provider-status-cache",
   "audio-cpp",
+  "antigravity-tmp",
 ]);
 
 /**
@@ -56,7 +57,7 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
   const top = segments[0]!;
   const base = segments[segments.length - 1]!;
 
-  if (ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA.has(top)) {
+  if (ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA.has(top) || top.startsWith("antigravity-tmp.old-")) {
     return true;
   }
 
@@ -70,13 +71,14 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
     return true;
   }
 
-  // Local Whisper / Silero VAD ONNX / audio.cpp TTS models & runtime caches (hundreds of MB to GBs, re-downloadable)
+  // Local Whisper / Silero VAD ONNX / audio.cpp TTS / HexCleanupTagger ONNX models & runtime caches
   if (
     top === "speech" &&
     (segments[1] === "models" ||
       segments[1] === "runtime" ||
       segments[1] === "cache" ||
-      segments[1] === "audio-cpp")
+      segments[1] === "audio-cpp" ||
+      segments[1] === "cleanup")
   ) {
     return true;
   }
@@ -113,6 +115,30 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
   }
 
   return false;
+}
+
+const EXCLUDED_WORKFLOW_SEGMENT_NAMES = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+]);
+
+/**
+ * Excludes transient virtualenvs, dependency folders, caches, and partial downloads inside
+ * `$T3CODE_HOME/workflows` while preserving all user-authored workflow scripts & configs.
+ */
+export function shouldExcludeWorkflowsEntry(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return false;
+  const segments = normalized.split("/");
+  const base = segments[segments.length - 1]!;
+  if (base.endsWith(".part")) return true;
+  return segments.some((seg) => EXCLUDED_WORKFLOW_SEGMENT_NAMES.has(seg));
 }
 
 export function isUnsafeArchiveEntryPath(entryPath: string): boolean {
@@ -177,6 +203,7 @@ export class SnapshotService {
       try {
         await fs.mkdir(path.join(stageDir, "gateway"), { recursive: true });
         await fs.mkdir(path.join(stageDir, "userdata"), { recursive: true });
+        await fs.mkdir(path.join(stageDir, "workflows"), { recursive: true });
 
         const gwCfgPath = path.join(this.gatewayEnv.T3GW_DATA_DIR, "gateway.config.json");
         if (await fileExists(gwCfgPath)) {
@@ -186,6 +213,12 @@ export class SnapshotService {
         const userdataSrc = path.join(this.gatewayEnv.T3CODE_HOME, "userdata");
         if (await fileExists(userdataSrc)) {
           await this.stageUserdata(userdataSrc, path.join(stageDir, "userdata"), input.scope);
+        }
+
+        const workflowsSrc = path.join(this.gatewayEnv.T3CODE_HOME, "workflows");
+        const workflowsStat = await fs.lstat(workflowsSrc).catch(() => null);
+        if (workflowsStat && !workflowsStat.isSymbolicLink() && workflowsStat.isDirectory()) {
+          await this.stageWorkflows(workflowsSrc, path.join(stageDir, "workflows"));
         }
 
         const status = await this.supervisor.getStatus();
@@ -210,7 +243,7 @@ export class SnapshotService {
             cwd: stageDir,
             portable: true,
           },
-          ["manifest.json", "gateway", "userdata"],
+          ["manifest.json", "gateway", "userdata", "workflows"],
         );
 
         const sha256 = await this.computeFileSha256(tempArchivePath);
@@ -359,6 +392,27 @@ export class SnapshotService {
             await this.applyRestoredUserdata(unpackedUserdata, liveUserdata, restoreScope);
           }
           await chownPathToCoderIfRoot(liveUserdata, this.gatewayEnv.CODER_USER, true);
+
+          // Restore `$T3CODE_HOME/workflows` when present in the archive (backwards-compatible
+          // with pre-v0.2.4 archives that only contain `gateway/` and `userdata/`).
+          const unpackedWorkflows = path.join(unpackDir, "workflows");
+          if (await fileExists(unpackedWorkflows)) {
+            const liveWorkflows = path.join(this.gatewayEnv.T3CODE_HOME, "workflows");
+            const unpackedWorkflowEntries = await fs
+              .readdir(unpackedWorkflows)
+              .catch(() => [] as string[]);
+            const liveWorkflowsStat = await fs.lstat(liveWorkflows).catch(() => null);
+            if (
+              liveWorkflowsStat &&
+              (liveWorkflowsStat.isSymbolicLink() || !liveWorkflowsStat.isDirectory())
+            ) {
+              await fs.rm(liveWorkflows, { force: true });
+            }
+            if (unpackedWorkflowEntries.length > 0 || (await fileExists(liveWorkflows))) {
+              await this.syncRestoredWorkflows(unpackedWorkflows, liveWorkflows, "");
+              await chownPathToCoderIfRoot(liveWorkflows, this.gatewayEnv.CODER_USER, true);
+            }
+          }
         });
       } finally {
         await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
@@ -461,6 +515,113 @@ export class SnapshotService {
         await this.pruneEmptyDirectories(destPath);
       }
     }
+  }
+
+  private async stageWorkflows(srcDir: string, destDir: string): Promise<void> {
+    const entries = await fs.readdir(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || shouldExcludeWorkflowsEntry(entry.name)) {
+        continue;
+      }
+      const srcPath = path.join(srcDir, entry.name);
+      const destPath = path.join(destDir, entry.name);
+      if (entry.isFile()) {
+        await fs.copyFile(srcPath, destPath);
+      } else if (entry.isDirectory()) {
+        await fs.cp(srcPath, destPath, {
+          recursive: true,
+          dereference: false,
+          filter: (candidate) => {
+            try {
+              if (fsSync.lstatSync(candidate).isSymbolicLink()) return false;
+            } catch {
+              return false;
+            }
+            const rel = path.relative(srcDir, candidate);
+            if (!rel || rel === ".") return true;
+            return !shouldExcludeWorkflowsEntry(rel);
+          },
+        });
+        await this.pruneEmptyDirectories(destPath);
+      }
+    }
+  }
+
+  private async syncRestoredWorkflows(
+    unpackedDir: string,
+    liveDir: string,
+    relPrefix: string,
+  ): Promise<void> {
+    await fs.mkdir(liveDir, { recursive: true, mode: 0o755 });
+    const unpackedEntries = await fs.readdir(unpackedDir, { withFileTypes: true });
+    const unpackedNames = new Set<string>();
+
+    for (const entry of unpackedEntries) {
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink() || shouldExcludeWorkflowsEntry(relPath)) {
+        continue;
+      }
+      unpackedNames.add(entry.name);
+      const src = path.join(unpackedDir, entry.name);
+      const dst = path.join(liveDir, entry.name);
+
+      if (entry.isFile()) {
+        const dstStat = await fs.lstat(dst).catch(() => null);
+        if (dstStat?.isDirectory()) {
+          await fs.rm(dst, { recursive: true, force: true });
+        } else if (dstStat?.isSymbolicLink()) {
+          await fs.rm(dst, { force: true });
+        }
+        const [buf, srcStat] = await Promise.all([fs.readFile(src), fs.stat(src)]);
+        const mode = (srcStat.mode & 0o111) !== 0 ? 0o755 : 0o644;
+        await writeFileAtomic(dst, buf, mode);
+      } else if (entry.isDirectory()) {
+        const dstStat = await fs.lstat(dst).catch(() => null);
+        if (dstStat && !dstStat.isDirectory()) {
+          await fs.rm(dst, { force: true });
+        }
+        await this.syncRestoredWorkflows(src, dst, relPath);
+      }
+    }
+
+    const liveEntries = await fs.readdir(liveDir, { withFileTypes: true }).catch(() => []);
+    for (const liveEntry of liveEntries) {
+      if (unpackedNames.has(liveEntry.name)) continue;
+      const childRel = relPrefix ? `${relPrefix}/${liveEntry.name}` : liveEntry.name;
+      if (shouldExcludeWorkflowsEntry(childRel)) continue;
+      const childLivePath = path.join(liveDir, liveEntry.name);
+      if (liveEntry.isSymbolicLink() || !liveEntry.isDirectory()) {
+        await fs.rm(childLivePath, { force: true }).catch(() => undefined);
+      } else {
+        await this.removeNonExcludedWorkflowsTree(childLivePath, childRel);
+      }
+    }
+  }
+
+  private async removeNonExcludedWorkflowsTree(
+    dirPath: string,
+    relPrefix: string,
+  ): Promise<boolean> {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => []);
+    let keptAny = false;
+    for (const entry of entries) {
+      const childRel = `${relPrefix}/${entry.name}`;
+      if (shouldExcludeWorkflowsEntry(childRel)) {
+        keptAny = true;
+        continue;
+      }
+      const childPath = path.join(dirPath, entry.name);
+      if (!entry.isSymbolicLink() && entry.isDirectory()) {
+        const childKept = await this.removeNonExcludedWorkflowsTree(childPath, childRel);
+        if (childKept) keptAny = true;
+      } else {
+        await fs.rm(childPath, { force: true }).catch(() => undefined);
+      }
+    }
+    if (!keptAny) {
+      await fs.rm(dirPath, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return keptAny;
   }
 
   private async pruneEmptyDirectories(dirPath: string): Promise<boolean> {

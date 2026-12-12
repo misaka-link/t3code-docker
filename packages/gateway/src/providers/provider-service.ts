@@ -28,6 +28,26 @@ export function supportsNativeT3McpServers(version: string | null): boolean {
   return major > 0 || minor > 1 || (minor === 1 && patch >= 14);
 }
 
+export function supportsAcpRegistry(version: string | null): boolean {
+  if (version === null) return true;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  const major = Number.parseInt(match[1]!, 10);
+  const minor = Number.parseInt(match[2]!, 10);
+  const patch = Number.parseInt(match[3]!, 10);
+  return major > 0 || minor > 1 || (minor === 1 && patch >= 16);
+}
+
+const RESERVED_NON_ACP_TOOL_DIRS = new Set([
+  "codex",
+  "antigravity-acp",
+  "chrome-headless-shell",
+  "cloudflared",
+  ".staging",
+]);
+const SAFE_ACP_AGENT_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const ACP_TARGET_DIR_RE = /^(?:npm|python|(?:linux|darwin|windows)-[a-zA-Z0-9._-]+)$/;
+
 export class ProviderToolchainService {
   private busyTask: string | null = null;
   private readonly desktopWakeTokenPath: string;
@@ -639,6 +659,10 @@ export class ProviderToolchainService {
   private async probeAgentVersion(
     item: (typeof AGENT_PROVIDER_CATALOG)[number],
   ): Promise<string | null> {
+    if (item.id === "acpRegistry") {
+      return this.probeAcpRegistryStatus();
+    }
+
     if (item.id === "antigravity") {
       const managedVer = await this.probeManagedAntigravityVersion();
       if (managedVer) {
@@ -669,6 +693,175 @@ export class ProviderToolchainService {
     }
 
     return null;
+  }
+
+  /**
+   * Detects T3 Code >= 0.1.16's built-in `AcpRegistryDriver` (`@t3tools/provider-acp-registry`)
+   * and counts installed ACP Registry agents across `npx`/`uvx` package receipts
+   * (`$T3CODE_HOME/caches/acp-registry/package-installs/*.json`) and binary distributions
+   * (`$T3CODE_HOME/tools/<agentId>/<version>/<platformTarget>/`).
+   */
+  public async probeAcpRegistryStatus(versionOverride?: string | null): Promise<string | null> {
+    const activeT3Version = await this.resolveActiveT3Version(versionOverride);
+    if (!supportsAcpRegistry(activeT3Version)) {
+      return null;
+    }
+
+    const installedAgents = new Set<string>();
+    const toolsRoots = [
+      path.join(this.gatewayEnv.T3CODE_HOME, "tools"),
+      path.join(this.gatewayEnv.T3CODE_HOME, "userdata", "tools"),
+    ];
+    const resolvedToolsRoots: string[] = [];
+    for (const tr of toolsRoots) {
+      try {
+        const lst = await fs.lstat(tr);
+        if (!lst.isSymbolicLink() && lst.isDirectory()) {
+          resolvedToolsRoots.push(await fs.realpath(tr));
+        }
+      } catch {
+        // Tools root may not exist yet
+      }
+    }
+
+    const receiptDirs = [
+      path.join(this.gatewayEnv.T3CODE_HOME, "caches", "acp-registry", "package-installs"),
+      path.join(
+        this.gatewayEnv.T3CODE_HOME,
+        "userdata",
+        "caches",
+        "acp-registry",
+        "package-installs",
+      ),
+    ];
+
+    for (const receiptDir of receiptDirs) {
+      let dirEntries: import("node:fs").Dirent[];
+      try {
+        const dirLst = await fs.lstat(receiptDir);
+        if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) continue;
+        dirEntries = await fs.readdir(receiptDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of dirEntries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json")) continue;
+        const receiptPath = path.join(receiptDir, entry.name);
+        try {
+          const lst = await fs.lstat(receiptPath);
+          if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 16_384) continue;
+          const doc = JSON.parse(await fs.readFile(receiptPath, "utf8")) as {
+            agentId?: unknown;
+            executablePath?: unknown;
+          };
+          const agentId = typeof doc.agentId === "string" ? doc.agentId.trim() : "";
+          if (
+            !agentId ||
+            agentId === "." ||
+            agentId === ".." ||
+            !SAFE_ACP_AGENT_ID_RE.test(agentId) ||
+            RESERVED_NON_ACP_TOOL_DIRS.has(agentId)
+          ) {
+            continue;
+          }
+
+          let verifiedOnDisk = false;
+          if (typeof doc.executablePath === "string" && doc.executablePath.trim()) {
+            try {
+              const exeReal = await fs.realpath(doc.executablePath.trim());
+              const exeStat = await fs.stat(exeReal);
+              if (
+                exeStat.isFile() &&
+                resolvedToolsRoots.some((root) =>
+                  exeReal.startsWith(`${path.join(root, agentId)}${path.sep}`),
+                )
+              ) {
+                verifiedOnDisk = true;
+              }
+            } catch {
+              verifiedOnDisk = false;
+            }
+          }
+          if (verifiedOnDisk) {
+            installedAgents.add(agentId);
+          }
+        } catch {
+          // Ignore malformed receipt
+        }
+      }
+    }
+
+    for (const toolsRoot of toolsRoots) {
+      let agentEntries: import("node:fs").Dirent[];
+      try {
+        const rootLst = await fs.lstat(toolsRoot);
+        if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) continue;
+        agentEntries = await fs.readdir(toolsRoot, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const agentEntry of agentEntries) {
+        const agentId = agentEntry.name;
+        if (
+          agentEntry.isSymbolicLink() ||
+          !agentEntry.isDirectory() ||
+          agentId === "." ||
+          agentId === ".." ||
+          !SAFE_ACP_AGENT_ID_RE.test(agentId) ||
+          RESERVED_NON_ACP_TOOL_DIRS.has(agentId) ||
+          installedAgents.has(agentId)
+        ) {
+          continue;
+        }
+
+        const agentDir = path.join(toolsRoot, agentId);
+        const versionEntries = await fs
+          .readdir(agentDir, { withFileTypes: true })
+          .catch(() => [] as import("node:fs").Dirent[]);
+        let foundInstalledTarget = false;
+        for (const verEntry of versionEntries) {
+          if (
+            verEntry.isSymbolicLink() ||
+            !verEntry.isDirectory() ||
+            verEntry.name === ".staging"
+          ) {
+            continue;
+          }
+          const verDir = path.join(agentDir, verEntry.name);
+          const targetEntries = await fs
+            .readdir(verDir, { withFileTypes: true })
+            .catch(() => [] as import("node:fs").Dirent[]);
+          for (const targetEntry of targetEntries) {
+            if (
+              targetEntry.isSymbolicLink() ||
+              !targetEntry.isDirectory() ||
+              !ACP_TARGET_DIR_RE.test(targetEntry.name)
+            ) {
+              continue;
+            }
+            const children = await fs
+              .readdir(path.join(verDir, targetEntry.name))
+              .catch(() => [] as string[]);
+            if (children.length > 0) {
+              foundInstalledTarget = true;
+              break;
+            }
+          }
+          if (foundInstalledTarget) break;
+        }
+        if (foundInstalledTarget) {
+          installedAgents.add(agentId);
+        }
+      }
+    }
+
+    if (installedAgents.size > 0) {
+      const noun = installedAgents.size === 1 ? "agent" : "agents";
+      return `built-in (${installedAgents.size} ${noun})`;
+    }
+    return "built-in (npm + uv)";
   }
 
   private async isExecutableFile(targetPath: string): Promise<boolean> {

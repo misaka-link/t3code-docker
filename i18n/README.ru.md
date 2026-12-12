@@ -7,7 +7,7 @@
 Готовый к продакшену Docker-комплект для официального [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 Web Admin шлюз в стиле T3 · Горячие обновления без патчей · Управление T3 Connect · VNC-рабочий стол по запросу одной командой.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.3-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.4-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -30,7 +30,7 @@ Web Admin шлюз в стиле T3 · Горячие обновления бе�
 | **Управление T3 Connect** | Запрос подключения хоста по email без локального входа (`t3 connect --for <email>`) и Device-Code, переключатель без повторного входа, диагностика доступности/протокола (`QUIC`/`HTTP2`), Live Activities и одобрение устройств |
 | **VNC-рабочий стол по запросу** | `:latest` в спящем режиме потребляет **0 МБ ОЗУ**; при запуске открывает T3 Desktop (подключённый к живому `t3 serve`) и Chromium для `localhost` OAuth |
 | **Полная база разработки и опциональный Root** | Полный набор инструментов (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, CJK/Emoji шрифты); по умолчанию изоляция двух UID, также поддерживается [запуск с правами Root](#оркестрация-контейнера-с-правами-root) |
-| **Безопасные снимки** | Консистентные бэкапы SQLite (с автоматическим исключением моделей речи, worktrees и бинарных кэшей провайдеров), защита от Zip-Slip |
+| **Безопасные снимки** | Консистентные бэкапы SQLite и **Workflows (`$T3CODE_HOME/workflows`)** (с исключением речевых/ONNX-моделей, worktrees и бинарных кэшей), поддержка прямых загрузок до 2 ГиБ и ACP Registry, защита от Zip-Slip |
 
 ---
 
