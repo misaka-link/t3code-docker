@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.4";
+export const SUITE_VERSION = "0.2.5";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -208,10 +208,18 @@ export interface MiseToolCatalogItem {
   readonly miseSpec: string;
   readonly binary: string;
   readonly versionArgs?: readonly string[];
+  readonly fallbackVersionArgs?: readonly (readonly string[])[];
 }
 
 export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
-  { id: "go", name: "Go", category: "language", miseSpec: "go@latest", binary: "go" },
+  {
+    id: "go",
+    name: "Go",
+    category: "language",
+    miseSpec: "go@latest",
+    binary: "go",
+    versionArgs: ["version"],
+  },
   { id: "rust", name: "Rust", category: "language", miseSpec: "rust@latest", binary: "rustc" },
   { id: "bun", name: "Bun", category: "language", miseSpec: "bun@latest", binary: "bun" },
   { id: "deno", name: "Deno", category: "language", miseSpec: "deno@latest", binary: "deno" },
@@ -221,6 +229,8 @@ export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
     category: "forge",
     miseSpec: "gitlab:gitlab-org/cli@latest",
     binary: "glab",
+    versionArgs: ["--version"],
+    fallbackVersionArgs: [["version"]],
   },
   {
     id: "fj",
@@ -229,6 +239,7 @@ export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
     miseSpec: "forgejo:forgejo-contrib/forgejo-cli@latest",
     binary: "fj",
     versionArgs: ["version"],
+    fallbackVersionArgs: [["--version"]],
   },
   {
     id: "gt",
@@ -237,6 +248,7 @@ export const MISE_TOOL_CATALOG: readonly MiseToolCatalogItem[] = [
     miseSpec: "forgejo:gitea/cli[api_url=https://gitea.com/api/v1,rename_exe=gt]@latest",
     binary: "gt",
     versionArgs: ["version"],
+    fallbackVersionArgs: [["--version"]],
   },
   {
     id: "1password",

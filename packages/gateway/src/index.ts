@@ -7,9 +7,11 @@ import { DesktopSupervisor } from "./desktop/desktop-supervisor.js";
 import { ProviderToolchainService } from "./providers/provider-service.js";
 import { GatewayAuthService } from "./security/auth-service.js";
 import { consumeAndScrubProcessSecrets } from "./security/env-sanitizer.js";
+import { extractRuntimeSecrets } from "./security/log-sanitizer.js";
 import { SnapshotService } from "./snapshots/snapshot-service.js";
 import { T3ProcessSupervisor } from "./supervisor/t3-supervisor.js";
 import { ClientSyncService } from "./sync/client-sync-service.js";
+import { OperationTaskManager } from "./tasks/operation-task-manager.js";
 import { VersionHubService } from "./versions/version-hub.js";
 
 async function bootstrap(): Promise<void> {
@@ -42,11 +44,16 @@ async function bootstrap(): Promise<void> {
     desktopSupervisor,
   );
   const connectService = new T3ConnectService(gatewayEnv, configStore, supervisor);
+  const taskManager = new OperationTaskManager({
+    getRuntimeSecrets: () => extractRuntimeSecrets(configStore.get()),
+    mirrorSystemLog: (line) => supervisor.logs.push("system", line),
+  });
   const providerService = new ProviderToolchainService(
     gatewayEnv,
     configStore,
     supervisor,
     desktopSupervisor,
+    taskManager,
   );
   versionHub.setOnVersionSwitched(async (version) => {
     await providerService.resyncBrowserMcpForActiveVersion(version);
@@ -74,6 +81,7 @@ async function bootstrap(): Promise<void> {
     providerService,
     snapshotService,
     clientSyncService,
+    taskManager,
   });
 
   await app.listen({
@@ -96,6 +104,7 @@ async function bootstrap(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     process.stdout.write(`[t3-gateway] Received ${signal}; shutting down gracefully...\n`);
+    taskManager.cancelAllOnShutdown();
     await Promise.allSettled([
       app.close(),
       desktopSupervisor.shutdown(),

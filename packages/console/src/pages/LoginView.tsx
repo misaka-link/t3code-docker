@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from "react";
-import { Lock, Terminal, ArrowRight } from "lucide-react";
+import { ArrowRight, Loader2, Lock, Terminal } from "lucide-react";
 import { useUiPreferences } from "../i18n/context";
 import { gatewayApi } from "../lib/api";
 import { autoHydrateBrowserOnLogin } from "../lib/client-sync";
-import { Badge, Button, Input } from "../components/ui";
+import { Badge, Button, Input, TopLocaleThemeControls } from "../components/ui";
 
 export function LoginView(props: { readonly onLoggedIn: () => Promise<void> }) {
   const { t } = useUiPreferences();
@@ -13,7 +13,7 @@ export function LoginView(props: { readonly onLoggedIn: () => Promise<void> }) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!password) return;
+    if (!password || submitting) return;
     setError(null);
     setSubmitting(true);
     try {
@@ -34,6 +34,7 @@ export function LoginView(props: { readonly onLoggedIn: () => Promise<void> }) {
           <Terminal className="h-4 w-4 text-[var(--accent)]" />
           <span>T3 Code</span>
         </div>
+        <TopLocaleThemeControls />
       </header>
 
       <main className="flex-1 flex items-center justify-center p-4">
@@ -53,6 +54,8 @@ export function LoginView(props: { readonly onLoggedIn: () => Promise<void> }) {
             <Input
               type="password"
               autoFocus
+              disabled={submitting}
+              aria-label={t.login.passwordPlaceholder}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder={t.login.passwordPlaceholder}
@@ -72,8 +75,12 @@ export function LoginView(props: { readonly onLoggedIn: () => Promise<void> }) {
             className="w-full h-9"
             disabled={submitting || !password}
           >
+            {submitting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ArrowRight className="h-3.5 w-3.5" />
+            )}
             <span>{submitting ? t.common.loading : t.login.submitButton}</span>
-            <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </form>
       </main>

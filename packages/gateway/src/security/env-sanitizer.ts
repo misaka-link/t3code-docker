@@ -90,6 +90,9 @@ export function buildCleanWorkerEnv(input: {
   const t3BinDir = path.join(input.gatewayEnv.T3CODE_HOME, "bin");
   const npmGlobalBin = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "npm-global", "bin");
   const miseShims = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "mise", "shims");
+  const cargoHome = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "cargo");
+  const rustupHome = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "rustup");
+  const cargoBin = path.join(cargoHome, "bin");
   const userLocalBin = path.join(input.gatewayEnv.CODER_HOME, ".local", "bin");
   const existingPath = result.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
   const pathDelimiter = process.platform === "win32" ? ";" : ":";
@@ -113,8 +116,14 @@ export function buildCleanWorkerEnv(input: {
   result.NPM_CONFIG_PREFIX = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "npm-global");
   result.MISE_DATA_DIR = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "mise");
   result.MISE_CONFIG_DIR = path.join(input.gatewayEnv.T3GW_PROVIDERS_DIR, "mise-config");
+  result.CARGO_HOME = cargoHome;
+  result.RUSTUP_HOME = rustupHome;
+  result.MISE_CARGO_HOME = cargoHome;
+  result.MISE_RUSTUP_HOME = rustupHome;
   result.LANG = result.LANG || "C.UTF-8";
-  result.PATH = [userLocalBin, t3BinDir, miseShims, npmGlobalBin, existingPath].join(pathDelimiter);
+  result.PATH = [userLocalBin, t3BinDir, miseShims, cargoBin, npmGlobalBin, existingPath].join(
+    pathDelimiter,
+  );
 
   if (input.workerEnv.httpProxy) {
     result.HTTP_PROXY = input.workerEnv.httpProxy;

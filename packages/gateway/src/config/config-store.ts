@@ -15,6 +15,7 @@ export class ConfigStore {
   private readonly configFilePath: string;
   private current: GatewayPersistedConfig;
   private readonly listeners = new Set<ConfigChangeListener>();
+  private writeQueue: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly env: GatewayEnv,
@@ -99,33 +100,43 @@ export class ConfigStore {
       | Partial<GatewayPersistedConfig>
       | ((prev: GatewayPersistedConfig) => GatewayPersistedConfig | Partial<GatewayPersistedConfig>),
   ): Promise<GatewayPersistedConfig> {
-    const prev = this.current;
-    const patch = typeof updater === "function" ? updater(prev) : updater;
-    const candidate = {
-      ...prev,
-      ...patch,
-      desktop: {
-        ...prev.desktop,
-        ...(patch.desktop ?? {}),
-      },
-      workerEnv: {
-        ...prev.workerEnv,
-        ...(patch.workerEnv ?? {}),
-      },
-    };
+    const prevQueue = this.writeQueue;
+    let release!: () => void;
+    this.writeQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prevQueue;
+    try {
+      const prev = this.current;
+      const patch = typeof updater === "function" ? updater(prev) : updater;
+      const candidate = {
+        ...prev,
+        ...patch,
+        desktop: {
+          ...prev.desktop,
+          ...(patch.desktop ?? {}),
+        },
+        workerEnv: {
+          ...prev.workerEnv,
+          ...(patch.workerEnv ?? {}),
+        },
+      };
 
-    const validated = GatewayPersistedConfigSchema.parse(candidate);
-    this.current = validated;
-    await writeFileAtomic(this.configFilePath, `${JSON.stringify(validated, null, 2)}\n`, 0o600);
+      const validated = GatewayPersistedConfigSchema.parse(candidate);
+      this.current = validated;
+      await writeFileAtomic(this.configFilePath, `${JSON.stringify(validated, null, 2)}\n`, 0o600);
 
-    for (const listener of this.listeners) {
-      try {
-        listener(validated, prev);
-      } catch {
-        // Listener errors must never corrupt persisted config updates.
+      for (const listener of this.listeners) {
+        try {
+          listener(validated, prev);
+        } catch {
+          // Listener errors must never corrupt persisted config updates.
+        }
       }
+      return validated;
+    } finally {
+      release();
     }
-    return validated;
   }
 
   public onChange(listener: ConfigChangeListener): () => void {

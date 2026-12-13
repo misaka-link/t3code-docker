@@ -86,9 +86,64 @@ export const SupervisorStatusSchema = z.object({
 export type SupervisorStatus = z.infer<typeof SupervisorStatusSchema>;
 
 export const SupervisorActionRequestSchema = z.object({
-  action: z.enum(["start", "stop", "restart", "doctor", "warm-headless-browser"]),
+  action: z.enum(["start", "stop", "restart", "doctor"]),
+  async: z.boolean().optional(),
 });
 export type SupervisorActionRequest = z.infer<typeof SupervisorActionRequestSchema>;
+
+export const BackgroundTaskDomainEnum = z.enum([
+  "packages",
+  "doctor",
+  "snapshot",
+  "versions",
+  "connect",
+  "desktop",
+]);
+export type BackgroundTaskDomain = z.infer<typeof BackgroundTaskDomainEnum>;
+
+export const BackgroundTaskStatusEnum = z.enum([
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+]);
+export type BackgroundTaskStatus = z.infer<typeof BackgroundTaskStatusEnum>;
+
+export const BackgroundTaskTargetSchema = z.object({
+  kind: z.string().optional(),
+  id: z.string().optional(),
+  action: z.string().optional(),
+  name: z.string().optional(),
+});
+export type BackgroundTaskTarget = z.infer<typeof BackgroundTaskTargetSchema>;
+
+export const BackgroundTaskSummarySchema = z.object({
+  id: z.string(),
+  domain: BackgroundTaskDomainEnum,
+  action: z.string(),
+  title: z.string(),
+  target: BackgroundTaskTargetSchema.optional(),
+  status: BackgroundTaskStatusEnum,
+  phase: z.string().nullable(),
+  percent: z.number().min(0).max(100).nullable(),
+  cancellable: z.boolean(),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  exitCode: z.number().int().nullable(),
+  error: z.string().nullable(),
+  logCount: z.number().int().nonnegative(),
+  result: z.unknown().optional(),
+});
+export type BackgroundTaskSummary = z.infer<typeof BackgroundTaskSummarySchema>;
+
+export const TaskLogEntrySchema = z.object({
+  id: z.number().int().positive(),
+  timestamp: z.string(),
+  stream: z.enum(["stdout", "stderr", "system"]),
+  line: z.string(),
+});
+export type TaskLogEntry = z.infer<typeof TaskLogEntrySchema>;
 
 export const ReleaseItemSchema = z.object({
   version: z.string(),
@@ -138,6 +193,7 @@ export const VersionsOverviewSchema = z.object({
   switching: z.boolean(),
   switchProgress: VersionSwitchProgressSchema.nullable().optional(),
   lastOperationError: z.string().nullable(),
+  remoteFetchError: z.string().nullable().optional(),
 });
 export type VersionsOverview = z.infer<typeof VersionsOverviewSchema>;
 
@@ -280,6 +336,7 @@ export type DesktopStatus = z.infer<typeof DesktopStatusSchema>;
 
 export const DesktopActionRequestSchema = z.object({
   action: z.enum(["start", "stop", "restart", "launch-t3-desktop", "launch-chromium"]),
+  async: z.boolean().optional(),
 });
 export type DesktopActionRequest = z.infer<typeof DesktopActionRequestSchema>;
 
@@ -311,6 +368,8 @@ export const ProvidersOverviewSchema = z.object({
   desktopBrowserMcpEnabled: z.boolean(),
   headlessPlaywrightMcpEnabled: z.boolean(),
   busyTask: z.string().nullable(),
+  activeTask: BackgroundTaskSummarySchema.nullable().optional(),
+  lastTask: BackgroundTaskSummarySchema.nullable().optional(),
 });
 export type ProvidersOverview = z.infer<typeof ProvidersOverviewSchema>;
 
@@ -321,10 +380,17 @@ export const UpdateBrowserModeRequestSchema = z.object({
 });
 export type UpdateBrowserModeRequest = z.infer<typeof UpdateBrowserModeRequestSchema>;
 
+export const UpdateWorkerEnvRequestSchema = z.object({
+  workerEnv: WorkerEnvConfigSchema.partial().default({}),
+  restartServer: z.boolean().optional(),
+});
+export type UpdateWorkerEnvRequest = z.infer<typeof UpdateWorkerEnvRequestSchema>;
+
 export const PackageMutationRequestSchema = z.object({
   kind: z.enum(["agent", "toolchain"]),
   id: z.string().min(1).max(64),
   action: z.enum(["install", "upgrade", "uninstall"]),
+  async: z.boolean().optional(),
 });
 export type PackageMutationRequest = z.infer<typeof PackageMutationRequestSchema>;
 
@@ -347,11 +413,13 @@ export type SnapshotItem = z.infer<typeof SnapshotItemSchema>;
 export const CreateSnapshotRequestSchema = z.object({
   scope: SnapshotScopeEnum.default("full"),
   note: z.string().max(120).default(""),
+  async: z.boolean().optional(),
 });
 export type CreateSnapshotRequest = z.infer<typeof CreateSnapshotRequestSchema>;
 
 export const RestoreSnapshotRequestSchema = z.object({
   scope: SnapshotScopeEnum.default("full"),
+  async: z.boolean().optional(),
 });
 export type RestoreSnapshotRequest = z.infer<typeof RestoreSnapshotRequestSchema>;
 

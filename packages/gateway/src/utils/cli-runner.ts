@@ -1,14 +1,48 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { GatewayEnv, WorkerEnvConfig } from "@t3-docker/shared";
 import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
+import { normalizeCarriageReturns, stripAnsiAndOsc } from "../security/log-sanitizer.js";
 import { fileExists, writeFileAtomic } from "./atomic-fs.js";
 
 export interface CommandResult {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
+}
+
+const MAX_CAPTURED_STREAM_CHARS = 256 * 1024;
+const MAX_STREAMING_TAIL_CHARS = 64 * 1024;
+
+function appendBounded(existing: string, addition: string, maxChars: number): string {
+  if (!addition) return existing;
+  const combined = existing + addition;
+  if (combined.length <= maxChars) return combined;
+  return combined.slice(combined.length - maxChars);
+}
+
+function killChildProcessGroup(
+  child: import("node:child_process").ChildProcess,
+  detached: boolean,
+  signal: NodeJS.Signals,
+): void {
+  const pid = child.pid;
+  if (!pid) return;
+  try {
+    if (detached && process.platform !== "win32") {
+      process.kill(-pid, signal);
+    } else {
+      child.kill(signal);
+    }
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // Ignore already exited process
+    }
+  }
 }
 
 export function buildT3CliBinShim(t3HomeDir: string): string {
@@ -177,10 +211,10 @@ export async function runWorkerCommand(input: {
     }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+      stdout = appendBounded(stdout, chunk.toString("utf8"), MAX_CAPTURED_STREAM_CHARS);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      stderr = appendBounded(stderr, chunk.toString("utf8"), MAX_CAPTURED_STREAM_CHARS);
     });
 
     child.on("error", (err) => {
@@ -201,6 +235,191 @@ export async function runWorkerCommand(input: {
           stderr,
         });
       }
+    });
+  });
+}
+
+export interface StreamingCommandResult extends CommandResult {
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+}
+
+/**
+ * Runs a worker command with real-time chunk-safe line streaming (UTF-8 `StringDecoder`,
+ * ANSI/OSC stripping, `\r` progress throttling, bounded tail capture, and detached process-group
+ * termination on timeout or AbortSignal so locks are never released before child exit).
+ */
+export async function runWorkerCommandStreaming(input: {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly gatewayEnv: GatewayEnv;
+  readonly workerEnv: WorkerEnvConfig;
+  readonly releaseBaseUrl?: string;
+  readonly cwd?: string;
+  readonly extraEnv?: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly onLine?: (stream: "stdout" | "stderr", line: string) => void;
+}): Promise<StreamingCommandResult> {
+  const cleanEnv = buildCleanWorkerEnv({
+    gatewayEnv: input.gatewayEnv,
+    workerEnv: input.workerEnv,
+    ...(input.releaseBaseUrl !== undefined ? { releaseBaseUrl: input.releaseBaseUrl } : {}),
+    ...(input.extraEnv ? { extraEnv: input.extraEnv } : {}),
+  });
+  const wrapped = wrapPrivilegeDrop(input.command, input.args, input.gatewayEnv.CODER_USER);
+  const timeoutMs = input.timeoutMs ?? 10 * 60_000;
+  const detached = process.platform !== "win32";
+
+  return new Promise<StreamingCommandResult>((resolve, reject) => {
+    if (input.signal?.aborted) {
+      resolve({ code: 130, stdout: "", stderr: "Aborted before start", timedOut: false, aborted: true });
+      return;
+    }
+
+    const child = spawn(wrapped.cmd, wrapped.args, {
+      cwd: input.cwd ?? input.gatewayEnv.T3_WORKSPACE,
+      env: cleanEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached,
+    });
+
+    let stdoutTail = "";
+    let stderrTail = "";
+    let exited = false;
+    let timedOut = false;
+    let aborted = false;
+    let killEscalationTimer: NodeJS.Timeout | null = null;
+
+    const terminateGroup = () => {
+      if (exited) return;
+      killChildProcessGroup(child, detached, "SIGTERM");
+      if (!killEscalationTimer) {
+        killEscalationTimer = setTimeout(() => {
+          if (!exited) {
+            killChildProcessGroup(child, detached, "SIGKILL");
+          }
+        }, 3_000);
+        killEscalationTimer.unref?.();
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateGroup();
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      terminateGroup();
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const createStreamDecoder = (streamName: "stdout" | "stderr") => {
+      const decoder = new StringDecoder("utf8");
+      let remainder = "";
+      let lastCrEmitMs = 0;
+      let pendingCrLine: string | null = null;
+
+      const emitCleanLine = (rawLine: string) => {
+        const cleaned = normalizeCarriageReturns(stripAnsiAndOsc(rawLine)).trimEnd();
+        if (!cleaned.trim()) return;
+        if (streamName === "stdout") {
+          stdoutTail = appendBounded(stdoutTail, `${cleaned}\n`, MAX_STREAMING_TAIL_CHARS);
+        } else {
+          stderrTail = appendBounded(stderrTail, `${cleaned}\n`, MAX_STREAMING_TAIL_CHARS);
+        }
+        input.onLine?.(streamName, cleaned);
+      };
+
+      const feed = (chunk: Buffer) => {
+        const text = remainder + decoder.write(chunk);
+        const normalized = text.replace(/\r\n/g, "\n");
+        const parts = normalized.split("\n");
+        remainder = parts.pop() ?? "";
+
+        for (const line of parts) {
+          pendingCrLine = null;
+          emitCleanLine(line);
+        }
+
+        // Handle in-place `\r` progress updates with 250ms throttle so progress bars stay readable without flooding
+        if (remainder.includes("\r")) {
+          const crParts = remainder.split("\r");
+          const latestVisible = crParts.reduceRight(
+            (acc, seg) => (acc !== null ? acc : seg.trim() ? seg : null),
+            null as string | null,
+          );
+          remainder = crParts[crParts.length - 1] ?? "";
+          if (latestVisible) {
+            const now = Date.now();
+            if (now - lastCrEmitMs >= 250) {
+              lastCrEmitMs = now;
+              pendingCrLine = null;
+              emitCleanLine(latestVisible);
+            } else {
+              pendingCrLine = latestVisible;
+            }
+          }
+        }
+      };
+
+      const flush = () => {
+        const tail = remainder + decoder.end();
+        remainder = "";
+        if (pendingCrLine && !tail.trim()) {
+          emitCleanLine(pendingCrLine);
+          pendingCrLine = null;
+        }
+        if (tail.trim()) {
+          for (const line of tail.replace(/\r\n/g, "\n").split("\n")) {
+            emitCleanLine(line);
+          }
+        }
+      };
+
+      return { feed, flush };
+    };
+
+    const stdoutDec = createStreamDecoder("stdout");
+    const stderrDec = createStreamDecoder("stderr");
+
+    child.stdout.on("data", (chunk: Buffer) => stdoutDec.feed(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderrDec.feed(chunk));
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+      input.signal?.removeEventListener("abort", onAbort);
+    };
+
+    child.once("error", (err) => {
+      if (exited) return;
+      exited = true;
+      cleanup();
+      reject(err);
+    });
+
+    child.once("close", (code) => {
+      if (exited) return;
+      exited = true;
+      cleanup();
+      stdoutDec.flush();
+      stderrDec.flush();
+      if (timedOut) {
+        reject(new Error(`Command timed out after ${timeoutMs}ms: ${input.command}`));
+        return;
+      }
+      resolve({
+        code: aborted ? (code ?? 130) : (code ?? 1),
+        stdout: stdoutTail,
+        stderr: stderrTail,
+        timedOut,
+        aborted,
+      });
     });
   });
 }

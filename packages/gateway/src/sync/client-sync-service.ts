@@ -310,7 +310,7 @@ export class ClientSyncService {
   private async writeDesktopClientSettings(settings: Record<string, unknown>): Promise<void> {
     const payload = `${JSON.stringify(settings, null, 2)}\n`;
     if (process.platform === "linux" && this.gatewayEnv.CODER_USER) {
-      await runWorkerCommand({
+      const res = await runWorkerCommand({
         command: process.execPath,
         args: [
           "-e",
@@ -322,6 +322,11 @@ export class ClientSyncService {
         workerEnv: this.configStore.get().workerEnv,
         timeoutMs: 5_000,
       });
+      if (res.code !== 0) {
+        throw new Error(
+          res.stderr.trim() || `Failed to write ${this.clientSettingsPath} (exit ${res.code})`,
+        );
+      }
       return;
     }
     await fs.mkdir(path.dirname(this.clientSettingsPath), { recursive: true });

@@ -25,6 +25,7 @@ import type {
 } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
 import { gatewayApi } from "../lib/api";
+import { useGlobalTasks } from "../lib/global-tasks";
 import { applySyncStateToBrowser, collectBrowserSyncPayload } from "../lib/client-sync";
 import { Badge, Button, Input, Select, Switch } from "../components/ui";
 
@@ -49,6 +50,7 @@ export function ConnectAccessTab(props: {
   readonly onRoutesChanged: (adminPath: string, vncPath: string) => void;
 }) {
   const { t, locale, setLocale } = useUiPreferences();
+  const { showToast, confirm } = useGlobalTasks();
   const [connect, setConnect] = useState<ConnectStatus | null>(null);
   const [togglingConnect, setTogglingConnect] = useState(false);
   const [togglingTarget, setTogglingTarget] = useState<boolean | null>(null);
@@ -60,15 +62,22 @@ export function ConnectAccessTab(props: {
   const connectMutationEpochRef = useRef(0);
   const [syncState, setSyncState] = useState<ClientSyncState | null>(null);
   const [syncBusy, setSyncBusy] = useState<"pull" | "push" | null>(null);
+  const [autoSyncBusy, setAutoSyncBusy] = useState(false);
   const [justSynced, setJustSynced] = useState<"pull" | "push" | null>(null);
   const [syncFeedback, setSyncFeedback] = useState<SyncFeedbackBanner | null>(null);
   const syncFeedbackRef = useRef<HTMLDivElement | null>(null);
   const syncNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [sessions, setSessions] = useState<Array<{ id: string; label?: string; expiresAt?: string }>>([]);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [pairingLink, setPairingLink] = useState<string | null>(null);
+  const [pairingBusy, setPairingBusy] = useState<"get" | "regen" | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [accessError, setAccessError] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -84,20 +93,29 @@ export function ConnectAccessTab(props: {
   const [revokeAll, setRevokeAll] = useState(true);
 
   const loadAll = async () => {
+    const epochAtStart = connectMutationEpochRef.current;
     try {
       const [c, acc, sync] = await Promise.all([
         gatewayApi.getConnectStatus(),
         gatewayApi.getAccessSessions(),
         gatewayApi.getSyncState(),
       ]);
-      setConnect(c);
-      setReachability(c.linked ? (c.reachability ?? null) : null);
+      if (connectMutationEpochRef.current === epochAtStart) {
+        setConnect(c);
+        setReachability(c.linked ? (c.reachability ?? null) : null);
+      }
       setSessions(acc.sessions);
       setSyncState(sync);
       applySettingsForm(acc.settings);
+      setSettingsLoaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     }
+  };
+
+  const refreshSessionsOnly = async () => {
+    const acc = await gatewayApi.getAccessSessions();
+    setSessions(acc.sessions);
   };
 
   const applySettingsForm = (cfg: GatewayPersistedConfig) => {
@@ -120,6 +138,8 @@ export function ConnectAccessTab(props: {
     return () => {
       if (syncNoticeTimerRef.current) clearTimeout(syncNoticeTimerRef.current);
       if (syncBadgeTimerRef.current) clearTimeout(syncBadgeTimerRef.current);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      if (savedNoticeTimerRef.current) clearTimeout(savedNoticeTimerRef.current);
     };
   }, []);
 
@@ -179,7 +199,8 @@ export function ConnectAccessTab(props: {
         document.body.removeChild(ta);
       }
       setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 1500);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedKey(null), 1500);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     }
@@ -247,21 +268,41 @@ export function ConnectAccessTab(props: {
   };
 
   const handleManageConnectDevice = async (code: string, action: "approve" | "revoke") => {
+    if (action === "revoke") {
+      const ok = await confirm({
+        title: t.connect.confirmRevokeDeviceTitle,
+        description: t.connect.confirmRevokeDeviceDesc.replace("{device}", code),
+        confirmLabel: t.connect.revokeBtn,
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
     setError(null);
     connectMutationEpochRef.current += 1;
-    setConnectBusyKey(`dev:${code}`);
+    setConnectBusyKey(`dev:${code}:${action}`);
     try {
       const next = await gatewayApi.manageConnectDevice(code, action);
       connectMutationEpochRef.current += 1;
       setConnect(next);
+      showToast({ tone: "success", title: t.common.done });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
     } finally {
       setConnectBusyKey(null);
     }
   };
 
   const handleLogoutConnect = async () => {
+    const ok = await confirm({
+      title: t.connect.confirmLogoutConnectTitle,
+      description: t.connect.confirmLogoutConnectDesc,
+      confirmLabel: t.connect.logoutConnectBtn,
+      tone: "danger",
+    });
+    if (!ok) return;
+
     setError(null);
     connectMutationEpochRef.current += 1;
     reachabilityReqIdRef.current += 1;
@@ -271,8 +312,11 @@ export function ConnectAccessTab(props: {
       const next = await gatewayApi.logoutConnect();
       connectMutationEpochRef.current += 1;
       setConnect(next);
+      showToast({ tone: "success", title: t.common.done });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
     } finally {
       setConnectBusyKey(null);
     }
@@ -314,25 +358,45 @@ export function ConnectAccessTab(props: {
   };
 
   const handleRevokeSession = async (id: string) => {
-    setError(null);
+    const ok = await confirm({
+      title: t.connect.confirmRevokeSessionTitle,
+      description: t.connect.confirmRevokeSessionDesc,
+      confirmLabel: t.connect.revokeBtn,
+      tone: "danger",
+    });
+    if (!ok) return;
+
+    setAccessError(null);
     setConnectBusyKey(`session:${id}`);
     try {
-      await gatewayApi.revokeSession(id);
-      await loadAll();
+      const res = await gatewayApi.revokeSession(id);
+      if (!res.ok) {
+        throw new Error(t.common.error);
+      }
+      await refreshSessionsOnly();
+      showToast({ tone: "success", title: t.common.done });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setAccessError(msg);
+      showToast({ tone: "error", title: msg });
     } finally {
       setConnectBusyKey(null);
     }
   };
 
   const handleToggleAutoSync = async (autoSyncOnLogin: boolean) => {
+    if (!syncState || autoSyncBusy) return;
     setError(null);
+    setAutoSyncBusy(true);
     try {
       const next = await gatewayApi.pushSyncState({ autoSyncOnLogin });
       setSyncState(next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setAutoSyncBusy(false);
     }
   };
 
@@ -457,21 +521,39 @@ export function ConnectAccessTab(props: {
   };
 
   const handleMintPairing = async (regenerate: boolean) => {
-    setError(null);
+    if (pairingBusy !== null) return;
+    if (regenerate) {
+      const ok = await confirm({
+        title: t.connect.confirmRegeneratePairingTitle,
+        description: t.connect.confirmRegeneratePairingDesc,
+        confirmLabel: t.connect.regeneratePairingBtn,
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+
+    setAccessError(null);
+    setPairingBusy(regenerate ? "regen" : "get");
     try {
       const res = await gatewayApi.createPairingLink(regenerate);
       setPairingLink(res.url);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setAccessError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setPairingBusy(null);
     }
   };
 
   const handleSaveGatewaySettings = async (e: FormEvent) => {
     e.preventDefault();
-    setError(null);
+    if (!settingsLoaded || savingSettings) return;
+    setSettingsError(null);
     setSavingSettings(true);
     try {
       const prevAdmin = window.location.pathname;
+      const shouldRevoke = Boolean(newPassword && revokeAll);
       const res = await gatewayApi.updateGatewaySettings({
         environmentLabel,
         locale: defaultLocale,
@@ -482,18 +564,25 @@ export function ConnectAccessTab(props: {
         allowPublicWebhooks,
         allowGuestSharing,
         ...(newPassword ? { newPassword } : {}),
-        revokeAllSessions: Boolean(newPassword && revokeAll),
+        revokeAllSessions: shouldRevoke,
       });
       setLocale(res.config.locale);
       setNewPassword("");
       setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2000);
+      if (savedNoticeTimerRef.current) clearTimeout(savedNoticeTimerRef.current);
+      savedNoticeTimerRef.current = setTimeout(() => setSavedNotice(false), 2500);
+      showToast({ tone: "success", title: t.common.saved });
       props.onRoutesChanged(res.config.adminPath, res.config.vncPath);
       if (res.config.adminPath !== prevAdmin && prevAdmin.startsWith("/")) {
         window.history.replaceState(null, "", res.config.adminPath);
       }
+      if (shouldRevoke) {
+        await refreshSessionsOnly().catch(() => undefined);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setSettingsError(msg);
+      showToast({ tone: "error", title: msg });
     } finally {
       setSavingSettings(false);
     }
@@ -552,12 +641,13 @@ export function ConnectAccessTab(props: {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {togglingConnect && (
+            {(togglingConnect || !connect) && (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--muted-foreground)]" />
             )}
             <Switch
+              ariaLabel={t.connect.masterSwitch}
               checked={isConnectSwitchOn}
-              disabled={togglingConnect || connectBusyKey !== null}
+              disabled={!connect || togglingConnect || connectBusyKey !== null}
               onChange={(next) => void handleToggleConnect(next)}
             />
           </div>
@@ -861,7 +951,14 @@ export function ConnectAccessTab(props: {
                       disabled={togglingConnect || connectBusyKey !== null}
                       onClick={() => void handleManageConnectDevice(dev.code!, "approve")}
                     >
-                      {t.connect.approveBtn}
+                      {connectBusyKey === `dev:${dev.code}:approve` && (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      )}
+                      <span>
+                        {connectBusyKey === `dev:${dev.code}:approve`
+                          ? t.connect.approvingBtn
+                          : t.connect.approveBtn}
+                      </span>
                     </Button>
                   )}
                   <Button
@@ -870,7 +967,14 @@ export function ConnectAccessTab(props: {
                     disabled={togglingConnect || connectBusyKey !== null}
                     onClick={() => void handleManageConnectDevice(dev.code ?? dev.id, "revoke")}
                   >
-                    {t.connect.revokeBtn}
+                    {connectBusyKey === `dev:${dev.code ?? dev.id}:revoke` && (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    )}
+                    <span>
+                      {connectBusyKey === `dev:${dev.code ?? dev.id}:revoke`
+                        ? t.connect.revokingBtn
+                        : t.connect.revokeBtn}
+                    </span>
                   </Button>
                 </div>
               </div>
@@ -886,8 +990,16 @@ export function ConnectAccessTab(props: {
               disabled={togglingConnect || connectBusyKey !== null}
               onClick={() => void handleLogoutConnect()}
             >
-              <LogOut className="h-3.5 w-3.5" />
-              {t.connect.logoutConnectBtn}
+              {connectBusyKey === "logout" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <LogOut className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {connectBusyKey === "logout"
+                  ? t.connect.loggingOutConnectBtn
+                  : t.connect.logoutConnectBtn}
+              </span>
             </Button>
           </div>
         )}
@@ -954,7 +1066,9 @@ export function ConnectAccessTab(props: {
         <div className="flex items-center justify-between gap-4 pt-1">
           <span className="text-xs">{t.connect.syncAutoLabel}</span>
           <Switch
+            ariaLabel={t.connect.syncAutoLabel}
             checked={syncState?.autoSyncOnLogin ?? true}
+            disabled={!syncState || autoSyncBusy}
             onChange={(val) => void handleToggleAutoSync(val)}
           />
         </div>
@@ -1043,22 +1157,56 @@ export function ConnectAccessTab(props: {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="primary" onClick={() => void handleMintPairing(false)}>
-            <Link2 className="h-3.5 w-3.5" />
-            {t.connect.getPairingBtn}
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={pairingBusy !== null}
+            onClick={() => void handleMintPairing(false)}
+          >
+            {pairingBusy === "get" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Link2 className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {pairingBusy === "get" ? t.connect.mintingPairingBtn : t.connect.getPairingBtn}
+            </span>
           </Button>
           {pairingLink && (
-            <Button size="sm" onClick={() => void handleMintPairing(true)}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              {t.connect.regeneratePairingBtn}
+            <Button
+              size="sm"
+              disabled={pairingBusy !== null}
+              onClick={() => void handleMintPairing(true)}
+            >
+              {pairingBusy === "regen" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {pairingBusy === "regen"
+                  ? t.connect.regeneratingPairingBtn
+                  : t.connect.regeneratePairingBtn}
+              </span>
             </Button>
           )}
         </div>
 
+        {accessError && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-400 break-words">
+            {accessError}
+          </div>
+        )}
+
         {pairingLink && (
           <div className="flex items-center gap-2 rounded-lg bg-[var(--code-bg)] border border-[var(--border)] p-2.5">
             <code className="flex-1 text-[11px] font-mono break-all">{pairingLink}</code>
-            <Button size="sm" onClick={() => void copyText("pair", pairingLink)}>
+            <Button
+              size="sm"
+              aria-label={t.common.copy}
+              title={t.common.copy}
+              onClick={() => void copyText("pair", pairingLink)}
+            >
               {copiedKey === "pair" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             </Button>
           </div>
@@ -1066,7 +1214,12 @@ export function ConnectAccessTab(props: {
 
         <div className="space-y-2 pt-2 border-t border-[var(--border)]">
           <div className="text-xs font-medium">{t.connect.activeSessionsTitle}</div>
-          {sessions.length === 0 ? (
+          {!settingsLoaded ? (
+            <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>{t.connect.loadingAccessHint}</span>
+            </div>
+          ) : sessions.length === 0 ? (
             <div className="text-xs text-[var(--muted-foreground)]">{t.connect.noSessions}</div>
           ) : (
             <div className="divide-y divide-[var(--border)]">
@@ -1081,10 +1234,16 @@ export function ConnectAccessTab(props: {
                   <Button
                     size="sm"
                     variant="danger"
+                    aria-label={`${t.connect.revokeSessionAria} ${s.label || s.id}`}
+                    title={t.connect.revokeSessionAria}
                     disabled={connectBusyKey !== null}
                     onClick={() => void handleRevokeSession(s.id)}
                   >
-                    <Trash2 className="h-3 w-3" />
+                    {connectBusyKey === `session:${s.id}` ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3 w-3" />
+                    )}
                   </Button>
                 </div>
               ))}
@@ -1095,15 +1254,27 @@ export function ConnectAccessTab(props: {
 
       {/* 4. Gateway Dynamic Paths & Password */}
       <form onSubmit={handleSaveGatewaySettings} className="t3-card p-5 space-y-4">
-        <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-[var(--muted-foreground)]" />
-          <h3 className="text-sm font-semibold">{t.connect.gatewaySettingsTitle}</h3>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-[var(--muted-foreground)]" />
+            <h3 className="text-sm font-semibold">{t.connect.gatewaySettingsTitle}</h3>
+          </div>
+          {!settingsLoaded && (
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--muted-foreground)]">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>{t.common.loading}</span>
+            </span>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium">{t.connect.envLabelTitle}</label>
+            <label htmlFor="gw-env-label" className="block text-xs font-medium">
+              {t.connect.envLabelTitle}
+            </label>
             <Input
+              id="gw-env-label"
+              disabled={!settingsLoaded || savingSettings}
               value={environmentLabel}
               onChange={(e) => setEnvironmentLabel(e.target.value)}
               placeholder={t.connect.envLabelPlaceholder}
@@ -1111,9 +1282,13 @@ export function ConnectAccessTab(props: {
             />
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium">{t.connect.defaultLocaleLabel}</label>
+            <label htmlFor="gw-default-locale" className="block text-xs font-medium">
+              {t.connect.defaultLocaleLabel}
+            </label>
             <Select
+              id="gw-default-locale"
               className="w-full"
+              disabled={!settingsLoaded || savingSettings}
               value={defaultLocale}
               onChange={(e) => setDefaultLocale(e.target.value as SupportedLocale)}
             >
@@ -1122,16 +1297,36 @@ export function ConnectAccessTab(props: {
             </Select>
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium">{t.connect.adminPathLabel}</label>
-            <Input value={adminPath} onChange={(e) => setAdminPath(e.target.value)} className="font-mono" />
+            <label htmlFor="gw-admin-path" className="block text-xs font-medium">
+              {t.connect.adminPathLabel}
+            </label>
+            <Input
+              id="gw-admin-path"
+              disabled={!settingsLoaded || savingSettings}
+              value={adminPath}
+              onChange={(e) => setAdminPath(e.target.value)}
+              className="font-mono"
+            />
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium">{t.connect.vncPathLabel}</label>
-            <Input value={vncPath} onChange={(e) => setVncPath(e.target.value)} className="font-mono" />
+            <label htmlFor="gw-vnc-path" className="block text-xs font-medium">
+              {t.connect.vncPathLabel}
+            </label>
+            <Input
+              id="gw-vnc-path"
+              disabled={!settingsLoaded || savingSettings}
+              value={vncPath}
+              onChange={(e) => setVncPath(e.target.value)}
+              className="font-mono"
+            />
           </div>
           <div className="sm:col-span-2 space-y-1.5">
-            <label className="block text-xs font-medium">{t.connect.publicUrlLabel}</label>
+            <label htmlFor="gw-public-url" className="block text-xs font-medium">
+              {t.connect.publicUrlLabel}
+            </label>
             <Input
+              id="gw-public-url"
+              disabled={!settingsLoaded || savingSettings}
               value={publicUrl}
               onChange={(e) => setPublicUrl(e.target.value)}
               placeholder="https://t3.example.com"
@@ -1139,9 +1334,13 @@ export function ConnectAccessTab(props: {
             />
           </div>
           <div className="sm:col-span-2 space-y-1.5">
-            <label className="block text-xs font-medium">{t.connect.newPasswordLabel}</label>
+            <label htmlFor="gw-new-password" className="block text-xs font-medium">
+              {t.connect.newPasswordLabel}
+            </label>
             <Input
+              id="gw-new-password"
               type="password"
+              disabled={!settingsLoaded || savingSettings}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="••••••••"
@@ -1151,31 +1350,67 @@ export function ConnectAccessTab(props: {
 
         <div className="flex items-center justify-between gap-4 pt-1">
           <span className="text-xs">{t.connect.trustProxyLabel}</span>
-          <Switch checked={trustProxy} onChange={setTrustProxy} />
+          <Switch
+            ariaLabel={t.connect.trustProxyLabel}
+            disabled={!settingsLoaded || savingSettings}
+            checked={trustProxy}
+            onChange={setTrustProxy}
+          />
         </div>
 
         <div className="flex items-center justify-between gap-4">
           <span className="text-xs">{t.connect.allowPublicWebhooksLabel}</span>
-          <Switch checked={allowPublicWebhooks} onChange={setAllowPublicWebhooks} />
+          <Switch
+            ariaLabel={t.connect.allowPublicWebhooksLabel}
+            disabled={!settingsLoaded || savingSettings}
+            checked={allowPublicWebhooks}
+            onChange={setAllowPublicWebhooks}
+          />
         </div>
 
         <div className="flex items-center justify-between gap-4">
           <span className="text-xs">{t.connect.allowGuestSharingLabel}</span>
-          <Switch checked={allowGuestSharing} onChange={setAllowGuestSharing} />
+          <Switch
+            ariaLabel={t.connect.allowGuestSharingLabel}
+            disabled={!settingsLoaded || savingSettings}
+            checked={allowGuestSharing}
+            onChange={setAllowGuestSharing}
+          />
         </div>
 
         {newPassword.length > 0 && (
           <div className="flex items-center justify-between gap-4">
             <span className="text-xs">{t.connect.revokeAllOnPwdChange}</span>
-            <Switch checked={revokeAll} onChange={setRevokeAll} />
+            <Switch
+              ariaLabel={t.connect.revokeAllOnPwdChange}
+              disabled={!settingsLoaded || savingSettings}
+              checked={revokeAll}
+              onChange={setRevokeAll}
+            />
+          </div>
+        )}
+
+        {settingsError && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-400 break-words">
+            {settingsError}
           </div>
         )}
 
         <div className="flex items-center gap-3 pt-1">
-          <Button type="submit" variant="primary" disabled={savingSettings}>
-            {savingSettings ? t.common.saving : t.common.save}
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!settingsLoaded || savingSettings}
+          >
+            {savingSettings && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>{savingSettings ? t.common.saving : t.common.save}</span>
           </Button>
-          {savedNotice && <span className="text-xs text-emerald-500">{t.common.saved}</span>}
+          {savedNotice && (
+            <span className="inline-flex items-center gap-1 text-xs text-emerald-500">
+              <Check className="h-3.5 w-3.5" />
+              {t.common.saved}
+            </span>
+          )}
         </div>
       </form>
     </div>

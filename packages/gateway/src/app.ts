@@ -461,9 +461,22 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
       error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
         ? error.statusCode
         : 500;
+    const code =
+      error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code
+        : undefined;
+    const activeTaskId =
+      error &&
+      typeof error === "object" &&
+      "activeTaskId" in error &&
+      typeof error.activeTaskId === "string"
+        ? error.activeTaskId
+        : undefined;
     const errMessage = error instanceof Error ? error.message : "Internal server error";
     return reply.code(statusCode >= 400 ? statusCode : 500).send({
       ok: false,
+      ...(code ? { code } : {}),
+      ...(activeTaskId ? { activeTaskId } : {}),
       error: errMessage,
     });
   });
@@ -480,7 +493,7 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     });
   }
 
-  registerGatewayApiRoutes(app, services);
+  const { sseTracker, taskManager } = registerGatewayApiRoutes(app, services);
 
   const t3Proxy = httpProxy.createProxyServer({
     target: services.supervisor.upstreamUrl,
@@ -562,6 +575,8 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
       const html = buildUpstreamStartingHtml(cfg.locale, cfg.adminPath, hasGwSession);
       res.writeHead(502, { "Content-Type": "text/html; charset=utf-8" });
       res.end(html);
+    } else if (res && "destroy" in res && typeof res.destroy === "function") {
+      res.destroy();
     }
   });
 
@@ -569,6 +584,8 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     if (res && "writeHead" in res && !res.headersSent) {
       res.writeHead(502, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "Desktop VNC upstream not ready yet." }));
+    } else if (res && "destroy" in res && typeof res.destroy === "function") {
+      res.destroy();
     }
   });
 
@@ -738,8 +755,15 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
 
   app.server.on("upgrade", handleUpgrade);
 
+  app.addHook("preClose", async () => {
+    sseTracker.shutdownAll();
+    taskManager.cancelAllOnShutdown();
+  });
+
   app.addHook("onClose", async () => {
     app.server.off("upgrade", handleUpgrade);
+    sseTracker.shutdownAll();
+    taskManager.cancelAllOnShutdown();
     t3Proxy.close();
     vncProxy.close();
   });

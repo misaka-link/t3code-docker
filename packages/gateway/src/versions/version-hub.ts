@@ -16,6 +16,7 @@ import type {
 import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
 import { mergeNoProxy } from "../security/env-sanitizer.js";
+import { extractRuntimeSecrets, sanitizeLogLine } from "../security/log-sanitizer.js";
 import type { SnapshotService } from "../snapshots/snapshot-service.js";
 import {
   chownPathToCoderIfRoot,
@@ -715,6 +716,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     await this.chownItemToCoderIfRoot(this.launchersFilePath);
   }
 
+  public isSwitching(): boolean {
+    return this.switching;
+  }
+
   public assertNotBusy(): void {
     if (this.switching) {
       const err = new Error("Another version switch operation is already in progress.") as Error & {
@@ -899,7 +904,14 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     const installedVersions = await this.listInstalledVersions(activeVersion);
     const installedSet = new Set(installedVersions.map((v) => v.version));
 
-    const releases = await this.fetchRemoteReleases(forceRefresh).catch(() => []);
+    let releases: GithubReleasePayload[] = [];
+    let remoteFetchError: string | null = null;
+    try {
+      releases = await this.fetchRemoteReleases(forceRefresh);
+    } catch (err) {
+      const secrets = extractRuntimeSecrets(this.configStore.get());
+      remoteFetchError = sanitizeLogLine(formatTransferError(err), secrets, 512);
+    }
     const remoteReleases: ReleaseItem[] = [];
 
     for (const rel of releases) {
@@ -933,6 +945,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       switching: this.switching,
       switchProgress: this.switchProgress,
       lastOperationError: this.lastOperationError,
+      remoteFetchError,
     };
   }
 
@@ -1042,7 +1055,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         `[versions] Successfully switched active T3 Code runtime to v${input.version}.`,
       );
     } catch (err) {
-      const formatted = formatTransferError(err);
+      const secrets = extractRuntimeSecrets(this.configStore.get());
+      const formatted = sanitizeLogLine(formatTransferError(err), secrets, 1024);
       this.lastOperationError = formatted;
       this.supervisor.logs.push(
         "system",
@@ -1065,10 +1079,18 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     }
     const active = await this.readCurrentLinkedVersion();
     if (active === version) {
-      throw new Error("Cannot delete the currently active version.");
+      const err = new Error("Cannot delete the currently active version.") as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 409;
+      throw err;
     }
     if (!isExactServiceVersion(version)) {
-      throw new Error("Invalid version name");
+      const err = new Error("Invalid version name") as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 400;
+      throw err;
     }
     const dir = path.join(this.versionsDir, version);
     await fs.rm(dir, { recursive: true, force: true });
@@ -1630,7 +1652,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           continue;
         }
         const stat = await fs.stat(marker);
-        const sizeBytes = await this.estimateDirSize(verDir, 2);
+        const sizeBytes = await this.estimateDirSize(verDir, 6);
         results.push({
           version: entry.name,
           installedAt: stat.mtime.toISOString(),

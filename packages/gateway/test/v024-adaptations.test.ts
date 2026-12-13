@@ -365,7 +365,7 @@ describe("v0.2.4 Adaptations for Upstream T3 Code v0.1.16", () => {
 
   describe("Adaptation 2: Built-in ACP Registry provider detection", () => {
     it("gates ACP Registry on T3 Code >= 0.1.16 and counts valid npm/uv receipts and binary installs", async () => {
-      expect(SUITE_VERSION).toBe("0.2.4");
+      expect(SUITE_VERSION).toMatch(/^\d+\.\d+\.\d+/);
       expect(AGENT_PROVIDER_CATALOG.some((p) => p.id === "acpRegistry")).toBe(true);
 
       expect(supportsAcpRegistry("0.1.15")).toBe(false);

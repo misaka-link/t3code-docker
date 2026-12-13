@@ -51,6 +51,22 @@ interface UiPreferencesContextValue {
 
 const UiPreferencesContext = createContext<UiPreferencesContextValue | null>(null);
 
+function safeLocalStorageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalStorageSet(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or restricted storage environments
+  }
+}
+
 export function UiPreferencesProvider(props: {
   readonly initialLocale?: SupportedLocale;
   readonly effectiveAppLocale?: string;
@@ -63,7 +79,7 @@ export function UiPreferencesProvider(props: {
   });
 
   const [theme, setThemeState] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem("t3gw_theme");
+    const saved = safeLocalStorageGet("t3gw_theme");
     if (saved === "dark" || saved === "light" || saved === "system") return saved;
     return props.initialTheme ?? "dark";
   });
@@ -71,7 +87,7 @@ export function UiPreferencesProvider(props: {
   useEffect(() => {
     if (props.setupRequired === false && props.initialLocale) {
       setLocaleState(props.initialLocale);
-      localStorage.setItem("t3gw_locale", props.initialLocale);
+      safeLocalStorageSet("t3gw_locale", props.initialLocale);
     }
   }, [props.setupRequired, props.initialLocale]);
 
@@ -100,12 +116,12 @@ export function UiPreferencesProvider(props: {
 
   const setLocale = (next: SupportedLocale) => {
     setLocaleState(next);
-    localStorage.setItem("t3gw_locale", next);
+    safeLocalStorageSet("t3gw_locale", next);
   };
 
   const setTheme = (next: ThemeMode) => {
     setThemeState(next);
-    localStorage.setItem("t3gw_theme", next);
+    safeLocalStorageSet("t3gw_theme", next);
   };
 
   return (

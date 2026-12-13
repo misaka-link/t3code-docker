@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
-import { Archive, Download, RotateCcw, Trash2, Upload } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { Archive, Download, Loader2, RotateCcw, Trash2, Upload } from "lucide-react";
 import { GATEWAY_API_PREFIX, type SnapshotItem, type SnapshotScope } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
-import { gatewayApi } from "../lib/api";
+import { ApiError, gatewayApi } from "../lib/api";
+import { useGlobalTasks } from "../lib/global-tasks";
 import { Badge, Button, Input, Select } from "../components/ui";
 
 function formatBytes(bytes: number): string {
@@ -11,71 +12,171 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function SnapshotsTab() {
+export function SnapshotsTab(props: {
+  readonly onRefreshStatus?: () => Promise<void>;
+  readonly onRefreshBootstrap?: () => Promise<void>;
+}) {
   const { t } = useUiPreferences();
+  const {
+    trackTask,
+    attachToTaskById,
+    getRunningTaskForDomain,
+    completedRevision,
+    showToast,
+    confirm,
+  } = useGlobalTasks();
+
   const [items, setItems] = useState<SnapshotItem[]>([]);
+  const [loading, setLoading] = useState(true);
   const [scope, setScope] = useState<SnapshotScope>("full");
   const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [submitting, setSubmitting] = useState<string | null>(null);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const lastActionKindRef = useRef<"create" | "restore" | null>(null);
 
-  const load = async () => {
+  const load = useCallback(async () => {
     try {
       const res = await gatewayApi.getSnapshots();
       setItems(res.snapshots);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
-    }
-  };
-
-  useEffect(() => {
-    void load();
-  }, []);
-
-  const handleCreate = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await gatewayApi.createSnapshot(scope, note);
-      setNote("");
-      await load();
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     } finally {
-      setBusy(false);
+      setLoading(false);
+    }
+  }, [t.common.error]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (completedRevision.snapshot > 0) {
+      void load();
+      if (lastActionKindRef.current === "restore") {
+        lastActionKindRef.current = null;
+        void props.onRefreshBootstrap?.();
+        void props.onRefreshStatus?.();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [completedRevision.snapshot]);
+
+  const runningSnapTask = getRunningTaskForDomain("snapshot");
+  const isBusy = submitting !== null || Boolean(runningSnapTask);
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isBusy) return;
+    setSubmitting("create");
+    setError(null);
+    lastActionKindRef.current = "create";
+    try {
+      const res = await gatewayApi.createSnapshotAsync(scope, note);
+      setNote("");
+      trackTask(res.task, { autoExpand: true });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.activeTaskId) {
+        await attachToTaskById(err.activeTaskId, { autoExpand: true });
+        showToast({ tone: "info", title: t.tasks.taskConflictHint });
+      } else {
+        const msg = err instanceof Error ? err.message : t.common.error;
+        setError(msg);
+        showToast({ tone: "error", title: msg });
+      }
+    } finally {
+      setSubmitting(null);
     }
   };
 
   const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    setBusy(true);
+    if (!file || isBusy) return;
+    setSubmitting("import");
+    setUploadPercent(0);
     setError(null);
     try {
-      await gatewayApi.importSnapshot(file);
+      await gatewayApi.importSnapshot(file, (pct) => setUploadPercent(pct));
       await load();
+      showToast({ tone: "success", title: t.snapshots.importedNotice });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
     } finally {
-      setBusy(false);
+      setSubmitting(null);
+      setUploadPercent(null);
       if (fileRef.current) fileRef.current.value = "";
     }
   };
 
   const handleRestore = async (id: string, targetScope: SnapshotScope) => {
-    if (!window.confirm(t.snapshots.confirmRestore)) return;
-    setBusy(true);
+    if (isBusy) return;
+    const ok = await confirm({
+      title:
+        targetScope === "full"
+          ? t.snapshots.confirmRestoreFullTitle
+          : t.snapshots.confirmRestoreConfigTitle,
+      description:
+        targetScope === "full"
+          ? t.snapshots.confirmRestoreFullDesc
+          : t.snapshots.confirmRestoreConfigDesc,
+      confirmLabel:
+        targetScope === "full" ? t.snapshots.restoreFullBtn : t.snapshots.restoreConfigBtn,
+      tone: targetScope === "full" ? "danger" : "primary",
+    });
+    if (!ok) return;
+
+    setSubmitting(`restore:${id}:${targetScope}`);
     setError(null);
+    lastActionKindRef.current = "restore";
     try {
-      await gatewayApi.restoreSnapshot(id, targetScope);
+      const res = await gatewayApi.restoreSnapshotAsync(id, targetScope);
+      trackTask(res.task, { autoExpand: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      if (err instanceof ApiError && err.status === 409 && err.activeTaskId) {
+        await attachToTaskById(err.activeTaskId, { autoExpand: true });
+        showToast({ tone: "info", title: t.tasks.taskConflictHint });
+      } else {
+        const msg = err instanceof Error ? err.message : t.common.error;
+        setError(msg);
+        showToast({ tone: "error", title: msg });
+      }
     } finally {
-      setBusy(false);
+      setSubmitting(null);
     }
   };
+
+  const handleDelete = async (id: string) => {
+    if (isBusy) return;
+    const ok = await confirm({
+      title: t.snapshots.confirmDeleteTitle.replace("{id}", id),
+      description: t.snapshots.confirmDeleteDesc,
+      confirmLabel: t.common.delete,
+      tone: "danger",
+    });
+    if (!ok) return;
+
+    setSubmitting(`delete:${id}`);
+    setError(null);
+    try {
+      await gatewayApi.deleteSnapshot(id);
+      await load();
+      showToast({ tone: "success", title: t.snapshots.deletedNotice });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  const isCreating =
+    submitting === "create" ||
+    (runningSnapTask?.target?.action === "create");
 
   return (
     <div className="space-y-5">
@@ -93,15 +194,41 @@ export function SnapshotsTab() {
             className="hidden"
             onChange={(e) => void handleImportFile(e)}
           />
-          <Button size="sm" disabled={busy} onClick={() => fileRef.current?.click()}>
-            <Upload className="h-3.5 w-3.5" />
-            {t.snapshots.importBtn}
+          <Button size="sm" disabled={isBusy} onClick={() => fileRef.current?.click()}>
+            {submitting === "import" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {submitting === "import" ? t.snapshots.importingBtn : t.snapshots.importBtn}
+            </span>
           </Button>
         </div>
       </div>
 
+      {uploadPercent !== null && (
+        <section className="t3-card p-4 space-y-2 border border-blue-500/30 bg-blue-500/5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-2 font-medium">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+              {t.snapshots.importProgressLabel}
+            </span>
+            <span className="font-mono text-[11px] text-[var(--muted-foreground)]">
+              {uploadPercent}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--border)]">
+            <div
+              className="h-full rounded-full bg-blue-500 transition-all duration-200"
+              style={{ width: `${Math.max(4, uploadPercent)}%` }}
+            />
+          </div>
+        </section>
+      )}
+
       {error && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-400">
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-400 break-words">
           {error}
         </div>
       )}
@@ -110,6 +237,8 @@ export function SnapshotsTab() {
         <h3 className="text-sm font-semibold">{t.snapshots.createTitle}</h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Select
+            aria-label={t.snapshots.createTitle}
+            disabled={isBusy}
             value={scope}
             onChange={(e) => setScope(e.target.value as SnapshotScope)}
           >
@@ -117,14 +246,19 @@ export function SnapshotsTab() {
             <option value="config">{t.snapshots.scopeConfig}</option>
           </Select>
           <Input
+            disabled={isBusy}
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder={t.snapshots.notePlaceholder}
           />
         </div>
-        <Button type="submit" variant="primary" size="sm" disabled={busy}>
-          <Archive className="h-3.5 w-3.5" />
-          {t.snapshots.createBtn}
+        <Button type="submit" variant="primary" size="sm" disabled={isBusy}>
+          {isCreating ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Archive className="h-3.5 w-3.5" />
+          )}
+          <span>{isCreating ? t.snapshots.creatingBtn : t.snapshots.createBtn}</span>
         </Button>
       </form>
 
@@ -132,64 +266,97 @@ export function SnapshotsTab() {
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
           {t.snapshots.listTitle}
         </h3>
-        {items.length === 0 ? (
+        {loading ? (
+          <div className="py-4 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{t.common.loading}</span>
+          </div>
+        ) : items.length === 0 ? (
           <div className="text-xs text-[var(--muted-foreground)] py-2">{t.snapshots.emptyList}</div>
         ) : (
           <div className="divide-y divide-[var(--border)]">
-            {items.map((item) => (
-              <div key={item.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-mono font-semibold">{item.id}</span>
-                    <Badge tone={item.scope === "full" ? "info" : "neutral"}>{item.scope}</Badge>
-                    <span className="text-[11px] font-mono text-[var(--muted-foreground)]">
-                      {formatBytes(item.sizeBytes)}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[var(--muted-foreground)]">
-                    {new Date(item.createdAt).toLocaleString()} {item.note ? `· ${item.note}` : ""}
-                  </div>
-                </div>
+            {items.map((item) => {
+              const restoringConfig =
+                submitting === `restore:${item.id}:config` ||
+                (runningSnapTask?.action === "snapshot:restore:config" &&
+                  runningSnapTask.target?.id === item.id);
+              const restoringFull =
+                submitting === `restore:${item.id}:full` ||
+                (runningSnapTask?.action === "snapshot:restore:full" &&
+                  runningSnapTask.target?.id === item.id);
+              const deletingThis = submitting === `delete:${item.id}`;
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <a
-                    href={`${GATEWAY_API_PREFIX}/snapshots/${encodeURIComponent(item.id)}/export`}
-                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[var(--control-radius)] bg-[var(--muted)] border border-[var(--border)] text-xs"
-                  >
-                    <Download className="h-3 w-3" />
-                    {t.snapshots.exportBtn}
-                  </a>
-                  <Button
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => void handleRestore(item.id, "config")}
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    {t.snapshots.restoreConfigBtn}
-                  </Button>
-                  {item.scope === "full" && (
+              return (
+                <div
+                  key={item.id}
+                  className="py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-mono font-semibold">{item.id}</span>
+                      <Badge tone={item.scope === "full" ? "info" : "neutral"}>{item.scope}</Badge>
+                      <span className="text-[11px] font-mono text-[var(--muted-foreground)]">
+                        {formatBytes(item.sizeBytes)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--muted-foreground)]">
+                      {new Date(item.createdAt).toLocaleString()} {item.note ? `· ${item.note}` : ""}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <a
+                      href={`${GATEWAY_API_PREFIX}/snapshots/${encodeURIComponent(item.id)}/export`}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[var(--control-radius)] bg-[var(--muted)] border border-[var(--border)] text-xs hover:bg-[var(--sidebar-row-hover)]"
+                    >
+                      <Download className="h-3 w-3" />
+                      {t.snapshots.exportBtn}
+                    </a>
                     <Button
                       size="sm"
-                      variant="primary"
-                      disabled={busy}
-                      onClick={() => void handleRestore(item.id, "full")}
+                      disabled={isBusy}
+                      onClick={() => void handleRestore(item.id, "config")}
                     >
-                      {t.snapshots.restoreFullBtn}
+                      {restoringConfig ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-3 w-3" />
+                      )}
+                      <span>
+                        {restoringConfig ? t.snapshots.restoringBtn : t.snapshots.restoreConfigBtn}
+                      </span>
                     </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={busy}
-                    onClick={() =>
-                      void gatewayApi.deleteSnapshot(item.id).then(() => load())
-                    }
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </Button>
+                    {item.scope === "full" && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={isBusy}
+                        onClick={() => void handleRestore(item.id, "full")}
+                      >
+                        {restoringFull && <Loader2 className="h-3 w-3 animate-spin" />}
+                        <span>
+                          {restoringFull ? t.snapshots.restoringBtn : t.snapshots.restoreFullBtn}
+                        </span>
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      aria-label={`${t.snapshots.deleteSnapshotAria} ${item.id}`}
+                      title={t.snapshots.deleteSnapshotAria}
+                      disabled={isBusy}
+                      onClick={() => void handleDelete(item.id)}
+                    >
+                      {deletingThis ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

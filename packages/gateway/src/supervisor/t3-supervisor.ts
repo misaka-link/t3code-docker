@@ -5,15 +5,18 @@ import * as path from "node:path";
 import type { GatewayEnv, SupervisorState, SupervisorStatus } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
+import { extractRuntimeSecrets, sanitizeLogLine } from "../security/log-sanitizer.js";
 import { fileExists } from "../utils/atomic-fs.js";
 import {
   getFreeDiskMb,
   resolveT3Binary,
   resolveT3SlotBinary,
   runWorkerCommand,
+  runWorkerCommandStreaming,
   syncT3CliBinShim,
   wrapPrivilegeDrop,
 } from "../utils/cli-runner.js";
+import { createHttpError } from "../tasks/operation-task-manager.js";
 import { LogRingBuffer } from "./ring-buffer.js";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -182,6 +185,8 @@ export class T3ProcessSupervisor {
   private handoffTimer: NodeJS.Timeout | null = null;
   private preparedTimer: NodeJS.Timeout | null = null;
   private lockPromise: Promise<void> = Promise.resolve();
+  private beforeMaintenanceHook?: () => Promise<void>;
+  private externalBusyCheck?: () => boolean;
 
   private readonly handoffDelayMs: number;
   private readonly preparedTimeoutMs: number;
@@ -202,6 +207,17 @@ export class T3ProcessSupervisor {
     this.preparedTimeoutMs = options?.preparedTimeoutMs ?? DEFAULT_PREPARED_TIMEOUT_MS;
     this.enableLauncherProtocol = options?.enableLauncherProtocol ?? true;
     this.backupSpaceCheck = options?.backupSpaceCheck ?? checkDatabaseBackupSpace;
+    this.logs.setSanitizer((raw) =>
+      sanitizeLogLine(raw, extractRuntimeSecrets(this.configStore.get())),
+    );
+  }
+
+  public setMaintenanceHooks(hooks: {
+    readonly beforeMaintenanceStopDesktop?: () => Promise<void>;
+    readonly isExternalBusy?: () => boolean;
+  }): void {
+    this.beforeMaintenanceHook = hooks.beforeMaintenanceStopDesktop;
+    this.externalBusyCheck = hooks.isExternalBusy;
   }
 
   public setRemoteUpdateCoordinator(coordinator: RemoteSelfUpdateCoordinator): void {
@@ -348,20 +364,60 @@ export class T3ProcessSupervisor {
     });
   }
 
-  public async runDoctorFix(): Promise<{ ok: boolean; output: string }> {
+  public assertReadyForMaintenance(): void {
+    this.assertNoActiveRemoteUpdate();
+    if (this.state === "updating" || this.state === "maintenance") {
+      throw createHttpError(
+        `T3 Code server is already busy in ${this.state} mode.`,
+        409,
+      );
+    }
+    if (this.externalBusyCheck?.()) {
+      throw createHttpError(
+        "Another version switch or snapshot maintenance operation is currently in progress.",
+        409,
+      );
+    }
+  }
+
+  public async runDoctorFix(opts?: {
+    readonly onLine?: (stream: "stdout" | "stderr" | "system", line: string) => void;
+    readonly signal?: AbortSignal;
+  }): Promise<{ ok: boolean; output: string }> {
+    this.assertReadyForMaintenance();
     return this.runInMaintenance("maintenance", async () => {
+      if (this.beforeMaintenanceHook) {
+        opts?.onLine?.("system", "[supervisor] Stopping virtual desktop before maintenance...");
+        await this.beforeMaintenanceHook().catch(() => undefined);
+      }
       const bin = await resolveT3Binary(this.gatewayEnv);
-      this.logs.push("system", "[supervisor] Running `t3 doctor --fix`...");
-      const res = await runWorkerCommand({
+      const startMsg = "[supervisor] Running `t3 doctor --fix`...";
+      this.logs.push("system", startMsg);
+      opts?.onLine?.("system", startMsg);
+
+      const res = await runWorkerCommandStreaming({
         command: bin,
         args: ["doctor", "--base-dir", this.gatewayEnv.T3CODE_HOME, "--fix"],
         gatewayEnv: this.gatewayEnv,
         workerEnv: this.configStore.get().workerEnv,
         releaseBaseUrl: this.configStore.get().releaseBaseUrl,
+        extraEnv: { NO_COLOR: "1", TERM: "dumb" },
         timeoutMs: 10 * 60_000,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+        onLine: (stream, line) => {
+          this.logs.pushLine(stream, line);
+          opts?.onLine?.(stream, line);
+        },
       });
-      const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      this.logs.push("system", `[supervisor] t3 doctor exited with code ${res.code}`);
+      const secrets = extractRuntimeSecrets(this.configStore.get());
+      const combined = sanitizeLogLine(
+        [res.stdout, res.stderr].filter(Boolean).join("\n").trim(),
+        secrets,
+        32 * 1024,
+      );
+      const endMsg = `[supervisor] t3 doctor exited with code ${res.code}`;
+      this.logs.push("system", endMsg);
+      opts?.onLine?.("system", endMsg);
       return { ok: res.code === 0, output: combined };
     });
   }

@@ -8,7 +8,14 @@ export function Button(
     readonly size?: "sm" | "md";
   },
 ) {
-  const { variant = "secondary", size = "md", className = "", children, ...rest } = props;
+  const {
+    variant = "secondary",
+    size = "md",
+    type = "button",
+    className = "",
+    children,
+    ...rest
+  } = props;
   const sizeCls = size === "sm" ? "h-7 px-2.5 text-xs" : "h-8 px-3.5 text-xs";
   const variantCls =
     variant === "primary"
@@ -21,8 +28,9 @@ export function Button(
 
   return (
     <button
+      type={type}
       data-slot="button"
-      className={`inline-flex items-center justify-center gap-1.5 rounded-[var(--control-radius)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${sizeCls} ${variantCls} ${className}`}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-[var(--control-radius)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:opacity-45 disabled:cursor-not-allowed ${sizeCls} ${variantCls} ${className}`}
       {...rest}
     >
       {children}
@@ -58,15 +66,17 @@ export function Switch(props: {
   readonly checked: boolean;
   readonly onChange: (next: boolean) => void;
   readonly disabled?: boolean;
+  readonly ariaLabel?: string;
 }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={props.checked}
+      aria-label={props.ariaLabel}
       disabled={props.disabled}
       onClick={() => props.onChange(!props.checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors disabled:opacity-45 ${
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:opacity-45 disabled:cursor-not-allowed ${
         props.checked ? "bg-[var(--accent)]" : "bg-zinc-500/35"
       }`}
     >
@@ -135,11 +145,23 @@ export function TopLocaleThemeControls(props: {
 
   return (
     <div className="flex items-center gap-1.5">
-      <Button variant="ghost" size="sm" onClick={toggleLocale} title="Switch Language">
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={toggleLocale}
+        title={t.common.switchLanguage}
+        aria-label={t.common.switchLanguage}
+      >
         <Globe className="h-3.5 w-3.5" />
         <span>{locale === "zh-CN" ? "简体中文" : "EN"}</span>
       </Button>
-      <Button variant="ghost" size="sm" onClick={cycleTheme} title="Appearance">
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={cycleTheme}
+        title={t.common.appearance}
+        aria-label={t.common.appearance}
+      >
         {theme === "dark" ? (
           <Moon className="h-3.5 w-3.5" />
         ) : theme === "light" ? (

@@ -52,6 +52,8 @@ if [ "$(id -u)" = "0" ]; then
         "$T3GW_PROVIDERS_DIR/npm-global" \
         "$T3GW_PROVIDERS_DIR/mise" \
         "$T3GW_PROVIDERS_DIR/mise-config" \
+        "$T3GW_PROVIDERS_DIR/cargo" \
+        "$T3GW_PROVIDERS_DIR/rustup" \
         "$CODER_HOME/.local/bin" \
         "$CODER_HOME/.local/share" \
         "$CODER_HOME/.config"

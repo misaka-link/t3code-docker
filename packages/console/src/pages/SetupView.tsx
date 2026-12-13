@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { ShieldCheck, Terminal } from "lucide-react";
+import { Loader2, ShieldCheck, Terminal } from "lucide-react";
 import { useUiPreferences } from "../i18n/context";
 import { gatewayApi } from "../lib/api";
 import { autoHydrateBrowserOnLogin } from "../lib/client-sync";
@@ -69,10 +69,11 @@ export function SetupView(props: { readonly onCompleted: () => Promise<void> }) 
               <label className="block text-xs font-medium">{t.setup.languageLabel}</label>
               <Select
                 className="w-full"
+                disabled={submitting}
                 value={locale}
                 onChange={(e) => setLocale(e.target.value as "zh-CN" | "en-US")}
               >
-                <option value="zh-CN">简体中文 (默认)</option>
+                <option value="zh-CN">{t.setup.zhDefaultOption}</option>
                 <option value="en-US">English</option>
               </Select>
             </div>
@@ -80,6 +81,7 @@ export function SetupView(props: { readonly onCompleted: () => Promise<void> }) 
             <div className="space-y-1.5">
               <label className="block text-xs font-medium">{t.setup.envLabelTitle}</label>
               <Input
+                disabled={submitting}
                 value={environmentLabel}
                 onChange={(e) => setEnvironmentLabel(e.target.value)}
                 placeholder={t.setup.envLabelPlaceholder}
@@ -92,6 +94,7 @@ export function SetupView(props: { readonly onCompleted: () => Promise<void> }) 
               <Input
                 type="password"
                 autoFocus
+                disabled={submitting}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t.setup.passwordPlaceholder}
@@ -102,6 +105,7 @@ export function SetupView(props: { readonly onCompleted: () => Promise<void> }) 
               <label className="block text-xs font-medium">{t.setup.confirmLabel}</label>
               <Input
                 type="password"
+                disabled={submitting}
                 value={confirm}
                 onChange={(e) => setConfirm(e.target.value)}
                 placeholder={t.setup.confirmPlaceholder}
@@ -116,7 +120,8 @@ export function SetupView(props: { readonly onCompleted: () => Promise<void> }) 
           )}
 
           <Button type="submit" variant="primary" className="w-full h-9" disabled={submitting}>
-            {submitting ? t.common.saving : t.setup.submitButton}
+            {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>{submitting ? t.common.saving : t.setup.submitButton}</span>
           </Button>
         </form>
       </main>

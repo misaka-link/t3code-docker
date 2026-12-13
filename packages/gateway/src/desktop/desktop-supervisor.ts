@@ -312,12 +312,20 @@ export class DesktopSupervisor {
    * Synchronizes T3 Code's `userdata/client-settings.json` `language` field with the gateway/desktop
    * locale, and restarts the running VNC desktop if its active locale differs.
    */
-  public async syncLocaleFromGateway(gatewayLocale: "zh-CN" | "en-US"): Promise<void> {
+  public async syncLocaleFromGateway(
+    gatewayLocale: "zh-CN" | "en-US",
+    options?: { readonly skipRestart?: boolean },
+  ): Promise<void> {
     const cfg = this.configStore.get().desktop;
     const effectiveTarget = cfg.languageOverride || gatewayLocale;
     await this.syncT3ClientSettingsLanguage(effectiveTarget).catch(() => undefined);
 
-    if (this.supported && this.state === "running" && !cfg.languageOverride) {
+    if (
+      !options?.skipRestart &&
+      this.supported &&
+      this.state === "running" &&
+      !cfg.languageOverride
+    ) {
       const bundle = await this.resolveCurrentLocaleBundle();
       if (bundle.bcp47 !== this.activeLocale) {
         await this.restart().catch(() => undefined);
@@ -675,21 +683,31 @@ export class DesktopSupervisor {
   }
 
   public async reloadRunningT3DesktopApp(): Promise<void> {
-    if (!this.supported || this.state !== "running" || !this.procs.has("t3-desktop")) {
-      return;
-    }
-    const activeApp = this.procs.get("t3-desktop");
-    if (activeApp) {
-      this.procs.delete("t3-desktop");
-      await this.terminateProcess(activeApp);
-    }
-    await this.launchT3DesktopApp().catch(() => undefined);
+    if (!this.supported) return;
+    return this.withMutex(async () => {
+      if (this.state !== "running" || !this.procs.has("t3-desktop")) {
+        return;
+      }
+      const activeApp = this.procs.get("t3-desktop");
+      if (activeApp) {
+        this.procs.delete("t3-desktop");
+        await this.terminateProcess(activeApp);
+      }
+      await this.launchT3DesktopAppInternal().catch(() => undefined);
+    });
   }
 
   public async launchT3DesktopApp(): Promise<void> {
     this.assertSupported();
+    return this.withMutex(async () => {
+      await this.launchT3DesktopAppInternal();
+    });
+  }
+
+  private async launchT3DesktopAppInternal(): Promise<void> {
+    this.assertSupported();
     if (this.state !== "running") {
-      await this.start();
+      await this.startStackInternal();
     }
     this.touchActivity();
 
@@ -741,8 +759,15 @@ export class DesktopSupervisor {
 
   public async launchChromiumBrowser(focusWindow = true): Promise<void> {
     this.assertSupported();
+    return this.withMutex(async () => {
+      await this.launchChromiumBrowserInternal(focusWindow);
+    });
+  }
+
+  private async launchChromiumBrowserInternal(focusWindow = true): Promise<void> {
+    this.assertSupported();
     if (this.state !== "running") {
-      await this.start();
+      await this.startStackInternal();
     }
     this.touchActivity();
 
@@ -877,9 +902,9 @@ export class DesktopSupervisor {
       this.state = "running";
       this.touchActivity();
 
-      await this.launchChromiumBrowser(!cfg.autoStartT3Desktop).catch(() => undefined);
+      await this.launchChromiumBrowserInternal(!cfg.autoStartT3Desktop).catch(() => undefined);
       if (cfg.autoStartT3Desktop) {
-        await this.launchT3DesktopApp().catch(() => undefined);
+        await this.launchT3DesktopAppInternal().catch(() => undefined);
       }
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);

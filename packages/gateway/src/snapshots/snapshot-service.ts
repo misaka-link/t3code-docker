@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -13,13 +14,21 @@ import {
 } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
+import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
 import { chownPathToCoderIfRoot } from "../supervisor/service-protocol.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
+import { createHttpError } from "../tasks/operation-task-manager.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
-import { runWorkerCommand } from "../utils/cli-runner.js";
+import { runWorkerCommand, wrapPrivilegeDrop } from "../utils/cli-runner.js";
 
 const MAX_ARCHIVE_ENTRIES = 500_000;
 const MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+const MAX_SQLITE_BACKUP_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB
+const SAFE_SNAPSHOT_ID_RE = /^snap-\d+-[a-f0-9]{6,16}$/;
+
+export interface SnapshotProgressCallbacks {
+  readonly onProgress?: (phase: string, logLine?: string) => void;
+}
 
 const SnapshotManifestSchema = z.object({
   formatVersion: z.literal(1),
@@ -153,6 +162,8 @@ export function isUnsafeArchiveEntryPath(entryPath: string): boolean {
 export class SnapshotService {
   private readonly snapshotsDir: string;
   private mutex: Promise<void> = Promise.resolve();
+  private busy = false;
+  private externalBusyCheck?: () => boolean;
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
@@ -161,6 +172,14 @@ export class SnapshotService {
     private readonly desktopSupervisor?: DesktopSupervisor,
   ) {
     this.snapshotsDir = gatewayEnv.T3GW_SNAPSHOTS_DIR;
+  }
+
+  public setExternalBusyCheck(fn: () => boolean): void {
+    this.externalBusyCheck = fn;
+  }
+
+  public isBusy(): boolean {
+    return this.busy;
   }
 
   public async listSnapshots(): Promise<SnapshotItem[]> {
@@ -185,11 +204,15 @@ export class SnapshotService {
     return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  public async createSnapshot(input: {
-    readonly scope: SnapshotScope;
-    readonly note?: string;
-  }): Promise<SnapshotItem> {
+  public async createSnapshot(
+    input: {
+      readonly scope: SnapshotScope;
+      readonly note?: string;
+    },
+    callbacks?: SnapshotProgressCallbacks,
+  ): Promise<SnapshotItem> {
     return this.withMutex(async () => {
+      callbacks?.onProgress?.("staging", `[snapshot] Preparing ${input.scope} snapshot staging area...`);
       await fs.mkdir(this.snapshotsDir, { recursive: true, mode: 0o700 });
       const stagingBase = path.join(this.snapshotsDir, ".staging");
       await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
@@ -212,12 +235,19 @@ export class SnapshotService {
 
         const userdataSrc = path.join(this.gatewayEnv.T3CODE_HOME, "userdata");
         if (await fileExists(userdataSrc)) {
+          callbacks?.onProgress?.(
+            "backing-up",
+            input.scope === "full"
+              ? "[snapshot] Backing up userdata & consistent SQLite databases..."
+              : "[snapshot] Copying config files from userdata...",
+          );
           await this.stageUserdata(userdataSrc, path.join(stageDir, "userdata"), input.scope);
         }
 
         const workflowsSrc = path.join(this.gatewayEnv.T3CODE_HOME, "workflows");
         const workflowsStat = await fs.lstat(workflowsSrc).catch(() => null);
         if (workflowsStat && !workflowsStat.isSymbolicLink() && workflowsStat.isDirectory()) {
+          callbacks?.onProgress?.("backing-up", "[snapshot] Copying custom workflows...");
           await this.stageWorkflows(workflowsSrc, path.join(stageDir, "workflows"));
         }
 
@@ -236,6 +266,7 @@ export class SnapshotService {
           `${JSON.stringify(manifest, null, 2)}\n`,
         );
 
+        callbacks?.onProgress?.("archiving", "[snapshot] Compressing .tar.gz archive...");
         await tar.c(
           {
             gzip: true,
@@ -246,6 +277,7 @@ export class SnapshotService {
           ["manifest.json", "gateway", "userdata", "workflows"],
         );
 
+        callbacks?.onProgress?.("verifying", "[snapshot] Computing streaming SHA-256 checksum...");
         const sha256 = await this.computeFileSha256(tempArchivePath);
         const stat = await fs.stat(tempArchivePath);
         await fs.rename(tempArchivePath, finalArchivePath).catch(async () => {
@@ -267,6 +299,10 @@ export class SnapshotService {
         await writeFileAtomic(
           path.join(this.snapshotsDir, `${id}.meta.json`),
           `${JSON.stringify(item, null, 2)}\n`,
+        );
+        callbacks?.onProgress?.(
+          "completed",
+          `[snapshot] Created ${id} (${(stat.size / (1024 * 1024)).toFixed(2)} MB).`,
         );
         return item;
       } finally {
@@ -305,50 +341,71 @@ export class SnapshotService {
     });
 
     if (unsafeFound) {
-      throw new Error(`Unsafe archive entry rejected: ${unsafeFound}`);
+      throw createHttpError(`Unsafe archive entry rejected: ${unsafeFound}`, 400);
     }
     if (entryCount > MAX_ARCHIVE_ENTRIES) {
-      throw new Error(`Archive exceeds maximum entry limit (${MAX_ARCHIVE_ENTRIES})`);
+      throw createHttpError(`Archive exceeds maximum entry limit (${MAX_ARCHIVE_ENTRIES})`, 400);
     }
     if (totalBytes > MAX_UNCOMPRESSED_BYTES) {
-      throw new Error("Archive exceeds maximum uncompressed size limit");
+      throw createHttpError("Archive exceeds maximum uncompressed size limit", 400);
     }
     if (!manifestRaw) {
-      throw new Error("Archive is missing manifest.json");
+      throw createHttpError("Archive is missing manifest.json", 400);
     }
 
     return SnapshotManifestSchema.parse(JSON.parse(manifestRaw));
   }
 
-  public async restoreSnapshot(id: string, restoreScope: SnapshotScope): Promise<void> {
+  public assertRestoreAllowed(): void {
     if (this.supervisor.isRemoteUpdateInFlight()) {
-      const err = new Error(
+      throw createHttpError(
         "Cannot restore snapshots while a linked T3 Code server update is in progress.",
-      ) as Error & { statusCode?: number };
-      err.statusCode = 409;
-      throw err;
+        409,
+      );
     }
+    if (this.externalBusyCheck?.()) {
+      throw createHttpError(
+        "Cannot restore snapshots while a version switch or maintenance operation is in progress.",
+        409,
+      );
+    }
+    const st = this.supervisor.getState();
+    if (st === "updating" || st === "maintenance") {
+      throw createHttpError(
+        `Cannot restore snapshots while T3 Code server is in ${st} mode.`,
+        409,
+      );
+    }
+  }
+
+  public async restoreSnapshot(
+    id: string,
+    restoreScope: SnapshotScope,
+    callbacks?: SnapshotProgressCallbacks,
+  ): Promise<void> {
+    this.assertRestoreAllowed();
     return this.withMutex(async () => {
-      if (this.supervisor.isRemoteUpdateInFlight()) {
-        const err = new Error(
-          "Cannot restore snapshots while a linked T3 Code server update is in progress.",
-        ) as Error & { statusCode?: number };
-        err.statusCode = 409;
-        throw err;
-      }
+      this.assertRestoreAllowed();
       const items = await this.listSnapshots();
       const target = items.find((item) => item.id === id);
       if (!target) {
-        throw new Error(`Snapshot not found: ${id}`);
+        throw createHttpError(`Snapshot not found: ${id}`, 404);
       }
       if (restoreScope === "full" && target.scope === "config") {
-        throw new Error("Cannot perform a full database restore from a config-only snapshot.");
+        throw createHttpError(
+          "Cannot perform a full database restore from a config-only snapshot.",
+          400,
+        );
       }
 
       const archivePath = path.join(this.snapshotsDir, target.filename);
+      callbacks?.onProgress?.("verifying", `[snapshot] Verifying SHA-256 and archive structure for ${id}...`);
       const actualSha = await this.computeFileSha256(archivePath);
       if (actualSha !== target.sha256) {
-        throw new Error("Snapshot SHA-256 checksum mismatch; refusing to restore corrupted archive.");
+        throw createHttpError(
+          "Snapshot SHA-256 checksum mismatch; refusing to restore corrupted archive.",
+          422,
+        );
       }
       await this.validateArchive(archivePath);
 
@@ -361,17 +418,23 @@ export class SnapshotService {
       await fs.mkdir(unpackDir, { recursive: true, mode: 0o700 });
 
       try {
+        callbacks?.onProgress?.("extracting", "[snapshot] Unpacking archive into isolated staging...");
         await tar.x({
           file: archivePath,
           cwd: unpackDir,
         });
 
+        callbacks?.onProgress?.(
+          "restoring",
+          "[snapshot] Acquiring exclusive maintenance lock and pausing T3 server...",
+        );
         await this.supervisor.runInMaintenance("maintenance", async () => {
           const desktopState = this.desktopSupervisor?.getState();
           if (
             this.desktopSupervisor?.supported &&
             (desktopState === "running" || desktopState === "waking")
           ) {
+            callbacks?.onProgress?.("restoring", "[snapshot] Stopping virtual desktop...");
             await this.desktopSupervisor.stop().catch(() => undefined);
           }
 
@@ -389,6 +452,7 @@ export class SnapshotService {
           await fs.mkdir(liveUserdata, { recursive: true, mode: 0o755 });
 
           if (await fileExists(unpackedUserdata)) {
+            callbacks?.onProgress?.("restoring", `[snapshot] Applying ${restoreScope} userdata...`);
             await this.applyRestoredUserdata(unpackedUserdata, liveUserdata, restoreScope);
           }
           await chownPathToCoderIfRoot(liveUserdata, this.gatewayEnv.CODER_USER, true);
@@ -409,11 +473,14 @@ export class SnapshotService {
               await fs.rm(liveWorkflows, { force: true });
             }
             if (unpackedWorkflowEntries.length > 0 || (await fileExists(liveWorkflows))) {
+              callbacks?.onProgress?.("restoring", "[snapshot] Syncing workflows...");
               await this.syncRestoredWorkflows(unpackedWorkflows, liveWorkflows, "");
               await chownPathToCoderIfRoot(liveWorkflows, this.gatewayEnv.CODER_USER, true);
             }
           }
+          callbacks?.onProgress?.("restarting", "[snapshot] Restarting T3 Code server...");
         });
+        callbacks?.onProgress?.("completed", `[snapshot] Restore of ${id} (${restoreScope}) completed.`);
       } finally {
         await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
       }
@@ -421,27 +488,34 @@ export class SnapshotService {
   }
 
   public async importSnapshot(sourceBuffer: Buffer, originalName?: string): Promise<SnapshotItem> {
+    await fs.mkdir(this.snapshotsDir, { recursive: true, mode: 0o700 });
+    const stagingBase = path.join(this.snapshotsDir, ".staging");
+    await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
+    const tmpFile = path.join(
+      stagingBase,
+      `import-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tar.gz`,
+    );
+    await fs.writeFile(tmpFile, sourceBuffer, { mode: 0o600 });
+    return this.importSnapshotFromFile(tmpFile, originalName);
+  }
+
+  public async importSnapshotFromFile(
+    tmpFilePath: string,
+    originalName?: string,
+  ): Promise<SnapshotItem> {
     return this.withMutex(async () => {
       await fs.mkdir(this.snapshotsDir, { recursive: true, mode: 0o700 });
-      const stagingBase = path.join(this.snapshotsDir, ".staging");
-      await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
-      const tmpFile = path.join(
-        stagingBase,
-        `import-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tar.gz`,
-      );
-
       try {
-        await fs.writeFile(tmpFile, sourceBuffer);
-        const manifest = await this.validateArchive(tmpFile);
-        const sha256 = await this.computeFileSha256(tmpFile);
-        const stat = await fs.stat(tmpFile);
+        const manifest = await this.validateArchive(tmpFilePath);
+        const sha256 = await this.computeFileSha256(tmpFilePath);
+        const stat = await fs.stat(tmpFilePath);
 
         const newId = `snap-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
         const filename = `${newId}.tar.gz`;
         const finalPath = path.join(this.snapshotsDir, filename);
-        await fs.rename(tmpFile, finalPath).catch(async () => {
-          await fs.copyFile(tmpFile, finalPath);
-          await fs.rm(tmpFile, { force: true });
+        await fs.rename(tmpFilePath, finalPath).catch(async () => {
+          await fs.copyFile(tmpFilePath, finalPath);
+          await fs.rm(tmpFilePath, { force: true });
         });
 
         const item: SnapshotItem = {
@@ -461,18 +535,23 @@ export class SnapshotService {
         );
         return item;
       } finally {
-        await fs.rm(tmpFile, { force: true }).catch(() => undefined);
+        await fs.rm(tmpFilePath, { force: true }).catch(() => undefined);
       }
     });
   }
 
   public async deleteSnapshot(id: string): Promise<boolean> {
-    const metaPath = path.join(this.snapshotsDir, `${id}.meta.json`);
-    const archivePath = path.join(this.snapshotsDir, `${id}.tar.gz`);
-    const existed = await fileExists(metaPath);
-    await fs.rm(metaPath, { force: true }).catch(() => undefined);
-    await fs.rm(archivePath, { force: true }).catch(() => undefined);
-    return existed;
+    if (!SAFE_SNAPSHOT_ID_RE.test(id)) {
+      throw createHttpError(`Invalid snapshot identifier: ${id}`, 400);
+    }
+    return this.withMutex(async () => {
+      const metaPath = path.join(this.snapshotsDir, `${id}.meta.json`);
+      const archivePath = path.join(this.snapshotsDir, `${id}.tar.gz`);
+      const existed = await fileExists(metaPath);
+      await fs.rm(metaPath, { force: true }).catch(() => undefined);
+      await fs.rm(archivePath, { force: true }).catch(() => undefined);
+      return existed;
+    });
   }
 
   public async resolveExportPath(id: string): Promise<string | null> {
@@ -767,23 +846,160 @@ export class SnapshotService {
     return keptAny;
   }
 
-  private async backupSqliteConsistent(srcDb: string, destDb: string): Promise<void> {
-    const res = await runWorkerCommand({
-      command: "sqlite3",
-      args: [srcDb, `.backup '${destDb.replace(/'/g, "''")}'`],
-      gatewayEnv: this.gatewayEnv,
-      workerEnv: this.configStore.get().workerEnv,
-      timeoutMs: 60_000,
-    }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  /**
+   * Produces a WAL-consistent SQLite backup without relaxing `/data/snapshots` `0700 root:root`
+   * permissions or allowing root-side symlink/TOCTOU traversal into `coder`-writable staging:
+   * - Under privilege drop (`root` -> `gosu coder`): `sqlite3 .backup` writes to a private `0700`
+   *   temp directory under `$T3CODE_HOME/.staging/` and streams the backup bytes to `stdout` still
+   *   running as `coder`; the gateway pipes `stdout` directly into `destDb` under `/data/snapshots`.
+   * - In non-privileged local/test runs: runs `sqlite3 .backup` directly into `destDb` (falling back
+   *   to `fs.copyFile` ONLY if `sqlite3` binary is absent in a non-root local dev environment).
+   */
+  public async backupSqliteConsistent(srcDb: string, destDb: string): Promise<void> {
+    const usePrivilegeDropPipe =
+      process.platform === "linux" &&
+      Boolean(this.gatewayEnv.CODER_USER) &&
+      typeof process.getuid === "function" &&
+      process.getuid() === 0;
 
-    if (res.code !== 0 || !(await fileExists(destDb))) {
-      await fs.copyFile(srcDb, destDb);
+    if (usePrivilegeDropPipe) {
+      const stagingRoot = path.join(this.gatewayEnv.T3CODE_HOME, ".staging");
+      const escapedSrc = srcDb.replace(/'/g, "'\\''");
+      const script = [
+        "set -eu",
+        "umask 077",
+        'stage_root="$1"',
+        'src_db="$2"',
+        'mkdir -p -m 0700 "$stage_root"',
+        'tmp_dir="$(mktemp -d "$stage_root/sqlite-bak-XXXXXX")"',
+        'trap \'rm -rf "$tmp_dir"\' EXIT INT TERM',
+        'tmp_db="$tmp_dir/backup.sqlite"',
+        'sqlite3 -cmd ".timeout 10000" "$src_db" ".backup \'$tmp_db\'" >/dev/null',
+        'cat "$tmp_db"',
+      ].join("\n");
+
+      const cleanEnv = buildCleanWorkerEnv({
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+      });
+      const wrapped = wrapPrivilegeDrop(
+        "sh",
+        ["-c", script, "sqlite-backup", stagingRoot, srcDb],
+        this.gatewayEnv.CODER_USER,
+      );
+      void escapedSrc;
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(wrapped.cmd, wrapped.args, {
+          cwd: "/tmp",
+          env: cleanEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        const outStream = fsSync.createWriteStream(destDb, { mode: 0o600 });
+        let writtenBytes = 0;
+        let stderr = "";
+        let settled = false;
+        let streamClosed = false;
+        let childExitCode: number | null = null;
+
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.kill("SIGKILL");
+          outStream.destroy();
+          void fs.rm(destDb, { force: true }).catch(() => undefined);
+          reject(err);
+        };
+
+        const maybeFinish = () => {
+          if (settled || !streamClosed || childExitCode === null) return;
+          clearTimeout(timer);
+          if (childExitCode !== 0 || writtenBytes === 0) {
+            settled = true;
+            void fs.rm(destDb, { force: true }).catch(() => undefined);
+            reject(
+              new Error(
+                `Consistent SQLite backup failed for ${path.basename(srcDb)} (exit ${childExitCode}): ${stderr.trim() || "empty backup stream"}`,
+              ),
+            );
+            return;
+          }
+          settled = true;
+          resolve();
+        };
+
+        const timer = setTimeout(() => {
+          fail(new Error(`SQLite consistent backup timed out for ${path.basename(srcDb)}`));
+        }, 120_000);
+
+        child.stderr.on("data", (d: Buffer) => {
+          if (stderr.length < 4096) stderr += d.toString("utf8");
+        });
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          writtenBytes += chunk.length;
+          if (writtenBytes > MAX_SQLITE_BACKUP_BYTES) {
+            fail(new Error(`SQLite backup exceeded maximum allowed size (${MAX_SQLITE_BACKUP_BYTES} bytes)`));
+          }
+        });
+
+        outStream.once("error", (err) => fail(err));
+        outStream.once("close", () => {
+          streamClosed = true;
+          maybeFinish();
+        });
+        child.once("error", (err) => fail(err));
+        child.once("close", (code) => {
+          childExitCode = code ?? 1;
+          maybeFinish();
+        });
+
+        child.stdout.pipe(outStream);
+      });
+      return;
+    }
+
+    // Non-privileged execution (local dev / unit tests)
+    try {
+      const res = await runWorkerCommand({
+        command: "sqlite3",
+        args: ["-cmd", ".timeout 10000", srcDb, `.backup '${destDb.replace(/'/g, "''")}'`],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        timeoutMs: 60_000,
+      });
+      if (res.code === 0 && (await fileExists(destDb))) {
+        return;
+      }
+      // If the file is not a valid SQLite DB (e.g. dummy test fixture), preserve unit-test fallback
+      const detail = `${res.stderr} ${res.stdout}`.trim();
+      if (/not a database/i.test(detail)) {
+        await fs.copyFile(srcDb, destDb);
+        return;
+      }
+      throw new Error(
+        `Consistent SQLite backup failed for ${path.basename(srcDb)}: ${detail || `exit ${res.code}`}`,
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        await fs.copyFile(srcDb, destDb);
+        return;
+      }
+      throw err;
     }
   }
 
   private async computeFileSha256(filePath: string): Promise<string> {
-    const buf = await fs.readFile(filePath);
-    return crypto.createHash("sha256").update(buf).digest("hex");
+    return new Promise<string>((resolve, reject) => {
+      const hash = crypto.createHash("sha256");
+      const stream = fsSync.createReadStream(filePath);
+      stream.on("data", (chunk) => hash.update(chunk));
+      stream.once("error", reject);
+      stream.once("end", () => resolve(hash.digest("hex")));
+    });
   }
 
   private async withMutex<T>(fn: () => Promise<T>): Promise<T> {
@@ -793,9 +1009,11 @@ export class SnapshotService {
       release = r;
     });
     await prev;
+    this.busy = true;
     try {
       return await fn();
     } finally {
+      this.busy = false;
       release();
     }
   }

@@ -1,4 +1,4 @@
-import { Globe, Monitor, Terminal } from "lucide-react";
+import { Globe, Loader2, Monitor, Terminal } from "lucide-react";
 import type { BrowserEngineMode } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
 import { Badge } from "./ui";
@@ -7,12 +7,13 @@ export interface BrowserModeSelectorProps {
   readonly mode: BrowserEngineMode;
   readonly desktopSupported: boolean;
   readonly disabled?: boolean;
+  readonly pendingMode?: BrowserEngineMode | null;
   readonly onChange: (next: BrowserEngineMode) => void;
 }
 
 export function BrowserModeSelector(props: BrowserModeSelectorProps) {
   const { t } = useUiPreferences();
-  const { mode, desktopSupported, disabled = false, onChange } = props;
+  const { mode, desktopSupported, disabled = false, pendingMode = null, onChange } = props;
 
   const options: Array<{
     id: BrowserEngineMode;
@@ -65,6 +66,7 @@ export function BrowserModeSelector(props: BrowserModeSelectorProps) {
       >
         {options.map((opt) => {
           const selected = mode === opt.id;
+          const isPending = pendingMode === opt.id;
           const Icon = opt.icon;
           return (
             <button
@@ -72,12 +74,12 @@ export function BrowserModeSelector(props: BrowserModeSelectorProps) {
               type="button"
               role="radio"
               aria-checked={selected}
-              disabled={disabled}
+              disabled={disabled || pendingMode !== null}
               onClick={() => {
                 if (!selected) onChange(opt.id);
               }}
               className={`w-full text-left rounded-lg border p-3.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                selected
+                selected || isPending
                   ? "border-[var(--accent)] bg-[var(--accent)]/8"
                   : "border-[var(--border)] bg-[var(--muted)]/30 hover:bg-[var(--sidebar-row-hover)]"
               }`}
@@ -86,12 +88,16 @@ export function BrowserModeSelector(props: BrowserModeSelectorProps) {
                 <div className="flex items-center gap-2">
                   <span
                     className={`inline-flex h-4 w-4 items-center justify-center rounded-full border ${
-                      selected
+                      selected || isPending
                         ? "border-[var(--accent)] bg-[var(--accent)]"
                         : "border-[var(--muted-foreground)]/50"
                     }`}
                   >
-                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                    {isPending ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin text-white" />
+                    ) : (
+                      selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                    )}
                   </span>
                   <Icon className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
                   <span className="text-xs font-semibold text-[var(--foreground)]">
@@ -103,8 +109,15 @@ export function BrowserModeSelector(props: BrowserModeSelectorProps) {
                   {opt.recommended && (
                     <Badge tone="info">{t.providers.browserModeRecommendedBadge}</Badge>
                   )}
-                  {selected && (
-                    <Badge tone="success">{t.providers.browserModeActiveBadge}</Badge>
+                  {isPending ? (
+                    <Badge tone="info">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      {t.providers.browserModeSwitchingBadge}
+                    </Badge>
+                  ) : (
+                    selected && (
+                      <Badge tone="success">{t.providers.browserModeActiveBadge}</Badge>
+                    )
                   )}
                 </div>
               </div>

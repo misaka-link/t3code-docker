@@ -7,7 +7,7 @@
 专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的开箱即用容器化套件<br>
 1:1 同源 Web Admin 安全网关 · 官方原版零补丁热更新 · T3 Connect 管控 · 按需休眠 VNC 桌面，一条命令启动。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.4-111827?style=flat-square)](package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.5-111827?style=flat-square)](package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -64,8 +64,8 @@
 
 | 变体 | 浮动标签 | 版本锁定标签 | 别名 | 架构 |
 |---|---|---|---|---|
-| 完整桌面版 | `:latest` | `:0.2.4` · `:v0.2.4` | — | `linux/amd64` · `linux/arm64` |
-| 无桌面版 | `:headless` | `:0.2.4-headless` · `:v0.2.4-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| 完整桌面版 | `:latest` | `:0.2.5` · `:v0.2.5` | — | `linux/amd64` · `linux/arm64` |
+| 无桌面版 | `:headless` | `:0.2.5-headless` · `:v0.2.5-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 # 完整桌面版（默认）

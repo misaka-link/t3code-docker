@@ -1,54 +1,76 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Loader2, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import type { VersionsOverview } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
 import { gatewayApi } from "../lib/api";
+import { useGlobalTasks } from "../lib/global-tasks";
 import { Badge, Button, Select, Switch } from "../components/ui";
 
 export function VersionsTab(props: { readonly onVersionChanged: () => Promise<void> }) {
   const { t } = useUiPreferences();
+  const { setVersionSwitchProgress, showToast, confirm } = useGlobalTasks();
+
   const [data, setData] = useState<VersionsOverview | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [channelBusy, setChannelBusy] = useState(false);
+  const [removingVer, setRemovingVer] = useState<string | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState(true);
   const [switchingVer, setSwitchingVer] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const wasSwitchingRef = useRef(false);
+  const targetVerRef = useRef<string | null>(null);
+  const progressRef = useRef<HTMLElement | null>(null);
 
-  const load = async (refresh = false) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await gatewayApi.getVersions(refresh);
-      setData(next);
-      if (next.switching && next.switchProgress) {
-        setSwitchingVer(next.switchProgress.targetVersion);
-      } else if (next.lastOperationError) {
-        setError(next.lastOperationError);
+  const load = useCallback(
+    async (refresh = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const next = await gatewayApi.getVersions(refresh);
+        setData(next);
+        if (next.switching && next.switchProgress) {
+          setSwitchingVer(next.switchProgress.targetVersion);
+          targetVerRef.current = next.switchProgress.targetVersion;
+          setVersionSwitchProgress(next.switchProgress);
+        } else {
+          setVersionSwitchProgress(null);
+          if (next.lastOperationError) {
+            setError(next.lastOperationError);
+          }
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t.common.error);
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [setVersionSwitchProgress, t.common.error],
+  );
 
   useEffect(() => {
     void load(false);
-  }, []);
+  }, [load]);
 
   useEffect(() => {
     const isSwitching = Boolean(data?.switching);
     if (isSwitching) {
       wasSwitchingRef.current = true;
+      if (data?.switchProgress) {
+        setVersionSwitchProgress(data.switchProgress);
+        targetVerRef.current = data.switchProgress.targetVersion;
+      }
     }
     if (!isSwitching) {
-      return;
+      return undefined;
     }
 
     let cancelled = false;
+    let inFlight = false;
     let pollFailures = 0;
 
     const timer = setInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       void (async () => {
         try {
           const latest = await gatewayApi.getVersions(false);
@@ -56,20 +78,43 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
           pollFailures = 0;
           setData(latest);
 
-          if (!latest.switching) {
+          if (latest.switching) {
+            if (latest.switchProgress) {
+              setVersionSwitchProgress(latest.switchProgress);
+              targetVerRef.current = latest.switchProgress.targetVersion;
+            }
+          } else {
             setSwitchingVer(null);
+            setVersionSwitchProgress(null);
             if (latest.lastOperationError) {
               setError(latest.lastOperationError);
+              showToast({ tone: "error", title: latest.lastOperationError });
+              wasSwitchingRef.current = false;
             } else if (wasSwitchingRef.current) {
               wasSwitchingRef.current = false;
+              const finalVer = latest.activeVersion ?? targetVerRef.current ?? "";
+              if (finalVer) {
+                showToast({
+                  tone: "success",
+                  title: t.versions.switchSuccessNotice.replace("{version}", finalVer),
+                });
+              }
               await props.onVersionChanged();
             }
           }
         } catch {
           pollFailures += 1;
           if (pollFailures >= 8 && !cancelled) {
+            cancelled = true;
+            clearInterval(timer);
             setSwitchingVer(null);
+            setVersionSwitchProgress(null);
+            setData((prev) => (prev ? { ...prev, switching: false, switchProgress: null } : prev));
+            setError(t.versions.pollFailedError);
+            showToast({ tone: "error", title: t.versions.pollFailedError });
           }
+        } finally {
+          inFlight = false;
         }
       })();
     }, 1000);
@@ -78,15 +123,33 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
       cancelled = true;
       clearInterval(timer);
     };
-  }, [data?.switching]);
+  }, [
+    data?.switching,
+    props,
+    setVersionSwitchProgress,
+    showToast,
+    t.versions.pollFailedError,
+    t.versions.switchSuccessNotice,
+  ]);
 
   const handleChannelChange = async (channel: "stable" | "nightly") => {
-    await gatewayApi.updateGatewaySettings({ releaseChannel: channel, revokeAllSessions: false });
-    await load(true);
+    setChannelBusy(true);
+    setError(null);
+    try {
+      await gatewayApi.updateGatewaySettings({ releaseChannel: channel, revokeAllSessions: false });
+      await load(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setChannelBusy(false);
+    }
   };
 
   const handleInstallSwitch = async (version: string) => {
     setSwitchingVer(version);
+    targetVerRef.current = version;
     setError(null);
     wasSwitchingRef.current = true;
     try {
@@ -96,31 +159,63 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         async: true,
       });
       setData(next);
-      if (!next.switching) {
+      if (next.switching && next.switchProgress) {
+        setVersionSwitchProgress(next.switchProgress);
+        requestAnimationFrame(() => {
+          progressRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      } else {
         setSwitchingVer(null);
+        setVersionSwitchProgress(null);
         if (next.lastOperationError) {
           setError(next.lastOperationError);
+          showToast({ tone: "error", title: next.lastOperationError });
         } else {
+          showToast({
+            tone: "success",
+            title: t.versions.switchSuccessNotice.replace("{version}", next.activeVersion ?? version),
+          });
           await props.onVersionChanged();
         }
       }
     } catch (err) {
       setSwitchingVer(null);
+      setVersionSwitchProgress(null);
       wasSwitchingRef.current = false;
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
     }
   };
 
   const handleRemove = async (version: string) => {
+    const ok = await confirm({
+      title: t.versions.confirmDeleteTitle,
+      description: t.versions.confirmDeleteDesc.replace("{version}", version),
+      confirmLabel: t.common.delete,
+      tone: "danger",
+    });
+    if (!ok) return;
+
+    setRemovingVer(version);
     setError(null);
     try {
       setData(await gatewayApi.deleteVersion(version));
+      showToast({ tone: "success", title: `${t.common.delete} v${version}` });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.error);
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setRemovingVer(null);
     }
   };
 
-  const isBusy = Boolean(data?.switching) || switchingVer !== null;
+  const isBusy =
+    Boolean(data?.switching) ||
+    switchingVer !== null ||
+    channelBusy ||
+    removingVer !== null;
   const prog = data?.switchProgress ?? null;
 
   return (
@@ -133,8 +228,9 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
 
         <div className="flex items-center gap-2">
           <Select
+            aria-label={t.versions.channelLabel}
             value={data?.channel ?? "stable"}
-            disabled={isBusy}
+            disabled={!data || isBusy}
             onChange={(e) => void handleChannelChange(e.target.value as "stable" | "nightly")}
           >
             <option value="stable">{t.versions.stable}</option>
@@ -147,14 +243,17 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         </div>
       </div>
 
-      {error && !isBusy && (
+      {error && !data?.switching && (
         <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-400 break-words">
           {error}
         </div>
       )}
 
-      {isBusy && (
-        <section className="t3-card p-4 space-y-2.5 border border-blue-500/30 bg-blue-500/5">
+      {(Boolean(data?.switching) || switchingVer !== null) && (
+        <section
+          ref={progressRef}
+          className="t3-card p-4 space-y-2.5 border border-blue-500/30 bg-blue-500/5"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-medium">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400 shrink-0" />
@@ -197,52 +296,79 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
 
       <section className="t3-card p-4 flex items-center justify-between gap-4">
         <span className="text-xs font-medium">{t.versions.autoSnapshotLabel}</span>
-        <Switch checked={autoSnapshot} onChange={setAutoSnapshot} />
+        <Switch
+          ariaLabel={t.versions.autoSnapshotLabel}
+          checked={autoSnapshot}
+          disabled={isBusy}
+          onChange={setAutoSnapshot}
+        />
       </section>
 
       <section className="t3-card p-5 space-y-3">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
           {t.versions.installedSection}
         </h3>
-        {!data || data.installedVersions.length === 0 ? (
+        {loading && !data ? (
+          <div className="py-4 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{t.common.loading}</span>
+          </div>
+        ) : !data || data.installedVersions.length === 0 ? (
           <div className="text-xs text-[var(--muted-foreground)] py-2">{t.versions.noInstalled}</div>
         ) : (
           <div className="divide-y divide-[var(--border)]">
-            {data.installedVersions.map((item) => (
-              <div key={item.version} className="py-2.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs font-mono font-semibold">{item.version}</span>
-                  <span className="text-[11px] text-[var(--muted-foreground)] font-mono">
-                    {item.sizeMb} MB
-                  </span>
-                  {item.active && <Badge tone="success">{t.common.active}</Badge>}
+            {data.installedVersions.map((item) => {
+              const isSwitchingThis =
+                (prog?.targetVersion ?? switchingVer) === item.version &&
+                (Boolean(data?.switching) || switchingVer !== null);
+              const isRemovingThis = removingVer === item.version;
+
+              return (
+                <div key={item.version} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-xs font-mono font-semibold">{item.version}</span>
+                    <span className="text-[11px] text-[var(--muted-foreground)] font-mono">
+                      {item.sizeMb} MB
+                    </span>
+                    {item.active && <Badge tone="success">{t.common.active}</Badge>}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {!item.active && (
+                      <>
+                        <Button
+                          size="sm"
+                          disabled={isBusy}
+                          onClick={() => void handleInstallSwitch(item.version)}
+                        >
+                          {isSwitchingThis ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3 w-3" />
+                          )}
+                          <span>
+                            {isSwitchingThis ? t.versions.switchingBtn : t.versions.switchBtn}
+                          </span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          aria-label={`${t.versions.deleteVersionAria} ${item.version}`}
+                          title={t.versions.deleteVersionAria}
+                          disabled={isBusy}
+                          onClick={() => void handleRemove(item.version)}
+                        >
+                          {isRemovingThis ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3 w-3" />
+                          )}
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {!item.active && (
-                    <>
-                      <Button
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void handleInstallSwitch(item.version)}
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        {(prog?.targetVersion ?? switchingVer) === item.version && isBusy
-                          ? t.versions.switchingBtn
-                          : t.versions.switchBtn}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        disabled={isBusy}
-                        onClick={() => void handleRemove(item.version)}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
-                    </>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -251,47 +377,76 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
           {t.versions.remoteSection}
         </h3>
-        <div className="divide-y divide-[var(--border)]">
-          {(data?.remoteReleases ?? []).map((rel) => (
-            <div key={rel.tagName} className="py-3 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-mono font-semibold">{rel.version}</span>
-                  <Badge tone={rel.channel === "stable" ? "info" : "warning"}>
-                    {rel.channel}
-                  </Badge>
-                  {rel.assetSizeMb != null && (
-                    <span className="text-[11px] font-mono text-[var(--muted-foreground)]">
-                      {rel.assetSizeMb} MB
-                    </span>
-                  )}
-                  {rel.active && <Badge tone="success">{t.common.active}</Badge>}
-                </div>
 
-                {!rel.active && (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    disabled={isBusy}
-                    onClick={() => void handleInstallSwitch(rel.version)}
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    {(prog?.targetVersion ?? switchingVer) === rel.version && isBusy
-                      ? t.versions.switchingBtn
-                      : rel.installed
-                        ? t.versions.switchBtn
-                        : t.versions.installSwitchBtn}
-                  </Button>
-                )}
-              </div>
-              {rel.notesSummary && (
-                <p className="text-[11px] text-[var(--muted-foreground)] line-clamp-3 whitespace-pre-line">
-                  {rel.notesSummary}
-                </p>
-              )}
-            </div>
-          ))}
-        </div>
+        {data?.remoteFetchError && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-300 break-words">
+            {t.versions.remoteFetchFailedPrefix}
+            {data.remoteFetchError}
+          </div>
+        )}
+
+        {loading && !data ? (
+          <div className="py-4 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{t.common.loading}</span>
+          </div>
+        ) : (data?.remoteReleases ?? []).length === 0 ? (
+          <div className="text-xs text-[var(--muted-foreground)] py-2">{t.versions.remoteEmpty}</div>
+        ) : (
+          <div className="divide-y divide-[var(--border)]">
+            {(data?.remoteReleases ?? []).map((rel) => {
+              const isSwitchingThis =
+                (prog?.targetVersion ?? switchingVer) === rel.version &&
+                (Boolean(data?.switching) || switchingVer !== null);
+
+              return (
+                <div key={rel.tagName} className="py-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-mono font-semibold">{rel.version}</span>
+                      <Badge tone={rel.channel === "stable" ? "info" : "warning"}>
+                        {rel.channel}
+                      </Badge>
+                      {rel.assetSizeMb != null && (
+                        <span className="text-[11px] font-mono text-[var(--muted-foreground)]">
+                          {rel.assetSizeMb} MB
+                        </span>
+                      )}
+                      {rel.active && <Badge tone="success">{t.common.active}</Badge>}
+                    </div>
+
+                    {!rel.active && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={isBusy}
+                        onClick={() => void handleInstallSwitch(rel.version)}
+                      >
+                        {isSwitchingThis ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isSwitchingThis
+                            ? t.versions.switchingBtn
+                            : rel.installed
+                              ? t.versions.switchBtn
+                              : t.versions.installSwitchBtn}
+                        </span>
+                      </Button>
+                    )}
+                  </div>
+                  {rel.notesSummary && (
+                    <p className="text-[11px] text-[var(--muted-foreground)] line-clamp-3 whitespace-pre-line">
+                      {rel.notesSummary}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
     </div>
   );

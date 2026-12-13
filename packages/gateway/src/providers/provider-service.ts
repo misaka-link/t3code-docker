@@ -5,6 +5,7 @@ import {
   AGENT_PROVIDER_CATALOG,
   MISE_TOOL_CATALOG,
   resolveEffectiveBrowserMode,
+  type BackgroundTaskSummary,
   type BrowserEngineMode,
   type GatewayEnv,
   type ProvidersOverview,
@@ -12,11 +13,24 @@ import {
 } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
+import { extractRuntimeSecrets, sanitizeLogLine } from "../security/log-sanitizer.js";
+import { chownPathToCoderIfRoot } from "../supervisor/service-protocol.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
+import {
+  OperationTaskManager,
+  createHttpError,
+} from "../tasks/operation-task-manager.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
-import { runWorkerCommand } from "../utils/cli-runner.js";
+import { runWorkerCommand, runWorkerCommandStreaming } from "../utils/cli-runner.js";
 
 const MANAGED_BROWSER_MCP_KEYS = ["t3-desktop-browser", "playwright-headless"] as const;
+
+export function extractMiseToolKey(miseSpec: string): string {
+  return miseSpec
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/@[^@]+$/, "")
+    .trim();
+}
 
 export function supportsNativeT3McpServers(version: string | null): boolean {
   if (version === null) return true;
@@ -49,17 +63,28 @@ const SAFE_ACP_AGENT_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const ACP_TARGET_DIR_RE = /^(?:npm|python|(?:linux|darwin|windows)-[a-zA-Z0-9._-]+)$/;
 
 export class ProviderToolchainService {
-  private busyTask: string | null = null;
   private readonly desktopWakeTokenPath: string;
   private desktopWakeToken = "";
+  private readonly taskManager: OperationTaskManager;
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
     private readonly configStore: ConfigStore,
     private readonly supervisor: T3ProcessSupervisor,
     private readonly desktopSupervisor?: DesktopSupervisor,
+    taskManager?: OperationTaskManager,
   ) {
     this.desktopWakeTokenPath = path.join(gatewayEnv.T3CODE_HOME, ".desktop-mcp-token");
+    this.taskManager =
+      taskManager ??
+      new OperationTaskManager({
+        getRuntimeSecrets: () => extractRuntimeSecrets(this.configStore.get()),
+        mirrorSystemLog: (line) => this.supervisor.logs.push("system", line),
+      });
+  }
+
+  public getTaskManager(): OperationTaskManager {
+    return this.taskManager;
   }
 
   public async init(): Promise<void> {
@@ -91,18 +116,53 @@ export class ProviderToolchainService {
         this.gatewayEnv.T3_PREINSTALL === "all"
           ? AGENT_PROVIDER_CATALOG
           : AGENT_PROVIDER_CATALOG.filter((a) => a.defaultPreinstall);
+
+      let allSucceeded = true;
       for (const item of targets) {
         if (!item.npmPackage) continue;
-        await this.mutatePackage({ kind: "agent", id: item.id, action: "install" }).catch(
-          () => undefined,
-        );
+        const already = await this.probeAgentVersion(item).catch(() => null);
+        if (already) continue;
+
+        let installed = false;
+        // If a user manually starts a package install, back off and wait instead of skipping
+        for (let waitAttempt = 0; waitAttempt < 120; waitAttempt += 1) {
+          try {
+            const { promise } = this.startPackageMutation({
+              kind: "agent",
+              id: item.id,
+              action: "install",
+              source: "preinstall",
+            });
+            await promise;
+            installed = true;
+            break;
+          } catch (err) {
+            const status =
+              err && typeof err === "object" && "statusCode" in err
+                ? (err as { statusCode?: unknown }).statusCode
+                : undefined;
+            if (status === 409) {
+              await new Promise((r) => setTimeout(r, 3_000));
+              continue;
+            }
+            installed = false;
+            break;
+          }
+        }
+        if (!installed) {
+          allSucceeded = false;
+        }
       }
-      await writeFileAtomic(stampPath, `${new Date().toISOString()}\n`).catch(() => undefined);
+
+      if (allSucceeded) {
+        await writeFileAtomic(stampPath, `${new Date().toISOString()}\n`).catch(() => undefined);
+      }
     })();
   }
 
   public async getOverview(): Promise<ProvidersOverview> {
     const cfg = this.configStore.get();
+    const miseGlobalVersions = await this.probeMiseGlobalVersions().catch(() => new Map<string, string>());
 
     const agents = await Promise.all(
       AGENT_PROVIDER_CATALOG.map(async (item) => {
@@ -122,10 +182,19 @@ export class ProviderToolchainService {
 
     const toolchains = await Promise.all(
       MISE_TOOL_CATALOG.map(async (tool) => {
-        const version = await this.probeBinaryVersion(
-          tool.binary,
+        const argCandidates: Array<readonly string[]> = [
           tool.versionArgs ?? ["--version"],
-        );
+          ...(tool.fallbackVersionArgs ?? []),
+        ];
+        let version: string | null = null;
+        for (const args of argCandidates) {
+          version = await this.probeBinaryVersion(tool.binary, args);
+          if (version) break;
+        }
+        if (!version) {
+          const toolKey = extractMiseToolKey(tool.miseSpec);
+          version = miseGlobalVersions.get(toolKey) ?? miseGlobalVersions.get(tool.id) ?? null;
+        }
         return {
           id: tool.id,
           name: tool.name,
@@ -142,6 +211,9 @@ export class ProviderToolchainService {
       this.gatewayEnv.T3GW_VARIANT === "full",
     );
 
+    const activeTask = this.taskManager.getActiveTask("packages");
+    const lastTask = this.taskManager.getLatestTask("packages");
+
     return {
       agents,
       toolchains,
@@ -149,8 +221,185 @@ export class ProviderToolchainService {
       browserMode: effectiveMode,
       desktopBrowserMcpEnabled: effectiveMode === "desktop",
       headlessPlaywrightMcpEnabled: effectiveMode === "headless",
-      busyTask: this.busyTask,
+      busyTask: activeTask?.action ?? null,
+      activeTask,
+      lastTask,
     };
+  }
+
+  public startPackageMutation(input: {
+    readonly kind: "agent" | "toolchain";
+    readonly id: string;
+    readonly action: "install" | "upgrade" | "uninstall";
+    readonly source?: "manual" | "preinstall";
+  }): { readonly task: BackgroundTaskSummary; readonly promise: Promise<ProvidersOverview> } {
+    let displayName = input.id;
+    let agentItem: (typeof AGENT_PROVIDER_CATALOG)[number] | undefined;
+    let miseTool: (typeof MISE_TOOL_CATALOG)[number] | undefined;
+
+    if (input.kind === "agent") {
+      agentItem = AGENT_PROVIDER_CATALOG.find((a) => a.id === input.id);
+      if (!agentItem?.npmPackage) {
+        throw createHttpError(`Unsupported or non-npm agent package: ${input.id}`, 400);
+      }
+      displayName = agentItem.name;
+    } else {
+      miseTool = MISE_TOOL_CATALOG.find((t) => t.id === input.id);
+      if (!miseTool) {
+        throw createHttpError(`Unsupported mise toolchain: ${input.id}`, 400);
+      }
+      displayName = miseTool.name;
+    }
+
+    const label = `${input.action}:${input.kind}:${input.id}`;
+    const actionPrefix =
+      input.source === "preinstall"
+        ? "Preinstall"
+        : input.action === "install"
+          ? "Install"
+          : input.action === "upgrade"
+            ? "Upgrade"
+            : "Uninstall";
+
+    return this.taskManager.startTask<ProvidersOverview>({
+      domain: "packages",
+      action: label,
+      title: `${actionPrefix} ${displayName}`,
+      target: {
+        kind: input.kind,
+        id: input.id,
+        action: input.action,
+        name: displayName,
+      },
+      initialPhase: input.action === "uninstall" ? "removing" : "installing",
+      cancellable: false,
+      run: async (ctx) => {
+        const isolatedCwd = await this.resolveIsolatedWorkerCwd();
+        const secrets = () => extractRuntimeSecrets(this.configStore.get());
+
+        if (input.kind === "agent" && agentItem?.npmPackage) {
+          const prefix = path.join(this.gatewayEnv.T3GW_PROVIDERS_DIR, "npm-global");
+          await fs.mkdir(prefix, { recursive: true, mode: 0o755 });
+          await chownPathToCoderIfRoot(prefix, this.gatewayEnv.CODER_USER, false).catch(
+            () => undefined,
+          );
+
+          const npmArgs =
+            input.action === "uninstall"
+              ? ["uninstall", "-g", "--prefix", prefix, "--loglevel=info", agentItem.npmPackage]
+              : [
+                  "install",
+                  "-g",
+                  "--prefix",
+                  prefix,
+                  "--loglevel=info",
+                  "--no-audit",
+                  "--no-fund",
+                  `${agentItem.npmPackage}@latest`,
+                ];
+
+          ctx.log("system", `$ npm ${npmArgs.join(" ")}`);
+          const res = await runWorkerCommandStreaming({
+            command: "npm",
+            args: npmArgs,
+            gatewayEnv: this.gatewayEnv,
+            workerEnv: this.configStore.get().workerEnv,
+            cwd: isolatedCwd,
+            extraEnv: {
+              NO_COLOR: "1",
+              TERM: "dumb",
+              NPM_CONFIG_PROGRESS: "false",
+              CI: "1",
+            },
+            timeoutMs: 5 * 60_000,
+            signal: ctx.signal,
+            onLine: (stream, line) => ctx.log(stream, line),
+          });
+          if (res.code !== 0) {
+            const rawDetail = (res.stderr || res.stdout).trim();
+            const safeDetail = sanitizeLogLine(rawDetail, secrets(), 1500);
+            throw new Error(
+              `npm ${input.action} failed (exit ${res.code})${safeDetail ? `: ${safeDetail}` : ""}`,
+            );
+          }
+        } else if (miseTool) {
+          const toolKey = extractMiseToolKey(miseTool.miseSpec);
+          const miseEnv: Record<string, string> = {
+            MISE_YES: "1",
+            NO_COLOR: "1",
+            TERM: "dumb",
+            MISE_LOG_LEVEL: "info",
+            MISE_IGNORED_CONFIG_PATHS: this.gatewayEnv.T3_WORKSPACE,
+          };
+
+          const runMise = async (args: readonly string[], timeoutMs: number) => {
+            ctx.log("system", `$ mise ${args.join(" ")}`);
+            return runWorkerCommandStreaming({
+              command: "mise",
+              args,
+              gatewayEnv: this.gatewayEnv,
+              workerEnv: this.configStore.get().workerEnv,
+              cwd: isolatedCwd,
+              extraEnv: miseEnv,
+              timeoutMs,
+              signal: ctx.signal,
+              onLine: (stream, line) => ctx.log(stream, line),
+            });
+          };
+
+          if (input.action === "uninstall") {
+            const res = await runMise(["--yes", "unuse", "--global", toolKey], 3 * 60_000);
+            if (res.code !== 0) {
+              const safeDetail = sanitizeLogLine((res.stderr || res.stdout).trim(), secrets(), 1500);
+              throw new Error(
+                `mise uninstall failed (exit ${res.code})${safeDetail ? `: ${safeDetail}` : ""}`,
+              );
+            }
+          } else if (input.action === "upgrade") {
+            let res = await runMise(["--yes", "upgrade", toolKey], 10 * 60_000);
+            if (res.code !== 0) {
+              ctx.log(
+                "system",
+                `[mise] upgrade exited with code ${res.code}; retrying with global use ${miseTool.miseSpec}...`,
+              );
+              res = await runMise(["--yes", "use", "--global", miseTool.miseSpec], 10 * 60_000);
+            }
+            if (res.code !== 0) {
+              const safeDetail = sanitizeLogLine((res.stderr || res.stdout).trim(), secrets(), 1500);
+              throw new Error(
+                `mise upgrade failed (exit ${res.code})${safeDetail ? `: ${safeDetail}` : ""}`,
+              );
+            }
+          } else {
+            const res = await runMise(["--yes", "use", "--global", miseTool.miseSpec], 10 * 60_000);
+            if (res.code !== 0) {
+              const safeDetail = sanitizeLogLine((res.stderr || res.stdout).trim(), secrets(), 1500);
+              throw new Error(
+                `mise install failed (exit ${res.code})${safeDetail ? `: ${safeDetail}` : ""}`,
+              );
+            }
+          }
+
+          ctx.setProgress({ phase: "reshimming" });
+          await runMise(["reshim"], 30_000).catch(() => undefined);
+        }
+
+        const desktopCfg = this.configStore.get().desktop;
+        const supState = this.supervisor.getState();
+        if (
+          desktopCfg.browserMode !== "native" &&
+          supState !== "maintenance" &&
+          supState !== "updating"
+        ) {
+          ctx.setProgress({ phase: "syncing" });
+          await this.resyncBrowserMcpForActiveVersion().catch(() => undefined);
+        }
+
+        ctx.setProgress({ phase: "verifying" });
+        ctx.log("system", `[providers] Verifying ${displayName} status...`);
+        return await this.getOverview();
+      },
+    });
   }
 
   public async mutatePackage(input: {
@@ -158,73 +407,22 @@ export class ProviderToolchainService {
     readonly id: string;
     readonly action: "install" | "upgrade" | "uninstall";
   }): Promise<ProvidersOverview> {
-    if (this.busyTask) {
-      throw new Error(`Another package task is currently running: ${this.busyTask}`);
-    }
-
-    const label = `${input.action}:${input.kind}:${input.id}`;
-    this.busyTask = label;
-    try {
-      if (input.kind === "agent") {
-        const item = AGENT_PROVIDER_CATALOG.find((a) => a.id === input.id);
-        if (!item?.npmPackage) {
-          throw new Error(`Unsupported or non-npm agent package: ${input.id}`);
-        }
-        const prefix = path.join(this.gatewayEnv.T3GW_PROVIDERS_DIR, "npm-global");
-        await fs.mkdir(prefix, { recursive: true });
-        const npmArgs =
-          input.action === "uninstall"
-            ? ["uninstall", "-g", "--prefix", prefix, item.npmPackage]
-            : ["install", "-g", "--prefix", prefix, `${item.npmPackage}@latest`];
-
-        const res = await runWorkerCommand({
-          command: "npm",
-          args: npmArgs,
-          gatewayEnv: this.gatewayEnv,
-          workerEnv: this.configStore.get().workerEnv,
-          timeoutMs: 5 * 60_000,
-        });
-        if (res.code !== 0) {
-          throw new Error(`npm ${input.action} failed: ${res.stderr || res.stdout}`);
-        }
-      } else {
-        const tool = MISE_TOOL_CATALOG.find((t) => t.id === input.id);
-        if (!tool) {
-          throw new Error(`Unsupported mise toolchain: ${input.id}`);
-        }
-        const miseArgs =
-          input.action === "uninstall"
-            ? ["unuse", "--global", "--yes", tool.miseSpec]
-            : ["use", "--global", "--yes", tool.miseSpec];
-
-        const res = await runWorkerCommand({
-          command: "mise",
-          args: miseArgs,
-          gatewayEnv: this.gatewayEnv,
-          workerEnv: this.configStore.get().workerEnv,
-          timeoutMs: 10 * 60_000,
-        });
-        if (res.code !== 0) {
-          throw new Error(`mise ${input.action} failed: ${res.stderr || res.stdout}`);
-        }
-      }
-
-      const desktopCfg = this.configStore.get().desktop;
-      if (desktopCfg.browserMode !== "native") {
-        await this.resyncBrowserMcpForActiveVersion().catch(() => undefined);
-      }
-
-      return await this.getOverview();
-    } finally {
-      this.busyTask = null;
-    }
+    const { promise } = this.startPackageMutation({ ...input, source: "manual" });
+    await promise;
+    // Re-read after taskManager clears activeByDomain so busyTask is guaranteed null
+    return this.getOverview();
   }
 
   public async updateWorkerEnv(
-    workerEnv: WorkerEnvConfig,
+    patch: Partial<WorkerEnvConfig>,
     restartServer: boolean,
   ): Promise<ProvidersOverview> {
     const prevEnv = this.configStore.get().workerEnv;
+    const workerEnv: WorkerEnvConfig = {
+      ...prevEnv,
+      ...patch,
+      ...(patch.customVars !== undefined ? { customVars: patch.customVars } : {}),
+    };
     const telemetryChanged =
       prevEnv.disableT3Telemetry !== workerEnv.disableT3Telemetry ||
       prevEnv.disableAntigravityTelemetry !== workerEnv.disableAntigravityTelemetry;
@@ -1138,21 +1336,78 @@ export class ProviderToolchainService {
     return null;
   }
 
+  private async resolveIsolatedWorkerCwd(): Promise<string> {
+    try {
+      await fs.mkdir(this.gatewayEnv.T3GW_PROVIDERS_DIR, { recursive: true, mode: 0o755 });
+      await chownPathToCoderIfRoot(
+        this.gatewayEnv.T3GW_PROVIDERS_DIR,
+        this.gatewayEnv.CODER_USER,
+        false,
+      ).catch(() => undefined);
+      return this.gatewayEnv.T3GW_PROVIDERS_DIR;
+    } catch {
+      return "/tmp";
+    }
+  }
+
+  private async probeMiseGlobalVersions(): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    try {
+      const cwd = await this.resolveIsolatedWorkerCwd();
+      const res = await runWorkerCommand({
+        command: "mise",
+        args: ["ls", "--global", "--json"],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        cwd,
+        extraEnv: {
+          NO_COLOR: "1",
+          MISE_IGNORED_CONFIG_PATHS: this.gatewayEnv.T3_WORKSPACE,
+        },
+        timeoutMs: 4_000,
+      });
+      if (res.code !== 0 || !res.stdout.trim()) return result;
+      const parsed = JSON.parse(res.stdout) as Record<
+        string,
+        Array<{ version?: string; installed?: boolean; active?: boolean }>
+      >;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
+      for (const [toolKey, entries] of Object.entries(parsed)) {
+        if (!Array.isArray(entries)) continue;
+        const active =
+          entries.find((e) => e.active && e.installed !== false && typeof e.version === "string") ??
+          entries.find((e) => e.installed !== false && typeof e.version === "string");
+        if (active?.version) {
+          result.set(toolKey, active.version);
+        }
+      }
+    } catch {
+      // mise may not be installed in unit test environments
+    }
+    return result;
+  }
+
   private async probeBinaryVersion(
     binary: string,
     versionArgs: readonly string[] = ["--version"],
   ): Promise<string | null> {
     try {
+      const cwd = await this.resolveIsolatedWorkerCwd();
       const res = await runWorkerCommand({
         command: binary,
         args: versionArgs,
         gatewayEnv: this.gatewayEnv,
         workerEnv: this.configStore.get().workerEnv,
+        cwd,
+        extraEnv: {
+          NO_COLOR: "1",
+          MISE_IGNORED_CONFIG_PATHS: this.gatewayEnv.T3_WORKSPACE,
+        },
         timeoutMs: 4_000,
       });
       if (res.code !== 0) return null;
       const line = (res.stdout || res.stderr).trim().split(/\r?\n/)[0]?.trim() ?? "";
-      const semver = /(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?)/.exec(line);
+      const semver = /(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9.]+)?)/.exec(line);
       return semver?.[1] ?? (line.slice(0, 32) || "installed");
     } catch {
       return null;

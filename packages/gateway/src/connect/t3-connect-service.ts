@@ -15,6 +15,7 @@ import {
 } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
+import { extractRuntimeSecrets, sanitizeLogLine } from "../security/log-sanitizer.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import {
   parseJsonFromCliStdout,
@@ -335,13 +336,22 @@ export class T3ConnectService {
           }).catch(() => undefined);
         }
         if (before.desired || before.linked) {
-          await runWorkerCommand({
+          const unlinkRes = await runWorkerCommand({
             command: bin,
             args: ["connect", "unlink", "--base-dir", this.gatewayEnv.T3CODE_HOME],
             gatewayEnv: this.gatewayEnv,
             workerEnv: this.configStore.get().workerEnv,
             timeoutMs: 15_000,
           });
+          if (unlinkRes.code !== 0) {
+            throw new Error(
+              extractCliErrorDetail(
+                unlinkRes.stdout,
+                unlinkRes.stderr,
+                `Failed to unlink T3 Connect (exit ${unlinkRes.code}).`,
+              ),
+            );
+          }
           if (
             restartImmediately &&
             before.linked &&
@@ -491,7 +501,7 @@ export class T3ConnectService {
     upstreamCookieHeader?: string,
   ): Promise<ConnectStatus> {
     const bin = await resolveT3Binary(this.gatewayEnv);
-    await runWorkerCommand({
+    const res = await runWorkerCommand({
       command: bin,
       args: [
         "auth",
@@ -505,6 +515,15 @@ export class T3ConnectService {
       workerEnv: this.configStore.get().workerEnv,
       timeoutMs: 15_000,
     });
+    if (res.code !== 0) {
+      throw createBadRequestError(
+        extractCliErrorDetail(
+          res.stdout,
+          res.stderr,
+          `Failed to ${action} device ${code} (exit ${res.code}).`,
+        ),
+      );
+    }
     return this.getStatus(upstreamCookieHeader);
   }
 
@@ -650,13 +669,22 @@ export class T3ConnectService {
           timeoutMs: 10_000,
         }).catch(() => undefined);
       }
-      await runWorkerCommand({
+      const logoutRes = await runWorkerCommand({
         command: bin,
         args: ["connect", "logout", "--base-dir", this.gatewayEnv.T3CODE_HOME],
         gatewayEnv: this.gatewayEnv,
         workerEnv: this.configStore.get().workerEnv,
         timeoutMs: 15_000,
       });
+      if (logoutRes.code !== 0) {
+        throw new Error(
+          extractCliErrorDetail(
+            logoutRes.stdout,
+            logoutRes.stderr,
+            `Failed to sign out of T3 Connect (exit ${logoutRes.code}).`,
+          ),
+        );
+      }
       if (this.supervisor.getState() === "healthy" && !this.supervisor.isRemoteUpdateInFlight()) {
         await this.supervisor.restart();
       }
@@ -683,9 +711,18 @@ export class T3ConnectService {
       child.stdin?.write("y\ny\n");
       child.stdin?.end();
 
+      let stdout = "";
       let stderr = "";
+      child.stdout?.on("data", (d: Buffer) => {
+        // Always drain stdout to prevent 64 KiB pipe backpressure deadlock
+        const chunk = d.toString("utf8");
+        if (stdout.length < 16_384) {
+          stdout = (stdout + chunk).slice(-16_384);
+        }
+      });
       child.stderr?.on("data", (d: Buffer) => {
-        if (stderr.length < 4096) stderr += d.toString("utf8");
+        const chunk = d.toString("utf8");
+        stderr = (stderr + chunk).slice(-8192);
       });
 
       const timer = setTimeout(() => {
@@ -700,7 +737,15 @@ export class T3ConnectService {
       child.once("close", (code) => {
         clearTimeout(timer);
         if (code === 0) resolve();
-        else reject(new Error(stripAnsi(stderr).trim() || `t3 connect exited with code ${code ?? 1}`));
+        else {
+          const secrets = extractRuntimeSecrets(this.configStore.get());
+          const detail = sanitizeLogLine(
+            stripAnsi(stderr || stdout).trim() || `t3 connect exited with code ${code ?? 1}`,
+            secrets,
+            1024,
+          );
+          reject(new Error(detail));
+        }
       });
     });
   }
@@ -730,11 +775,20 @@ export class T3ConnectService {
     });
     this.authProc = proc;
 
+    const maxAuthTimer = setTimeout(() => {
+      if (this.authProc === proc) {
+        this.authError = "Device authorization timed out after 15 minutes.";
+        proc.kill("SIGTERM");
+        this.authProc = null;
+      }
+    }, 15 * 60_000);
+    maxAuthTimer.unref?.();
+
     let answeredRelayPrompt = false;
     const onChunk = (chunk: Buffer) => {
       if (this.authProc !== proc) return;
       const str = chunk.toString("utf8");
-      this.authBuffer += str;
+      this.authBuffer = (this.authBuffer + str).slice(-65_536);
       // Auto-accept T3's first-run cloudflared relay client installation prompt (`(y/N)`)
       if (!answeredRelayPrompt && /\(y\/N\)/i.test(stripAnsi(this.authBuffer))) {
         answeredRelayPrompt = true;
@@ -748,7 +802,16 @@ export class T3ConnectService {
     proc.stdout?.on("data", onChunk);
     proc.stderr?.on("data", onChunk);
 
+    proc.on("error", (err) => {
+      clearTimeout(maxAuthTimer);
+      if (this.authProc !== proc) return;
+      this.authProc = null;
+      const secrets = extractRuntimeSecrets(this.configStore.get());
+      this.authError = sanitizeLogLine(err.message, secrets, 512);
+    });
+
     proc.on("close", (code) => {
+      clearTimeout(maxAuthTimer);
       // Ignore asynchronous close events from explicitly cancelled or superseded processes
       if (this.authProc !== proc) {
         return;
@@ -766,7 +829,12 @@ export class T3ConnectService {
           void this.supervisor.restart().catch(() => undefined);
         }
       } else {
-        const cleanTail = stripAnsi(this.authBuffer).trim().split(/\r?\n/).slice(-3).join(" ");
+        const secrets = extractRuntimeSecrets(this.configStore.get());
+        const cleanTail = sanitizeLogLine(
+          stripAnsi(this.authBuffer).trim().split(/\r?\n/).slice(-3).join(" "),
+          secrets,
+          512,
+        );
         this.authError = cleanTail || `Authorization exited with code ${code ?? 1}`;
       }
     });

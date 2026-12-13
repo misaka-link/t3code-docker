@@ -1,6 +1,11 @@
+import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { pipeline } from "node:stream/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  BackgroundTaskDomainEnum,
   ClientSyncPushRequestSchema,
   ConnectDeviceActionSchema,
   ConnectHostEnrollRequestSchema,
@@ -19,8 +24,9 @@ import {
   SupervisorActionRequestSchema,
   UpdateBrowserModeRequestSchema,
   UpdateGatewaySettingsRequestSchema,
-  WorkerEnvConfigSchema,
+  UpdateWorkerEnvRequestSchema,
   resolveEffectiveBrowserMode,
+  type BackgroundTaskDomain,
   type GatewayEnv,
 } from "@t3-docker/shared";
 import type { T3AuthBridge } from "../auth-bridge/t3-auth-bridge.js";
@@ -39,7 +45,9 @@ import {
 import type { SnapshotService } from "../snapshots/snapshot-service.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { ClientSyncService } from "../sync/client-sync-service.js";
+import type { OperationTaskManager } from "../tasks/operation-task-manager.js";
 import type { VersionHubService } from "../versions/version-hub.js";
+import { SseConnectionTracker, openSseStream, parseLastEventId } from "./sse-stream.js";
 
 export interface GatewayServices {
   readonly gatewayEnv: GatewayEnv;
@@ -53,6 +61,8 @@ export interface GatewayServices {
   readonly providerService: ProviderToolchainService;
   readonly snapshotService: SnapshotService;
   readonly clientSyncService?: ClientSyncService;
+  readonly taskManager?: OperationTaskManager;
+  readonly sseTracker?: SseConnectionTracker;
 }
 
 function resolvePublicOrigin(req: FastifyRequest, services: GatewayServices): string {
@@ -60,20 +70,29 @@ function resolvePublicOrigin(req: FastifyRequest, services: GatewayServices): st
   if (cfg.publicUrl) {
     return cfg.publicUrl.replace(/\/$/, "");
   }
+  const rawProto = req.headers["x-forwarded-proto"];
+  const protoHeader = Array.isArray(rawProto) ? rawProto[0] : rawProto;
   const proto =
-    cfg.trustProxy && typeof req.headers["x-forwarded-proto"] === "string"
-      ? req.headers["x-forwarded-proto"].split(",")[0]!.trim()
+    cfg.trustProxy && typeof protoHeader === "string"
+      ? protoHeader.split(",")[0]!.trim().toLowerCase()
       : "http";
   const host = req.headers.host ?? `localhost:${services.gatewayEnv.PROXY_PORT}`;
-  return `${proto}://${host}`;
+  return `${proto === "https" ? "https" : "http"}://${host}`;
 }
 
-function isSecureRequest(req: FastifyRequest, trustProxy: boolean): boolean {
-  if (trustProxy && req.headers["x-forwarded-proto"] === "https") return true;
+export function isSecureRequest(req: FastifyRequest, trustProxy: boolean): boolean {
+  if (trustProxy) {
+    const raw = req.headers["x-forwarded-proto"];
+    const first = (Array.isArray(raw) ? raw[0] : raw)?.split(",")[0]?.trim().toLowerCase();
+    if (first === "https" || first === "wss") return true;
+  }
   return req.protocol === "https";
 }
 
-export function registerGatewayApiRoutes(app: FastifyInstance, services: GatewayServices): void {
+export function registerGatewayApiRoutes(
+  app: FastifyInstance,
+  services: GatewayServices,
+): { readonly sseTracker: SseConnectionTracker; readonly taskManager: OperationTaskManager } {
   const {
     gatewayEnv,
     configStore,
@@ -89,6 +108,20 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
   const clientSyncService =
     services.clientSyncService ??
     new ClientSyncService(gatewayEnv, configStore, supervisor, desktopSupervisor);
+  const taskManager = services.taskManager ?? providerService.getTaskManager();
+  const sseTracker = services.sseTracker ?? new SseConnectionTracker();
+
+  // Wire cross-module maintenance lock coordination
+  snapshotService.setExternalBusyCheck(() => versionHub.isSwitching());
+  supervisor.setMaintenanceHooks({
+    beforeMaintenanceStopDesktop: async () => {
+      const desktopState = desktopSupervisor.getState();
+      if (desktopSupervisor.supported && (desktopState === "running" || desktopState === "waking")) {
+        await desktopSupervisor.stop();
+      }
+    },
+    isExternalBusy: () => versionHub.isSwitching() || snapshotService.isBusy(),
+  });
 
   const requireAdmin = async (
     req: FastifyRequest,
@@ -294,7 +327,7 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
 
   app.post(`${GATEWAY_API_PREFIX}/supervisor/action`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
-    const { action } = SupervisorActionRequestSchema.parse(req.body);
+    const { action, async: runAsync } = SupervisorActionRequestSchema.parse(req.body);
     if (action === "start") {
       await supervisor.start();
     } else if (action === "stop") {
@@ -302,43 +335,162 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     } else if (action === "restart") {
       await supervisor.restart();
     } else if (action === "doctor") {
-      const doctorRes = await supervisor.runDoctorFix();
-      return { ok: doctorRes.ok, output: doctorRes.output, status: await supervisor.getStatus() };
-    } else if (action === "warm-headless-browser") {
-      supervisor.logs.push("system", "[supervisor] Triggering T3 headless browser check...");
+      const { task, promise } = taskManager.startTask({
+        domain: "doctor",
+        action: "doctor:fix",
+        title: "Database Doctor (--fix)",
+        target: { kind: "supervisor", id: "doctor", action: "doctor" },
+        initialPhase: "running",
+        cancellable: false,
+        guard: () => supervisor.assertReadyForMaintenance(),
+        run: async (ctx) => {
+          const doctorRes = await supervisor.runDoctorFix({
+            onLine: (stream, line) => ctx.log(stream, line),
+            signal: ctx.signal,
+          });
+          if (!doctorRes.ok) {
+            throw new Error(doctorRes.output || "t3 doctor --fix exited with a non-zero status.");
+          }
+          return doctorRes;
+        },
+      });
+      if (runAsync) {
+        return reply.code(202).send({
+          ok: true,
+          accepted: true,
+          task,
+          status: await supervisor.getStatus(),
+        });
+      }
+      try {
+        const doctorRes = await promise;
+        return { ok: doctorRes.ok, output: doctorRes.output, status: await supervisor.getStatus() };
+      } catch (err) {
+        const output = err instanceof Error ? err.message : String(err);
+        return { ok: false, output, status: await supervisor.getStatus() };
+      }
     }
     return { ok: true, status: await supervisor.getStatus() };
   });
 
   app.get(`${GATEWAY_API_PREFIX}/supervisor/logs`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
-    const query = req.query as { stream?: string };
+    const query = req.query as { stream?: string; sinceId?: string };
+    const afterId = parseLastEventId(req);
     if (query.stream !== "1") {
-      return { entries: supervisor.logs.snapshot(300) };
+      return {
+        entries:
+          afterId > 0 ? supervisor.logs.snapshotSince(afterId, 300) : supervisor.logs.snapshot(300),
+      };
     }
 
-    reply.raw.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
+    const stream = openSseStream({
+      req,
+      reply,
+      tracker: sseTracker,
+      authService,
+      ...(configStore.get().publicUrl ? { publicUrl: configStore.get().publicUrl } : {}),
     });
+    if (!stream) return;
 
-    for (const entry of supervisor.logs.snapshot(150)) {
-      reply.raw.write(`data: ${JSON.stringify(entry)}\n\n`);
+    const initialEntries =
+      afterId > 0 ? supervisor.logs.snapshotSince(afterId, 300) : supervisor.logs.snapshot(150);
+    for (const entry of initialEntries) {
+      if (!stream.send({ id: entry.id, data: entry })) return;
     }
 
     const unsubscribe = supervisor.logs.subscribe((entry) => {
-      reply.raw.write(`data: ${JSON.stringify(entry)}\n\n`);
+      stream.send({ id: entry.id, data: entry });
     });
-    const heartbeat = setInterval(() => {
-      reply.raw.write(": ping\n\n");
-    }, 15_000);
+    stream.onClose(unsubscribe);
+    return;
+  });
 
-    req.raw.on("close", () => {
-      clearInterval(heartbeat);
-      unsubscribe();
+  // Unified background task inspection & live SSE streaming
+  app.get(`${GATEWAY_API_PREFIX}/tasks`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const query = req.query as { domain?: string; limit?: string };
+    let domain: BackgroundTaskDomain | undefined;
+    if (query.domain) {
+      domain = BackgroundTaskDomainEnum.parse(query.domain);
+    }
+    const rawLimit = query.limit ? Number.parseInt(query.limit, 10) : 20;
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, rawLimit)) : 20;
+    return { tasks: taskManager.listTasks(domain, limit) };
+  });
+
+  app.get(`${GATEWAY_API_PREFIX}/tasks/:id`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const { id } = req.params as { id: string };
+    const query = req.query as { sinceId?: string; tail?: string };
+    const task = taskManager.getTask(id);
+    if (!task) {
+      return reply.code(404).send({ ok: false, code: "TASK_NOT_FOUND", error: `Task not found: ${id}` });
+    }
+    const sinceId = query.sinceId ? Math.max(0, Number.parseInt(query.sinceId, 10) || 0) : 0;
+    const rawTail = query.tail ? Number.parseInt(query.tail, 10) : 250;
+    const tail = Number.isFinite(rawTail) ? Math.min(1000, Math.max(1, rawTail)) : 250;
+    const logs = taskManager.getTaskLogs(id, sinceId, tail) ?? [];
+    return { task, logs };
+  });
+
+  app.get(`${GATEWAY_API_PREFIX}/tasks/:id/stream`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const { id } = req.params as { id: string };
+    const task = taskManager.getTask(id);
+    if (!task) {
+      return reply.code(404).send({ ok: false, code: "TASK_NOT_FOUND", error: `Task not found: ${id}` });
+    }
+
+    const stream = openSseStream({
+      req,
+      reply,
+      tracker: sseTracker,
+      authService,
+      ...(configStore.get().publicUrl ? { publicUrl: configStore.get().publicUrl } : {}),
     });
-    return reply;
+    if (!stream) return;
+
+    const afterId = parseLastEventId(req);
+    const replayLogs = taskManager.getTaskLogs(id, afterId, 500) ?? [];
+    let lastSentLogId = afterId;
+    for (const entry of replayLogs) {
+      if (!stream.send({ id: entry.id, event: "log", data: entry })) return;
+      lastSentLogId = Math.max(lastSentLogId, entry.id);
+    }
+
+    const latestNow = taskManager.getTask(id) ?? task;
+    if (!stream.send({ event: "status", data: latestNow })) return;
+
+    if (latestNow.status !== "running") {
+      stream.send({ event: "done", data: latestNow });
+      stream.close();
+      return;
+    }
+
+    const unsubscribe = taskManager.subscribeTask(id, (ev) => {
+      if (ev.type === "log") {
+        if (ev.entry.id <= lastSentLogId) return;
+        lastSentLogId = ev.entry.id;
+        stream.send({ id: ev.entry.id, event: "log", data: ev.entry });
+      } else if (ev.type === "status") {
+        stream.send({ event: "status", data: ev.task });
+      } else if (ev.type === "done") {
+        stream.send({ event: "done", data: ev.task });
+        stream.close();
+      }
+    });
+    if (unsubscribe) {
+      stream.onClose(unsubscribe);
+    }
+    return;
+  });
+
+  app.post(`${GATEWAY_API_PREFIX}/tasks/:id/cancel`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const { id } = req.params as { id: string };
+    const task = taskManager.cancelTask(id);
+    return { ok: true, task };
   });
 
   // Version Hub
@@ -505,6 +657,12 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     const labelChanged = body.environmentLabel !== undefined && body.environmentLabel !== prevEnvLabel;
     const releaseMirrorChanged =
       body.releaseBaseUrl !== undefined && body.releaseBaseUrl !== prevReleaseBaseUrl;
+
+    if (body.locale) {
+      // Sync client-settings language before any environmentLabel desktop restart to avoid restarting desktop twice
+      await desktopSupervisor.syncLocaleFromGateway(body.locale, { skipRestart: labelChanged });
+    }
+
     if (labelChanged || releaseMirrorChanged) {
       if (supervisor.getState() === "healthy" && !supervisor.isRemoteUpdateInFlight()) {
         await supervisor.restart();
@@ -519,6 +677,7 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (body.newPassword) {
       await authService.setPassword(body.newPassword, body.revokeAllSessions);
       if (body.revokeAllSessions) {
+        sseTracker.disconnectRevokedSessions(authService);
         await authBridge.revokeAllTokensAndSessions();
       }
       const fresh = authService.issueSessionToken();
@@ -529,10 +688,6 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
         secure: isSecureRequest(req, updated.trustProxy),
         maxAge: fresh.maxAgeSeconds,
       });
-    }
-
-    if (body.locale) {
-      await desktopSupervisor.syncLocaleFromGateway(body.locale);
     }
 
     return { ok: true, config: updated };
@@ -549,10 +704,22 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (!desktopSupervisor.supported) {
       return reply.code(403).send({ ok: false, code: "CAPABILITY_UNAVAILABLE", error: "Desktop not supported in headless variant." });
     }
-    const { action } = DesktopActionRequestSchema.parse(req.body);
-    if (action === "start") return desktopSupervisor.start();
+    const { action, async: runAsync } = DesktopActionRequestSchema.parse(req.body);
+    if (action === "start") {
+      if (runAsync) {
+        void desktopSupervisor.start().catch(() => undefined);
+        return reply.code(202).send(desktopSupervisor.getStatus());
+      }
+      return desktopSupervisor.start();
+    }
     if (action === "stop") return desktopSupervisor.stop();
-    if (action === "restart") return desktopSupervisor.restart();
+    if (action === "restart") {
+      if (runAsync) {
+        void desktopSupervisor.restart().catch(() => undefined);
+        return reply.code(202).send(desktopSupervisor.getStatus());
+      }
+      return desktopSupervisor.restart();
+    }
     if (action === "launch-t3-desktop") {
       await desktopSupervisor.launchT3DesktopApp();
       return desktopSupervisor.getStatus();
@@ -598,14 +765,26 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
   app.post(`${GATEWAY_API_PREFIX}/providers/packages`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const body = PackageMutationRequestSchema.parse(req.body);
-    return providerService.mutatePackage(body);
+    if (body.async) {
+      const { task } = providerService.startPackageMutation({
+        kind: body.kind,
+        id: body.id,
+        action: body.action,
+        source: "manual",
+      });
+      return reply.code(202).send({ ok: true, accepted: true, task });
+    }
+    return providerService.mutatePackage({
+      kind: body.kind,
+      id: body.id,
+      action: body.action,
+    });
   });
 
   app.put(`${GATEWAY_API_PREFIX}/providers/env`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
-    const payload = req.body as { workerEnv?: unknown; restartServer?: boolean };
-    const parsedEnv = WorkerEnvConfigSchema.parse(payload.workerEnv ?? {});
-    return providerService.updateWorkerEnv(parsedEnv, payload.restartServer !== false);
+    const parsed = UpdateWorkerEnvRequestSchema.parse(req.body ?? {});
+    return providerService.updateWorkerEnv(parsed.workerEnv, parsed.restartServer !== false);
   });
 
   app.post(`${GATEWAY_API_PREFIX}/providers/browser-mcp`, async (req, reply) => {
@@ -629,6 +808,27 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
   app.post(`${GATEWAY_API_PREFIX}/snapshots`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const body = CreateSnapshotRequestSchema.parse(req.body);
+    if (body.async) {
+      const { task } = taskManager.startTask({
+        domain: "snapshot",
+        action: `snapshot:create:${body.scope}`,
+        title: body.scope === "full" ? "Create Full Snapshot" : "Create Config Snapshot",
+        target: { kind: "snapshot", action: "create", id: body.scope },
+        initialPhase: "staging",
+        cancellable: false,
+        run: async (ctx) =>
+          snapshotService.createSnapshot(
+            { scope: body.scope, note: body.note },
+            {
+              onProgress: (phase, logLine) => {
+                ctx.setProgress({ phase });
+                if (logLine) ctx.log("system", logLine);
+              },
+            },
+          ),
+      });
+      return reply.code(202).send({ ok: true, accepted: true, task });
+    }
     const created = await snapshotService.createSnapshot(body);
     return { ok: true, snapshot: created };
   });
@@ -637,6 +837,27 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (!(await requireAdmin(req, reply))) return;
     const { id } = req.params as { id: string };
     const body = RestoreSnapshotRequestSchema.parse(req.body);
+    if (body.async) {
+      const { task } = taskManager.startTask({
+        domain: "snapshot",
+        action: `snapshot:restore:${body.scope}`,
+        title: `Restore Snapshot (${body.scope})`,
+        target: { kind: "snapshot", action: "restore", id },
+        initialPhase: "verifying",
+        cancellable: false,
+        guard: () => snapshotService.assertRestoreAllowed(),
+        run: async (ctx) => {
+          await snapshotService.restoreSnapshot(id, body.scope, {
+            onProgress: (phase, logLine) => {
+              ctx.setProgress({ phase });
+              if (logLine) ctx.log("system", logLine);
+            },
+          });
+          return { ok: true, id, scope: body.scope };
+        },
+      });
+      return reply.code(202).send({ ok: true, accepted: true, task });
+    }
     await snapshotService.restoreSnapshot(id, body.scope);
     return { ok: true };
   });
@@ -666,8 +887,27 @@ export function registerGatewayApiRoutes(app: FastifyInstance, services: Gateway
     if (!file) {
       return reply.code(400).send({ ok: false, error: "No archive file uploaded." });
     }
-    const buf = await file.toBuffer();
-    const imported = await snapshotService.importSnapshot(buf, file.filename);
-    return { ok: true, snapshot: imported };
+    const stagingBase = path.join(gatewayEnv.T3GW_SNAPSHOTS_DIR, ".staging");
+    await fs.mkdir(stagingBase, { recursive: true, mode: 0o700 });
+    const tmpUploadPath = path.join(
+      stagingBase,
+      `upload-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tar.gz`,
+    );
+    try {
+      await pipeline(file.file, fsSync.createWriteStream(tmpUploadPath, { mode: 0o600 }));
+      if (file.file.truncated) {
+        await fs.rm(tmpUploadPath, { force: true }).catch(() => undefined);
+        return reply
+          .code(413)
+          .send({ ok: false, error: "Snapshot archive exceeds the 512 MiB upload limit." });
+      }
+      const imported = await snapshotService.importSnapshotFromFile(tmpUploadPath, file.filename);
+      return { ok: true, snapshot: imported };
+    } catch (err) {
+      await fs.rm(tmpUploadPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
   });
+
+  return { sseTracker, taskManager };
 }
