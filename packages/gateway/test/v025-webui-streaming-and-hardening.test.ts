@@ -70,7 +70,9 @@ describe("v0.2.5 WebUI Streaming Tasks, Toolchain Fixes & Security Hardening", (
     await configStore.init();
     const authService = new GatewayAuthService(gatewayEnv.T3GW_DATA_DIR);
     await authService.init({ initialAuthToken: "super-secret-pass" });
-    const authBridge = new T3AuthBridge(gatewayEnv, configStore);
+    const authBridge = new T3AuthBridge(gatewayEnv, configStore, {
+      runT3Auth: async () => ({ code: 0, stdout: "[]", stderr: "" }),
+    });
     const supervisor = new T3ProcessSupervisor(gatewayEnv, configStore);
     const desktopSupervisor = new DesktopSupervisor(gatewayEnv, configStore, authBridge);
     const snapshotService = new SnapshotService(

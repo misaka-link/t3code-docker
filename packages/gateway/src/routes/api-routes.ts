@@ -678,7 +678,14 @@ export function registerGatewayApiRoutes(
       await authService.setPassword(body.newPassword, body.revokeAllSessions);
       if (body.revokeAllSessions) {
         sseTracker.disconnectRevokedSessions(authService);
-        await authBridge.revokeAllTokensAndSessions();
+        try {
+          await authBridge.revokeAllTokensAndSessions();
+        } catch (err) {
+          req.log.warn(
+            { err },
+            "Failed to revoke upstream T3 sessions during gateway password rotation",
+          );
+        }
       }
       const fresh = authService.issueSessionToken();
       reply.setCookie(GATEWAY_SESSION_COOKIE, fresh.token, {
