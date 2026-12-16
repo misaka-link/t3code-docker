@@ -7,7 +7,7 @@
 Готовый к продакшену Docker-комплект для официального [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 Web Admin шлюз в стиле T3 · Горячие обновления без патчей · Управление T3 Connect · VNC-рабочий стол по запросу одной командой.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.5-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.6-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -26,11 +26,11 @@ Web Admin шлюз в стиле T3 · Горячие обновления бе�
 |---|---|
 | **Web Admin в стиле T3** | Единый порт (`:3080`) для WebUI (`/`), консоли (`/admin`) и VNC (`/vnc`), горячее изменение путей, двуязычный интерфейс и светлая/тёмная темы |
 | **Шлюз безопасности и идемпотентный pairing** | Мастер первичного пароля (`scrypt` + IP rate limit); `T3AuthBridge` переиспользует `t3_session_*` без дублирования сессий |
-| **Горячие и связанные обновления (Protocol 4)** | Полная поддержка **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) для **Update everything** из клиента (предзагрузка `.deb` без простоя + синхронизация VNC в `:latest`, пробный бэкап SQLite и автооткат), а также мгновенное переключение в `/admin` |
-| **Управление T3 Connect** | Запрос подключения хоста по email без локального входа (`t3 connect --for <email>`) и Device-Code, переключатель без повторного входа, диагностика доступности/протокола (`QUIC`/`HTTP2`), Live Activities и одобрение устройств |
+| **Горячие и связанные обновления (Protocol 4)** | Полная поддержка **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) для **Update everything** из клиента (фоновая предзагрузка `.deb` для `stageLatest()` без простоя + синхронизация VNC в `:latest`, пробный бэкап SQLite с атомарным удалением после commit `#54316` и автооткат), а также мгновенное переключение в `/admin` |
+| **Управление T3 Connect** | Запрос подключения хоста по email без локального входа (`t3 connect --for <email>`) и Device-Code, панель `/admin` удалённого OAuth 2.1 MCP (`t3 mcp url`) для внешних агентов (одобрение `/connect-agent` под защитой шлюза), переключатель без повторного входа, диагностика `QUIC`/`HTTP2`, Live Activities и одобрение устройств |
 | **VNC-рабочий стол по запросу** | `:latest` в спящем режиме потребляет **0 МБ ОЗУ**; при запуске открывает T3 Desktop (подключённый к живому `t3 serve`) и Chromium для `localhost` OAuth |
 | **Полная база разработки и опциональный Root** | Полный набор инструментов (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, CJK/Emoji шрифты); по умолчанию изоляция двух UID, также поддерживается [запуск с правами Root](#оркестрация-контейнера-с-правами-root) |
-| **Безопасные снимки** | Консистентные бэкапы SQLite и **Workflows (`$T3CODE_HOME/workflows`)** (с исключением речевых/ONNX-моделей, worktrees и бинарных кэшей), поддержка прямых загрузок до 2 ГиБ и ACP Registry, защита от Zip-Slip |
+| **Безопасные снимки** | Консистентные бэкапы SQLite и **Workflows (`$T3CODE_HOME/workflows`)** (с исключением `userdata/bin`, речевых/ONNX-моделей, worktrees и бинарных кэшей), поддержка прямых загрузок до 2 ГиБ и ACP Registry, защита от Zip-Slip |
 
 ---
 
@@ -103,6 +103,7 @@ services:
 | `TRUST_PROXY` / `PUBLIC_URL` | `0` / *(пусто)* | Настройки за обратным прокси |
 | `ALLOW_PUBLIC_WEBHOOKS` | *(пусто, выкл.)* | Пусто = управление в Admin UI; `1` пропускает `/api/hooks/:hookId/:token` |
 | `ALLOW_GUEST_SHARING` | *(пусто, выкл.)* | Пусто = управление в Admin UI; `1` пропускает `/api/guest/*`, `/guest/*` и `/share/*` |
+| `ALLOW_EXTERNAL_MCP` | *(пусто, выкл.)* | Пусто = управление в Admin UI; `1` пропускает `/mcp`, `/.well-known/oauth-*` и `/oauth/mcp/*` для внешних OAuth 2.1 MCP-агентов (`/connect-agent` остаётся защищённым шлюзом) |
 | `DISABLE_TELEMETRY` | `true` *(телеметрия откл. по умолч.)* | Отключена по умолчанию для T3 и Antigravity; `0` включает, `1` принудительно отключает |
 
 Полный шаблон: [`.env.example`](../.env.example).

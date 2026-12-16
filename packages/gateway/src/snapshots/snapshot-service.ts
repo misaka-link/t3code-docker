@@ -42,6 +42,7 @@ const SnapshotManifestSchema = z.object({
 type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
 
 const ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA = new Set([
+  "bin",
   "tools",
   "caches",
   "logs",

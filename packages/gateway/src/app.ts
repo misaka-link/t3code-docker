@@ -118,13 +118,16 @@ function hasUnsafePathTraversal(rawPathname: string): boolean {
 
 /**
  * Determines whether a request pathname may bypass the gateway cookie gate when
- * the administrator has explicitly enabled public webhooks or guest thread sharing.
+ * the administrator has explicitly enabled public webhooks, guest thread sharing,
+ * or external agent MCP OAuth 2.1 / Streamable HTTP passthrough.
  * Always rejects path traversal, fragments (`#`), encoded slashes (`%2f`), double-encoding
  * (`%25*`), repeated slashes (`//`), and never matches gateway/admin/VNC routes.
  */
 export function isPublicPassthroughPath(
   pathname: string,
-  cfg: Pick<GatewayPersistedConfig, "allowPublicWebhooks" | "allowGuestSharing">,
+  cfg: Pick<GatewayPersistedConfig, "allowPublicWebhooks" | "allowGuestSharing"> & {
+    readonly allowExternalMcp?: GatewayPersistedConfig["allowExternalMcp"] | undefined;
+  },
   method = "GET",
 ): boolean {
   if (hasUnsafePathTraversal(pathname)) {
@@ -163,6 +166,38 @@ export function isPublicPassthroughPath(
       (upperMethod === "GET" || upperMethod === "HEAD") &&
       decoded.startsWith("/assets/") &&
       decoded.length > "/assets/".length
+    ) {
+      return true;
+    }
+  }
+
+  if (cfg.allowExternalMcp) {
+    // Self-authenticated machine-to-machine OAuth 2.1 discovery & authorization entrypoint.
+    // Human approval pages (`/connect-agent`, `/approve-agent`) and approval RPCs
+    // (`/oauth/mcp/approval`, `/oauth/mcp/decision`, `/oauth/token`) remain behind `t3gw_session`.
+    if (
+      ["GET", "HEAD", "OPTIONS"].includes(upperMethod) &&
+      (decoded === "/.well-known/oauth-protected-resource" ||
+        decoded === "/.well-known/oauth-protected-resource/mcp" ||
+        decoded === "/.well-known/oauth-authorization-server" ||
+        decoded === "/oauth/mcp/authorize")
+    ) {
+      return true;
+    }
+
+    if (
+      ["POST", "OPTIONS"].includes(upperMethod) &&
+      (decoded === "/oauth/mcp/register" ||
+        decoded === "/oauth/mcp/token" ||
+        decoded === "/oauth/mcp/revoke")
+    ) {
+      return true;
+    }
+
+    if (
+      ["GET", "POST", "DELETE", "HEAD", "OPTIONS"].includes(upperMethod) &&
+      (decoded === "/mcp" ||
+        (decoded.startsWith("/mcp/up/") && decoded.length > "/mcp/up/".length))
     ) {
       return true;
     }
@@ -319,9 +354,21 @@ export function computeUpstreamT3ForwardedHeaders(input: {
   readonly remoteAddress: string | undefined;
   readonly headers: IncomingMessage["headers"];
   readonly trustProxy: boolean;
+  readonly publicUrl?: string | undefined;
 }): UpstreamT3ForwardedHeaders {
   const peerIp = normalizeIpLiteral(input.remoteAddress) ?? "127.0.0.1";
   const hostHeader = firstHeaderValue(input.headers.host)?.trim() || undefined;
+  let httpsPublicUrlHost: string | null = null;
+  if (input.publicUrl) {
+    try {
+      const parsedPublicUrl = new URL(input.publicUrl);
+      if (parsedPublicUrl.protocol === "https:" && parsedPublicUrl.host) {
+        httpsPublicUrlHost = parsedPublicUrl.host.toLowerCase();
+      }
+    } catch {
+      httpsPublicUrlHost = null;
+    }
+  }
   const cfConnectingIp = normalizeIpLiteral(firstHeaderValue(input.headers["cf-connecting-ip"]));
   const hasCloudflareTunnel =
     input.headers["cf-ray"] !== undefined || input.headers["cf-connecting-ip"] !== undefined;
@@ -341,9 +388,12 @@ export function computeUpstreamT3ForwardedHeaders(input: {
       !hasCloudflareTunnel &&
       isLoopbackHostHeader(hostHeader) &&
       isLoopbackOrPrivateBridgeIp(peerIp);
+    const effectiveHost = (hostHeader ?? "").toLowerCase().replace(/:443$/, "");
+    const xForwardedProto: "http" | "https" =
+      httpsPublicUrlHost !== null && httpsPublicUrlHost === effectiveHost ? "https" : "http";
     return {
       xForwardedFor: isDockerHostLoopback ? null : nonDirectFallbackForPeer(peerIp),
-      xForwardedProto: "http",
+      xForwardedProto,
       xForwardedHost: hostHeader ?? null,
     };
   }
@@ -352,12 +402,17 @@ export function computeUpstreamT3ForwardedHeaders(input: {
     ?.split(",")[0]
     ?.trim()
     .toLowerCase();
-  const xForwardedProto: "http" | "https" =
-    rawProto === "https" || rawProto === "wss" ? "https" : "http";
   const rawForwardedHost = firstHeaderValue(input.headers["x-forwarded-host"])
     ?.split(",")[0]
     ?.trim();
   const forwardedHost = rawForwardedHost || hostHeader || null;
+  const effectiveHost = (forwardedHost ?? hostHeader ?? "").toLowerCase().replace(/:443$/, "");
+  const xForwardedProto: "http" | "https" =
+    rawProto === "https" ||
+    rawProto === "wss" ||
+    (httpsPublicUrlHost !== null && httpsPublicUrlHost === effectiveHost)
+      ? "https"
+      : "http";
 
   const rawXff = Array.isArray(input.headers["x-forwarded-for"])
     ? input.headers["x-forwarded-for"].join(",")
@@ -534,6 +589,7 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
       remoteAddress: rawReq.socket?.remoteAddress,
       headers: rawReq.headers,
       trustProxy: cfg.trustProxy,
+      publicUrl: cfg.publicUrl,
     });
     proxyReq.removeHeader("forwarded");
     if (!cfg.trustProxy) {
@@ -623,7 +679,8 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
 
     // 3. Enforce Gateway Setup / Authentication Gate before VNC or T3 WebUI
     // Optional opt-in passthrough for upstream self-authenticated public routes
-    // (Scheduled Task Webhooks `/api/hooks/:hookId/:token` & Guest Sharing `/api/guest/*`),
+    // (Scheduled Task Webhooks `/api/hooks/:hookId/:token`, Guest Sharing `/api/guest/*`,
+    // and External Agent MCP OAuth 2.1 / Streamable HTTP `/mcp`, `/oauth/mcp/*`),
     // only active after initial gateway setup is completed.
     const gwSession = services.authService.verifySessionToken(req.cookies[GATEWAY_SESSION_COOKIE]);
     const acceptsHtml = (req.headers.accept ?? "").includes("text/html");

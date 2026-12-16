@@ -49,6 +49,7 @@ const STATE_DIR_OWNED_EXIT_CODE = 78;
 
 export interface RemoteSelfUpdateCoordinator {
   tryReserveRemoteUpdate(): boolean;
+  waitForBackgroundPrestageSettled?(): Promise<void>;
   releaseRemoteUpdateReservation(): void;
   getExtraRequiredFreeBytes(targetVersion: string): Promise<number>;
   onUpdateAccepted(pending: PendingServiceUpdate): void;
@@ -630,7 +631,7 @@ export class T3ProcessSupervisor {
         this.gatewayEnv.T3CODE_HOME,
         persisted.update.id,
         this.gatewayEnv.T3GW_DATA_DIR,
-      );
+      ).catch(() => undefined);
     }
 
     await this.spawnActiveProcess();
@@ -863,7 +864,7 @@ export class T3ProcessSupervisor {
               this.gatewayEnv.T3CODE_HOME,
               pending.id,
               this.gatewayEnv.T3GW_DATA_DIR,
-            );
+            ).catch(() => undefined);
             const outcome: TerminalServiceUpdateOutcome = {
               id: pending.id,
               fromVersion: pending.fromVersion,
@@ -1032,6 +1033,7 @@ export class T3ProcessSupervisor {
       return;
     }
     reservedCoordinator = Boolean(this.coordinator);
+    await this.coordinator?.waitForBackgroundPrestageSettled?.().catch(() => undefined);
 
     if (!isExactServiceVersion(message.targetVersion)) {
       await reject("The requested target is not an exact version.");
@@ -1319,7 +1321,7 @@ export class T3ProcessSupervisor {
         this.gatewayEnv.T3CODE_HOME,
         committed.id,
         this.gatewayEnv.T3GW_DATA_DIR,
-      );
+      ).catch(() => undefined);
       shouldResumeDesktop =
         (await this.coordinator?.onTrialCommitted(committed).catch((err: unknown) => {
           this.logs.push(
@@ -1397,7 +1399,7 @@ export class T3ProcessSupervisor {
       this.gatewayEnv.T3CODE_HOME,
       pending.id,
       this.gatewayEnv.T3GW_DATA_DIR,
-    );
+    ).catch(() => undefined);
     const shouldResumeDesktop =
       (await this.coordinator?.onTrialReverted(outcome).catch(() => false)) ?? false;
 

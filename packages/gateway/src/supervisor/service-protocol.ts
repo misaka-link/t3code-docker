@@ -750,10 +750,24 @@ export async function discardDatabaseTrialBackup(
   t3HomeDir: string,
   updateId: string,
   gatewayDataDir?: string,
+  rmFn: typeof fs.rm = fs.rm,
 ): Promise<void> {
   const dir = gatewayDataDir
     ? databaseBackupDir(gatewayDataDir, updateId)
     : path.join(t3HomeDir, "runtime", "db-backup", updateId);
-  await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  const existing = await fs.lstat(dir).catch(() => null);
+  if (!existing) return;
+
+  const stagingDir = `${dir}.staging.${crypto.randomBytes(4).toString("hex")}`;
+  await rmFn(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+  const renamed = await fs
+    .rename(dir, stagingDir)
+    .then(() => true)
+    .catch(() => false);
+  if (!renamed) {
+    await rmFn(dir, { recursive: true, force: true }).catch(() => undefined);
+    return;
+  }
   await syncDirectory(path.dirname(dir)).catch(() => undefined);
+  await rmFn(stagingDir, { recursive: true, force: true }).catch(() => undefined);
 }

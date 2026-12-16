@@ -96,6 +96,7 @@ async function bootstrap(): Promise<void> {
 
   // 5. Start upstream `t3 serve` and optional first-boot Agent CLI preinstall
   await supervisor.start();
+  versionHub.startBackgroundPrestageLoop();
   providerService.startBackgroundPreinstallIfNeeded();
 
   // 6. Graceful shutdown on SIGTERM / SIGINT
@@ -104,6 +105,7 @@ async function bootstrap(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     process.stdout.write(`[t3-gateway] Received ${signal}; shutting down gracefully...\n`);
+    versionHub.stopBackgroundPrestageLoop();
     taskManager.cancelAllOnShutdown();
     await Promise.allSettled([
       app.close(),

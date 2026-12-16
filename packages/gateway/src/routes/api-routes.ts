@@ -642,6 +642,9 @@ export function registerGatewayApiRoutes(
       ...(body.allowGuestSharing !== undefined
         ? { allowGuestSharing: body.allowGuestSharing }
         : {}),
+      ...(body.allowExternalMcp !== undefined
+        ? { allowExternalMcp: body.allowExternalMcp }
+        : {}),
       ...(body.releaseChannel ? { releaseChannel: body.releaseChannel } : {}),
       ...(body.releaseBaseUrl !== undefined ? { releaseBaseUrl: body.releaseBaseUrl } : {}),
       ...(body.environmentLabel !== undefined

@@ -433,6 +433,7 @@ export const UpdateGatewaySettingsRequestSchema = z.object({
   publicUrl: z.string().max(256).optional(),
   allowPublicWebhooks: z.boolean().optional(),
   allowGuestSharing: z.boolean().optional(),
+  allowExternalMcp: z.boolean().optional(),
   releaseChannel: z.enum(RELEASE_CHANNELS).optional(),
   releaseBaseUrl: ReleaseBaseUrlSchema.optional(),
   newPassword: z.string().min(6).max(128).optional(),

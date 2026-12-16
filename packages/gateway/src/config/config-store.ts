@@ -46,6 +46,9 @@ export class ConfigStore {
       ...(this.env.ALLOW_GUEST_SHARING !== undefined
         ? { allowGuestSharing: this.env.ALLOW_GUEST_SHARING }
         : {}),
+      ...(this.env.ALLOW_EXTERNAL_MCP !== undefined
+        ? { allowExternalMcp: this.env.ALLOW_EXTERNAL_MCP }
+        : {}),
       ...(!loaded && this.env.DEFAULT_LOCALE ? { locale: this.env.DEFAULT_LOCALE } : {}),
       ...(!loaded && this.env.RELEASE_CHANNEL ? { releaseChannel: this.env.RELEASE_CHANNEL } : {}),
       ...(this.env.RELEASE_BASE_URL || this.env.T3CODE_RELEASE_BASE_URL

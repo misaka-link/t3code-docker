@@ -14,6 +14,7 @@ import {
   Mail,
   RefreshCw,
   Repeat,
+  Terminal,
   Trash2,
 } from "lucide-react";
 import type {
@@ -89,6 +90,8 @@ export function ConnectAccessTab(props: {
   const [trustProxy, setTrustProxy] = useState(false);
   const [allowPublicWebhooks, setAllowPublicWebhooks] = useState(false);
   const [allowGuestSharing, setAllowGuestSharing] = useState(false);
+  const [allowExternalMcp, setAllowExternalMcp] = useState(false);
+  const [enablingMcp, setEnablingMcp] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [revokeAll, setRevokeAll] = useState(true);
 
@@ -127,6 +130,7 @@ export function ConnectAccessTab(props: {
     setTrustProxy(cfg.trustProxy);
     setAllowPublicWebhooks(cfg.allowPublicWebhooks);
     setAllowGuestSharing(cfg.allowGuestSharing);
+    setAllowExternalMcp(cfg.allowExternalMcp);
   };
 
   useEffect(() => {
@@ -546,9 +550,29 @@ export function ConnectAccessTab(props: {
     }
   };
 
+  const handleQuickEnableExternalMcp = async () => {
+    if (!settingsLoaded || enablingMcp || savingSettings) return;
+    setSettingsError(null);
+    setEnablingMcp(true);
+    try {
+      await gatewayApi.updateGatewaySettings({
+        allowExternalMcp: true,
+        revokeAllSessions: false,
+      });
+      setAllowExternalMcp(true);
+      showToast({ tone: "success", title: t.common.saved });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setSettingsError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setEnablingMcp(false);
+    }
+  };
+
   const handleSaveGatewaySettings = async (e: FormEvent) => {
     e.preventDefault();
-    if (!settingsLoaded || savingSettings) return;
+    if (!settingsLoaded || savingSettings || enablingMcp) return;
     setSettingsError(null);
     setSavingSettings(true);
     try {
@@ -563,6 +587,7 @@ export function ConnectAccessTab(props: {
         trustProxy,
         allowPublicWebhooks,
         allowGuestSharing,
+        allowExternalMcp,
         ...(newPassword ? { newPassword } : {}),
         revokeAllSessions: shouldRevoke,
       });
@@ -614,6 +639,43 @@ export function ConnectAccessTab(props: {
             : connect?.state === "signin"
               ? { tone: "warning" as const, text: t.connect.stateSignin }
               : { tone: "neutral" as const, text: t.connect.stateOff };
+
+  const SAFE_URL_HOST_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+  const parseSafeHttpOrigin = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.host &&
+        SAFE_URL_HOST_RE.test(parsed.host)
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+  const directOrigin =
+    parseSafeHttpOrigin(publicUrl) ??
+    (typeof window !== "undefined" ? parseSafeHttpOrigin(window.location.origin) : null) ??
+    "http://localhost:3080";
+  const directMcpUrl = `${directOrigin}/mcp`;
+  const tunnelHost =
+    connect?.linked && connect.publicHostname && SAFE_URL_HOST_RE.test(connect.publicHostname)
+      ? connect.publicHostname
+      : null;
+  const tunnelMcpUrl = tunnelHost ? `https://${tunnelHost}/mcp` : null;
+  const preferredMcpUrl = tunnelMcpUrl ?? directMcpUrl;
+  const shellSafeMcpUrl =
+    preferredMcpUrl.includes("[") || preferredMcpUrl.includes("]")
+      ? `'${preferredMcpUrl}'`
+      : preferredMcpUrl;
+  const isMcpReachable = Boolean(tunnelMcpUrl) || allowExternalMcp;
+  const claudeMcpCmd = `claude mcp add --transport http t3 ${shellSafeMcpUrl}`;
+  const codexMcpCmd = `codex mcp add t3 --url ${shellSafeMcpUrl}`;
 
   return (
     <div className="space-y-5">
@@ -1252,7 +1314,134 @@ export function ConnectAccessTab(props: {
         </div>
       </section>
 
-      {/* 4. Gateway Dynamic Paths & Password */}
+      {/* 4. External Agent Remote MCP (t3 mcp url) */}
+      <section className="t3-card p-5 space-y-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Terminal className="h-4 w-4 text-[var(--primary)]" />
+            <h3 className="text-sm font-semibold">{t.connect.mcpSectionTitle}</h3>
+            <Badge tone={isMcpReachable ? "success" : "warning"}>
+              {isMcpReachable ? t.connect.mcpReadyBadge : t.connect.mcpGateClosedBadge}
+            </Badge>
+          </div>
+          <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
+            {t.connect.mcpSectionDesc}
+          </p>
+        </div>
+
+        <div className="space-y-2.5">
+          {tunnelMcpUrl && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-[var(--muted-foreground)]">
+                {t.connect.mcpTunnelUrlLabel}
+              </div>
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--code-bg)] border border-[var(--border)] p-2.5">
+                <code className="flex-1 text-[11px] font-mono break-all">{tunnelMcpUrl}</code>
+                <Button
+                  size="sm"
+                  aria-label={t.common.copy}
+                  title={t.common.copy}
+                  onClick={() => void copyText("mcp-tunnel", tunnelMcpUrl)}
+                >
+                  {copiedKey === "mcp-tunnel" ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1">
+            <div className="text-[11px] font-medium text-[var(--muted-foreground)]">
+              {t.connect.mcpDirectUrlLabel}
+            </div>
+            <div className="flex items-center gap-2 rounded-lg bg-[var(--code-bg)] border border-[var(--border)] p-2.5">
+              <code className="flex-1 text-[11px] font-mono break-all">{directMcpUrl}</code>
+              <Button
+                size="sm"
+                aria-label={t.common.copy}
+                title={t.common.copy}
+                onClick={() => void copyText("mcp-direct", directMcpUrl)}
+              >
+                {copiedKey === "mcp-direct" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 pt-1">
+          <div className="space-y-1">
+            <div className="text-[11px] font-medium text-[var(--muted-foreground)]">
+              {t.connect.mcpClaudeCmdLabel}
+            </div>
+            <div className="flex items-center gap-2 rounded-lg bg-[var(--code-bg)] border border-[var(--border)] p-2.5">
+              <code className="flex-1 text-[11px] font-mono break-all">{claudeMcpCmd}</code>
+              <Button
+                size="sm"
+                aria-label={t.common.copy}
+                title={t.common.copy}
+                onClick={() => void copyText("mcp-claude", claudeMcpCmd)}
+              >
+                {copiedKey === "mcp-claude" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-[11px] font-medium text-[var(--muted-foreground)]">
+              {t.connect.mcpCodexCmdLabel}
+            </div>
+            <div className="flex items-center gap-2 rounded-lg bg-[var(--code-bg)] border border-[var(--border)] p-2.5">
+              <code className="flex-1 text-[11px] font-mono break-all">{codexMcpCmd}</code>
+              <Button
+                size="sm"
+                aria-label={t.common.copy}
+                title={t.common.copy}
+                onClick={() => void copyText("mcp-codex", codexMcpCmd)}
+              >
+                {copiedKey === "mcp-codex" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        {!allowExternalMcp && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500 mt-0.5" />
+              <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+                {t.connect.mcpGateHint}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              className="shrink-0"
+              disabled={!settingsLoaded || enablingMcp || savingSettings}
+              onClick={() => void handleQuickEnableExternalMcp()}
+            >
+              {enablingMcp && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{enablingMcp ? t.common.saving : t.connect.mcpEnableNowBtn}</span>
+            </Button>
+          </div>
+        )}
+      </section>
+
+      {/* 5. Gateway Dynamic Paths & Password */}
       <form onSubmit={handleSaveGatewaySettings} className="t3-card p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1378,6 +1567,16 @@ export function ConnectAccessTab(props: {
           />
         </div>
 
+        <div className="flex items-center justify-between gap-4">
+          <span className="text-xs">{t.connect.allowExternalMcpLabel}</span>
+          <Switch
+            ariaLabel={t.connect.allowExternalMcpLabel}
+            disabled={!settingsLoaded || savingSettings || enablingMcp}
+            checked={allowExternalMcp}
+            onChange={setAllowExternalMcp}
+          />
+        </div>
+
         {newPassword.length > 0 && (
           <div className="flex items-center justify-between gap-4">
             <span className="text-xs">{t.connect.revokeAllOnPwdChange}</span>
@@ -1400,7 +1599,7 @@ export function ConnectAccessTab(props: {
           <Button
             type="submit"
             variant="primary"
-            disabled={!settingsLoaded || savingSettings}
+            disabled={!settingsLoaded || savingSettings || enablingMcp}
           >
             {savingSettings && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>{savingSettings ? t.common.saving : t.common.save}</span>

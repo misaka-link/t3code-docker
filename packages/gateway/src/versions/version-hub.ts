@@ -20,6 +20,7 @@ import { extractRuntimeSecrets, sanitizeLogLine } from "../security/log-sanitize
 import type { SnapshotService } from "../snapshots/snapshot-service.js";
 import {
   chownPathToCoderIfRoot,
+  compareExactServiceVersions,
   isExactServiceVersion,
   type PendingServiceUpdate,
   type TerminalServiceUpdateOutcome,
@@ -61,6 +62,28 @@ const RELEASE_TAG_REGEX = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*
 const MIN_FORWARD_PROGRESS_BYTES = 64 * 1024;
 const MAX_CONSECUTIVE_STALLS = 6;
 const MAX_RESUME_SEGMENTS = 64;
+const PRESTAGE_MAX_ATTEMPTS = 2;
+const PRESTAGE_RETRY_BACKOFF_MS = 10 * 60_000;
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export function redactUrlForDiagnostics(rawUrl: string): string {
   try {
@@ -373,7 +396,7 @@ export async function downloadArchiveResumable(opts: ResumableDownloadOptions): 
     });
 
     const backoffMs = Math.min(4000, 800 * Math.max(1, consecutiveStalls));
-    await new Promise((r) => setTimeout(r, backoffMs));
+    await sleepWithSignal(backoffMs, opts.signal);
   }
 
   throw new Error(
@@ -597,6 +620,16 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   private switchProgress: VersionSwitchProgress | null = null;
   private lastOperationError: string | null = null;
   private onVersionSwitched: ((version: string | null) => Promise<void>) | null = null;
+  private backgroundPrestaging = false;
+  private backgroundPrestageAbort: AbortController | null = null;
+  private backgroundPrestagePromise: Promise<void> | null = null;
+  private backgroundPrestageTimer: ReturnType<typeof setInterval> | null = null;
+  private removingVersionCount = 0;
+  private lastPrestageNetworkKey = "";
+  private readonly prestageFailures = new Map<
+    string,
+    { attempts: number; nextRetryAt: number }
+  >();
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
@@ -642,18 +675,39 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     }
   }
 
+  private async ensureSafeRuntimeHierarchy(createIfMissing: boolean): Promise<boolean> {
+    const runtimeRoot = path.dirname(this.pinsDir);
+    const hierarchy = [
+      this.gatewayEnv.T3CODE_HOME,
+      runtimeRoot,
+      this.versionsDir,
+      this.pinsDir,
+    ];
+    for (const dirPath of hierarchy) {
+      const st = await fs.lstat(dirPath).catch(() => null);
+      if (!st) {
+        if (!createIfMissing) {
+          if (dirPath === this.pinsDir) continue;
+          return false;
+        }
+        await fs.mkdir(dirPath, { mode: 0o755 });
+        await this.chownItemToCoderIfRoot(dirPath);
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Unsafe symlinked runtime directory: ${dirPath}`);
+      }
+    }
+    return true;
+  }
+
   /**
    * Records symlinks under `$T3CODE_HOME/runtime/.gateway-pins/<version>` into `$T3CODE_HOME/runtime/launchers`
    * so upstream `prunePinnedRuntimes` preserves every administrator-cached rollback slot until explicitly
    * deleted via `removeInstalledVersion` in `/admin`.
    */
   public async syncInstalledRuntimePins(): Promise<void> {
-    const runtimeRoot = path.dirname(this.pinsDir);
-    await fs.mkdir(this.versionsDir, { recursive: true, mode: 0o755 });
-    await fs.mkdir(this.pinsDir, { recursive: true, mode: 0o755 });
-    await this.chownItemToCoderIfRoot(runtimeRoot);
-    await this.chownItemToCoderIfRoot(this.versionsDir);
-    await this.chownItemToCoderIfRoot(this.pinsDir);
+    await this.ensureSafeRuntimeHierarchy(true);
 
     const activeVersion = await this.readCurrentLinkedVersion();
     const versionEntries = await fs
@@ -662,7 +716,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     const validVersions = new Set<string>();
     for (const entry of versionEntries) {
-      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
       if (!isExactServiceVersion(entry.name)) continue;
       const verDir = path.join(this.versionsDir, entry.name);
       const markerPath = path.join(verDir, ".install-complete");
@@ -734,9 +788,16 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     if (this.switching) {
       return false;
     }
+    if (this.backgroundPrestaging) {
+      this.backgroundPrestageAbort?.abort();
+    }
     this.switching = true;
     this.remoteUpdateActive = true;
     return true;
+  }
+
+  public async waitForBackgroundPrestageSettled(): Promise<void> {
+    await this.cancelBackgroundPrestageAndWait();
   }
 
   public releaseRemoteUpdateReservation(): void {
@@ -750,6 +811,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     if (this.gatewayEnv.T3GW_VARIANT !== "full") {
       return 0;
     }
+    await this.cancelBackgroundPrestageAndWait();
     const targetDir = path.join(this.versionsDir, targetVersion);
     if (await this.isFullDebSlotComplete(targetDir, targetVersion)) {
       return 0;
@@ -758,6 +820,9 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   }
 
   public onUpdateAccepted(pending: PendingServiceUpdate): void {
+    if (this.backgroundPrestaging) {
+      this.backgroundPrestageAbort?.abort();
+    }
     const knownSizeBytes = this.lookupCachedAssetSizeBytes(pending.targetVersion);
     const isFull = this.gatewayEnv.T3GW_VARIANT === "full";
     const debAlreadyCached =
@@ -783,6 +848,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     pending: PendingServiceUpdate,
     signal: AbortSignal,
   ): Promise<void> {
+    await this.cancelBackgroundPrestageAndWait();
     const targetDir = path.join(this.versionsDir, pending.targetVersion);
     if (this.gatewayEnv.T3GW_VARIANT === "headless") {
       await this.chownToCoderIfRoot(targetDir);
@@ -896,6 +962,219 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     this.onVersionSwitched = handler;
   }
 
+  public startBackgroundPrestageLoop(intervalMs = 90_000): void {
+    if (this.backgroundPrestageTimer) {
+      clearInterval(this.backgroundPrestageTimer);
+      this.backgroundPrestageTimer = null;
+    }
+    if (this.gatewayEnv.T3GW_VARIANT !== "full") {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!this.backgroundPrestageTimer) return;
+      void this.reconcileBackgroundStagedFullDebSlots().catch(() => undefined);
+    }, intervalMs);
+    timer.unref?.();
+    this.backgroundPrestageTimer = timer;
+  }
+
+  public stopBackgroundPrestageLoop(): void {
+    if (this.backgroundPrestageTimer) {
+      clearInterval(this.backgroundPrestageTimer);
+      this.backgroundPrestageTimer = null;
+    }
+    if (this.backgroundPrestageAbort) {
+      this.backgroundPrestageAbort.abort();
+    }
+  }
+
+  private async cancelBackgroundPrestageAndWait(): Promise<void> {
+    if (this.backgroundPrestageAbort) {
+      this.backgroundPrestageAbort.abort();
+    }
+    if (this.backgroundPrestagePromise) {
+      await this.backgroundPrestagePromise.catch(() => undefined);
+    }
+  }
+
+  /**
+   * Upgrades upstream `stageLatest()` CLI-only slots under `$T3CODE_HOME/runtime/versions/<ver>`
+   * into complete unpacked `.deb` Desktop + Web slots in the background on `:latest` (`full` variant),
+   * without disrupting `/admin` switch progress or racing foreground switches.
+   */
+  public async reconcileBackgroundStagedFullDebSlots(): Promise<string[]> {
+    if (
+      this.gatewayEnv.T3GW_VARIANT !== "full" ||
+      Boolean(this.gatewayEnv.T3_BIN_PATH) ||
+      this.switching ||
+      this.remoteUpdateActive ||
+      this.backgroundPrestaging ||
+      this.removingVersionCount > 0
+    ) {
+      return [];
+    }
+
+    const cfg = this.configStore.get();
+    const networkKey = JSON.stringify([
+      cfg.releaseBaseUrl,
+      cfg.workerEnv.httpProxy,
+      cfg.workerEnv.httpsProxy,
+      cfg.workerEnv.noProxy,
+    ]);
+    if (networkKey !== this.lastPrestageNetworkKey) {
+      this.lastPrestageNetworkKey = networkKey;
+      this.prestageFailures.clear();
+    }
+
+    const abortController = new AbortController();
+    this.backgroundPrestaging = true;
+    this.backgroundPrestageAbort = abortController;
+    const upgraded: string[] = [];
+
+    const runPass = async (): Promise<void> => {
+      const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false).catch(() => false);
+      if (!safeHierarchy) {
+        return;
+      }
+
+      const activeVerRaw =
+        (await this.readCurrentLinkedVersion()) ?? this.supervisor.getActiveVersion();
+      const activeVer =
+        activeVerRaw && isExactServiceVersion(activeVerRaw) ? activeVerRaw : null;
+      if (!activeVer) {
+        return;
+      }
+
+      const entries = await fs
+        .readdir(this.versionsDir, { withFileTypes: true })
+        .catch(() => []);
+      const now = Date.now();
+      const candidates: string[] = [];
+
+      for (const entry of entries) {
+        if (
+          abortController.signal.aborted ||
+          this.switching ||
+          this.remoteUpdateActive ||
+          this.removingVersionCount > 0
+        ) {
+          return;
+        }
+        const ver = entry.name;
+        if (ver.startsWith(".") || !isExactServiceVersion(ver)) continue;
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+
+        const verDir = path.join(this.versionsDir, ver);
+        const verStat = await fs.lstat(verDir).catch(() => null);
+        if (!verStat || !verStat.isDirectory() || verStat.isSymbolicLink()) continue;
+
+        const markerPath = path.join(verDir, ".install-complete");
+        const markerStat = await fs.lstat(markerPath).catch(() => null);
+        if (!markerStat || !markerStat.isFile() || markerStat.isSymbolicLink()) continue;
+
+        const markerText = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim();
+        if (markerText !== ver) continue;
+
+        if (await this.isFullDebSlotComplete(verDir, ver)) {
+          this.prestageFailures.delete(ver);
+          continue;
+        }
+
+        if (compareExactServiceVersions(ver, activeVer) <= 0) {
+          continue;
+        }
+
+        const failure = this.prestageFailures.get(ver);
+        if (failure) {
+          if (failure.attempts >= PRESTAGE_MAX_ATTEMPTS) continue;
+          if (now < failure.nextRetryAt) continue;
+        }
+
+        candidates.push(ver);
+      }
+
+      if (candidates.length === 0) {
+        return;
+      }
+
+      candidates.sort((a, b) => compareExactServiceVersions(b, a));
+
+      const minFreeBytes = this.gatewayEnv.VERSIONS_MIN_FREE_MB * 1024 * 1024;
+
+      for (const ver of candidates) {
+        if (
+          abortController.signal.aborted ||
+          this.switching ||
+          this.remoteUpdateActive ||
+          this.removingVersionCount > 0
+        ) {
+          return;
+        }
+
+        const st = await fs.statfs(this.versionsDir).catch(() => null);
+        if (!st) {
+          return;
+        }
+        const freeBytes = Number(st.bavail) * Number(st.bsize);
+        if (freeBytes < minFreeBytes) {
+          return;
+        }
+
+        const targetDir = path.join(this.versionsDir, ver);
+        if (await this.isFullDebSlotComplete(targetDir, ver)) {
+          this.prestageFailures.delete(ver);
+          continue;
+        }
+
+        this.supervisor.logs.push(
+          "system",
+          `[version-hub] Background pre-staging full .deb for upstream staged slot v${ver}...`,
+        );
+
+        try {
+          await this.downloadAndStageVersion(ver, targetDir, abortController.signal, {
+            silentBackground: true,
+          });
+          this.prestageFailures.delete(ver);
+          upgraded.push(ver);
+          this.supervisor.logs.push(
+            "system",
+            `[version-hub] Background pre-staging full .deb completed for upstream staged slot v${ver}.`,
+          );
+        } catch (err) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          const prev = this.prestageFailures.get(ver);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          this.prestageFailures.set(ver, {
+            attempts,
+            nextRetryAt: Date.now() + PRESTAGE_RETRY_BACKOFF_MS,
+          });
+          const secrets = extractRuntimeSecrets(this.configStore.get());
+          const formatted = sanitizeLogLine(formatTransferError(err), secrets, 512);
+          this.supervisor.logs.push(
+            "system",
+            `[version-hub] Warning: background pre-staging full .deb for upstream staged slot v${ver} failed (attempt ${attempts}/${PRESTAGE_MAX_ATTEMPTS}): ${formatted}`,
+          );
+        }
+      }
+    };
+
+    const passPromise = runPass().finally(() => {
+      if (this.backgroundPrestagePromise === passPromise) {
+        this.backgroundPrestagePromise = null;
+      }
+      if (this.backgroundPrestageAbort === abortController) {
+        this.backgroundPrestageAbort = null;
+      }
+      this.backgroundPrestaging = false;
+    });
+    this.backgroundPrestagePromise = passPromise;
+    await passPromise;
+    return upgraded;
+  }
+
   public async getOverview(forceRefresh = false): Promise<VersionsOverview> {
     const cfg = this.configStore.get();
     const channel = cfg.releaseChannel;
@@ -970,6 +1249,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     readonly version: string;
     readonly createSnapshotBeforeSwitch: boolean;
   }): Promise<VersionsOverview> {
+    this.assertNotBusy();
+    await this.cancelBackgroundPrestageAndWait();
     this.prepareSwitchLock(input.version);
     await this.executeSwitchPipeline(input);
     return this.getOverview(false);
@@ -983,6 +1264,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       };
       err.statusCode = 400;
       throw err;
+    }
+
+    if (this.backgroundPrestaging) {
+      this.backgroundPrestageAbort?.abort();
     }
 
     const knownSizeBytes = this.lookupCachedAssetSizeBytes(version);
@@ -1020,6 +1305,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     readonly createSnapshotBeforeSwitch: boolean;
   }): Promise<void> {
     try {
+      await this.cancelBackgroundPrestageAndWait();
       const targetDir = path.join(this.versionsDir, input.version);
       const markerPath = path.join(targetDir, ".install-complete");
       const alreadyInstalled =
@@ -1077,6 +1363,14 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       err.statusCode = 409;
       throw err;
     }
+    await this.cancelBackgroundPrestageAndWait();
+    if (this.switching) {
+      const err = new Error("Cannot delete versions while a version switch is in progress.") as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 409;
+      throw err;
+    }
     const active = await this.readCurrentLinkedVersion();
     if (active === version) {
       const err = new Error("Cannot delete the currently active version.") as Error & {
@@ -1092,10 +1386,19 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       err.statusCode = 400;
       throw err;
     }
-    const dir = path.join(this.versionsDir, version);
-    await fs.rm(dir, { recursive: true, force: true });
-    await this.syncInstalledRuntimePins().catch(() => undefined);
-    return this.getOverview(false);
+    this.removingVersionCount += 1;
+    try {
+      const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false);
+      if (safeHierarchy) {
+        const dir = path.join(this.versionsDir, version);
+        await fs.rm(dir, { recursive: true, force: true });
+        this.prestageFailures.delete(version);
+        await this.syncInstalledRuntimePins().catch(() => undefined);
+      }
+      return this.getOverview(false);
+    } finally {
+      this.removingVersionCount = Math.max(0, this.removingVersionCount - 1);
+    }
   }
 
   public async activateVersionWithRollback(
@@ -1260,7 +1563,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           if (err instanceof Error && /^HTTP 4\d\d$/.test(err.message)) {
             break;
           }
-          await new Promise((r) => setTimeout(r, 600 * (i + 1)));
+          await sleepWithSignal(600 * (i + 1), signal);
         }
       }
     }
@@ -1346,7 +1649,9 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     version: string,
     targetDir: string,
     signal?: AbortSignal,
+    options?: { readonly silentBackground?: boolean },
   ): Promise<void> {
+    const silentBackground = options?.silentBackground === true;
     const baseUrl =
       this.configStore.get().releaseBaseUrl ||
       "https://github.com/pingdotgg/t3code/releases/download";
@@ -1359,9 +1664,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     // Stage downloads & unpack inside 0700 root-owned T3GW_DATA_DIR/.staging to prevent TOCTOU races
     const stagingRoot = path.join(this.gatewayEnv.T3GW_DATA_DIR, ".staging");
     await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
-    await fs.mkdir(this.versionsDir, { recursive: true, mode: 0o755 });
-    await this.chownItemToCoderIfRoot(path.dirname(this.versionsDir));
-    await this.chownItemToCoderIfRoot(this.versionsDir);
+    await this.ensureSafeRuntimeHierarchy(true);
     const stageDir = path.join(
       stagingRoot,
       `ver-${version}-${crypto.randomBytes(4).toString("hex")}`,
@@ -1404,16 +1707,18 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       // 2. Stream archive directly to disk with automatic HTTP Range resume
       const archivePath = path.join(stageDir, assetName);
       const assetUrl = buildReleaseAssetUrl(baseUrl, `v${version}`, assetName);
-      this.supervisor.logs.push(
-        "system",
-        `[versions] Downloading ${assetName}${expectedSizeBytes ? ` (${roundMb(expectedSizeBytes)} MB)` : ""}...`,
-      );
-      this.updateProgress(version, "downloading", {
-        downloadedMb: 0,
-        totalMb: expectedSizeBytes ? roundMb(expectedSizeBytes) : null,
-        percent: 0,
-        attempt: 1,
-      });
+      if (!silentBackground) {
+        this.supervisor.logs.push(
+          "system",
+          `[versions] Downloading ${assetName}${expectedSizeBytes ? ` (${roundMb(expectedSizeBytes)} MB)` : ""}...`,
+        );
+        this.updateProgress(version, "downloading", {
+          downloadedMb: 0,
+          totalMb: expectedSizeBytes ? roundMb(expectedSizeBytes) : null,
+          percent: 0,
+          attempt: 1,
+        });
+      }
 
       await downloadArchiveResumable({
         url: assetUrl,
@@ -1422,6 +1727,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         env: this.buildOutboundTransferEnv(),
         ...(signal ? { signal } : {}),
         onProgress: ({ downloadedBytes, totalBytes, attempt }) => {
+          if (silentBackground) return;
           const pct =
             totalBytes && totalBytes > 0
               ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
@@ -1434,11 +1740,15 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           });
         },
         onRetry: ({ downloadedBytes, totalBytes, attempt, reason }) => {
+          if (signal?.aborted) return;
+          const logTag = silentBackground ? "[version-hub]" : "[versions]";
           this.supervisor.logs.push(
             "system",
-            `[versions] Download interrupted at ${roundMb(downloadedBytes)}${totalBytes ? ` / ${roundMb(totalBytes)}` : ""} MB (${reason}); resuming via HTTP Range (attempt #${attempt})...`,
+            `${logTag} Download interrupted at ${roundMb(downloadedBytes)}${totalBytes ? ` / ${roundMb(totalBytes)}` : ""} MB (${reason}); resuming via HTTP Range (attempt #${attempt})...`,
           );
-          this.updateProgress(version, "downloading", { attempt });
+          if (!silentBackground) {
+            this.updateProgress(version, "downloading", { attempt });
+          }
         },
       });
 
@@ -1446,7 +1756,9 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       if (signal?.aborted) {
         throw new Error("Download aborted");
       }
-      this.updateProgress(version, "verifying", { percent: 100 });
+      if (!silentBackground) {
+        this.updateProgress(version, "verifying", { percent: 100 });
+      }
       if (expectedSha512) {
         const actualSha512 = await computeFileHash(archivePath, "sha512", "base64");
         if (actualSha512 !== expectedSha512) {
@@ -1467,7 +1779,9 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       if (signal?.aborted) {
         throw new Error("Download aborted");
       }
-      this.updateProgress(version, "extracting", { percent: null });
+      if (!silentBackground) {
+        this.updateProgress(version, "extracting", { percent: null });
+      }
       const unpackDir = path.join(stageDir, "unpacked");
       await fs.mkdir(unpackDir, { recursive: true, mode: 0o755 });
 
@@ -1513,34 +1827,51 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
       await fs.chmod(unpackDir, 0o755).catch(() => undefined);
       await writeFileAtomic(path.join(unpackDir, ".install-complete"), `${version}\n`);
-      await this.chownToCoderIfRoot(unpackDir);
 
-      // Stage on destination filesystem (`versionsDir/.staging-slot-*`) so final swap is atomic even across mountpoints
-      const versionsStat = await fs.lstat(this.versionsDir);
-      if (versionsStat.isSymbolicLink() || !versionsStat.isDirectory()) {
-        throw new Error(`Unsafe symlinked versions directory: ${this.versionsDir}`);
+      if (signal?.aborted) {
+        throw new Error("Download aborted");
+      }
+
+      // Stage on destination filesystem (`versionsDir/.staging-slot-*`) while still root-owned (`0700` across EXDEV copy)
+      // so `coder` cannot tamper during cross-mount copy, and final swap is atomic.
+      if (!(await this.ensureSafeRuntimeHierarchy(false))) {
+        throw new Error(`Unsafe runtime directory hierarchy: ${this.versionsDir}`);
       }
       const sameFsStage = path.join(
         this.versionsDir,
         `.staging-slot-${version}-${crypto.randomBytes(4).toString("hex")}`,
       );
-      await fs.rename(unpackDir, sameFsStage).catch(async () => {
-        await fs.cp(unpackDir, sameFsStage, { recursive: true, dereference: false });
-        await this.chownToCoderIfRoot(sameFsStage);
-      });
-
       const previousSlotBackup = path.join(
         this.versionsDir,
-        `.pruned-prev-${version}-${crypto.randomBytes(4).toString("hex")}`,
+        `.cli-bak-${version}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
       );
       try {
-        if (await fileExists(targetDir)) {
+        const movedSameFs = await fs
+          .rename(unpackDir, sameFsStage)
+          .then(() => true)
+          .catch(() => false);
+        if (!movedSameFs) {
+          // Exclusive mkdir (no `recursive: true`) in 0700 root:root mode prevents pre-planted symlink/dir races
+          await fs.mkdir(sameFsStage, { mode: 0o700 });
+          await fs.cp(unpackDir, sameFsStage, { recursive: true, dereference: false });
+          await fs.chmod(sameFsStage, 0o755).catch(() => undefined);
+        }
+        await this.chownToCoderIfRoot(sameFsStage);
+
+        if (signal?.aborted) {
+          throw new Error("Download aborted");
+        }
+
+        const existingTargetStat = await fs.lstat(targetDir).catch(() => null);
+        if (existingTargetStat) {
           await fs.rename(targetDir, previousSlotBackup);
         }
         try {
           await fs.rename(sameFsStage, targetDir);
         } catch (renameErr) {
-          if ((await fileExists(previousSlotBackup)) && !(await fileExists(targetDir))) {
+          const backupStillExists = Boolean(await fs.lstat(previousSlotBackup).catch(() => null));
+          const targetExists = Boolean(await fs.lstat(targetDir).catch(() => null));
+          if (backupStillExists && !targetExists) {
             await fs.rename(previousSlotBackup, targetDir).catch(() => undefined);
           }
           throw renameErr;

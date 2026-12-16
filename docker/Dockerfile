@@ -35,7 +35,7 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.2.5
+ARG SUITE_VERSION=0.2.6
 LABEL org.opencontainers.image.version="${SUITE_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -254,8 +254,12 @@ RUN set -eux; \
     yml_suffix="$([ "${deb_arch}" = "arm64" ] && echo '-arm64' || echo '')"; \
     yml_file="${yml_prefix}-linux${yml_suffix}.yml"; \
     base_url="https://github.com/pingdotgg/t3code/releases/download/v${ver}"; \
-    curl -fsSL "${base_url}/${yml_file}" -o /tmp/t3-deb/meta.yml; \
-    curl -fsSL "${base_url}/${deb_file}" -o "/tmp/t3-deb/${deb_file}"; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${base_url}/${yml_file}" -o /tmp/t3-deb/meta.yml; \
+    for attempt in 1 2 3 4 5 6 7 8; do \
+      curl -fSL -C - --connect-timeout 20 --speed-time 30 --speed-limit 1024 "${base_url}/${deb_file}" -o "/tmp/t3-deb/${deb_file}" && break; \
+      echo "Retrying ${deb_file} download via HTTP Range (attempt ${attempt})..." >&2; \
+      sleep 2; \
+    done; \
     node /usr/local/share/verify-deb-sha512.mjs /tmp/t3-deb/meta.yml "/tmp/t3-deb/${deb_file}" "${deb_file}"; \
     dpkg-deb -x "/tmp/t3-deb/${deb_file}" /opt/t3-seed/slot; \
     app_dir="$(find /opt/t3-seed/slot/opt -mindepth 1 -maxdepth 1 -type d | head -n 1)"; \
