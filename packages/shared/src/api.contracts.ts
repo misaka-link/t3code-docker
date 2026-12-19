@@ -164,6 +164,7 @@ export const VersionSwitchPhaseEnum = z.enum([
   "extracting",
   "snapshotting",
   "activating",
+  "migrating",
 ]);
 export type VersionSwitchPhase = z.infer<typeof VersionSwitchPhaseEnum>;
 
@@ -194,6 +195,8 @@ export const VersionsOverviewSchema = z.object({
   switchProgress: VersionSwitchProgressSchema.nullable().optional(),
   lastOperationError: z.string().nullable(),
   remoteFetchError: z.string().nullable().optional(),
+  activeTask: BackgroundTaskSummarySchema.nullable().optional(),
+  lastTask: BackgroundTaskSummarySchema.nullable().optional(),
 });
 export type VersionsOverview = z.infer<typeof VersionsOverviewSchema>;
 

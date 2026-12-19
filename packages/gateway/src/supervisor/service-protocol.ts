@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileExists } from "../utils/atomic-fs.js";
@@ -49,6 +50,10 @@ export type ServiceLauncherChildMessage =
     }
   | {
       readonly type: "prepared";
+      readonly updateId: string;
+    }
+  | {
+      readonly type: "migrating";
       readonly updateId: string;
     };
 
@@ -126,12 +131,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const SAFE_UPDATE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isSafeUpdateId(id: string): boolean {
+  return (
+    SAFE_UPDATE_ID_RE.test(id) &&
+    !id.includes("..") &&
+    !id.includes(".staging") &&
+    !id.endsWith(".retained")
+  );
+}
+
 function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
   if (!isRecord(value)) return undefined;
   const { id, fromVersion, targetVersion, status } = value;
   if (
     typeof id !== "string" ||
-    id.trim() === "" ||
+    !isSafeUpdateId(id) ||
     typeof fromVersion !== "string" ||
     !isExactServiceVersion(fromVersion) ||
     typeof targetVersion !== "string" ||
@@ -247,15 +263,238 @@ export function decodeServiceLauncherChildMessage(
   ) {
     return { type: value.type, targetVersion: value.targetVersion, dbPath: value.dbPath };
   }
-  return value.type === "prepared" && typeof value.updateId === "string"
+  return (value.type === "prepared" || value.type === "migrating") &&
+    typeof value.updateId === "string"
     ? { type: value.type, updateId: value.updateId }
     : undefined;
 }
 
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
+const BACKUP_DB_SUFFIXES = ["", "-wal"] as const;
+const LIVE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 const RESTORE_MARKER = ".restore-pending";
 const ONLINE_BACKUP_WAL_HEADROOM_BYTES = 2 * 128 * 1024 * 1024;
 const GIB = 1024 ** 3;
+
+interface MinimalDatabaseSync {
+  exec(sql: string): void;
+  prepare(sql: string): { get(): Record<string, unknown> | undefined };
+  close(): void;
+}
+
+interface MinimalNodeSqliteModule {
+  readonly DatabaseSync?: new (location: string) => MinimalDatabaseSync;
+}
+
+async function loadNodeSqlite(): Promise<
+  (new (location: string) => MinimalDatabaseSync) | undefined
+> {
+  const specifier: string = "node:sqlite";
+  const mod = (await import(specifier).catch(() => undefined)) as
+    | MinimalNodeSqliteModule
+    | undefined;
+  return typeof mod?.DatabaseSync === "function" ? mod.DatabaseSync : undefined;
+}
+
+function isSqliteBusyError(err: unknown): boolean {
+  const code = (err as { errcode?: unknown } | null)?.errcode;
+  if (typeof code === "number" && ((code & 0xff) === 5 || (code & 0xff) === 6)) {
+    return true;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message);
+}
+
+function shouldDropToCoder(coderUser?: string): coderUser is string {
+  return (
+    process.platform === "linux" &&
+    Boolean(coderUser) &&
+    typeof process.getuid === "function" &&
+    process.getuid() === 0
+  );
+}
+
+let cachedCoderIds: { user: string; uid: number; gid: number } | null = null;
+
+async function resolveCoderIds(
+  coderUser?: string,
+): Promise<{ uid: number; gid: number } | null> {
+  if (!shouldDropToCoder(coderUser)) return null;
+  if (cachedCoderIds && cachedCoderIds.user === coderUser) {
+    return { uid: cachedCoderIds.uid, gid: cachedCoderIds.gid };
+  }
+  const readId = (flag: "-u" | "-g") =>
+    new Promise<number | null>((resolve) => {
+      execFile("id", [flag, coderUser], (err, stdout) => {
+        if (err) return resolve(null);
+        const parsed = Number.parseInt(stdout.trim(), 10);
+        resolve(Number.isFinite(parsed) && parsed >= 0 ? parsed : null);
+      });
+    });
+  const [uid, gid] = await Promise.all([readId("-u"), readId("-g")]);
+  if (uid === null || gid === null) return null;
+  cachedCoderIds = { user: coderUser, uid, gid };
+  return { uid, gid };
+}
+
+async function tryLockDatabaseExclusiveAsCoder(
+  dbPath: string,
+  coderUser: string,
+  waitMs: number,
+): Promise<(() => void) | "busy" | undefined> {
+  const script = `
+const fs = require("node:fs");
+const dbPath = process.argv[1];
+const waitMs = Number(process.argv[2]) || 0;
+if (!fs.existsSync(dbPath)) { process.stdout.write("NONE\\n"); process.exit(0); }
+(async () => {
+  const mod = await import("node:sqlite").catch(() => null);
+  if (!mod || typeof mod.DatabaseSync !== "function") { process.stdout.write("NONE\\n"); process.exit(0); }
+  const deadline = Date.now() + Math.max(0, waitMs);
+  for (;;) {
+    let db;
+    try {
+      db = new mod.DatabaseSync(dbPath);
+      db.exec("PRAGMA locking_mode = EXCLUSIVE");
+      const row = db.prepare("PRAGMA journal_mode = DELETE").get();
+      if (String((row && row.journal_mode) || "").toLowerCase() === "delete") {
+        db.exec("BEGIN EXCLUSIVE");
+        process.stdout.write("LOCKED\\n");
+        const clean = () => { try { db.close(); } catch {} process.exit(0); };
+        process.stdin.resume();
+        process.stdin.once("end", clean);
+        process.stdin.once("close", clean);
+        process.once("SIGTERM", clean);
+        return;
+      }
+      db.close();
+    } catch (err) {
+      try { if (db) db.close(); } catch {}
+      const code = err && err.errcode;
+      const msg = err && err.message ? err.message : String(err);
+      const busy = (typeof code === "number" && ((code & 0xff) === 5 || (code & 0xff) === 6)) || /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg);
+      if (!busy) { process.stdout.write("NONE\\n"); process.exit(0); }
+    }
+    if (Date.now() >= deadline) { process.stdout.write("BUSY\\n"); process.exit(0); }
+    await new Promise((r) => setTimeout(r, Math.min(100, Math.max(1, deadline - Date.now()))));
+  }
+})().catch(() => { process.stdout.write("NONE\\n"); process.exit(0); });
+`;
+  return new Promise((resolve) => {
+    const child = spawn(
+      "gosu",
+      [coderUser, process.execPath, "-e", script, dbPath, String(waitMs)],
+      { stdio: ["pipe", "pipe", "ignore"] },
+    );
+    let settled = false;
+    let buf = "";
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve(undefined);
+    }, Math.max(5_000, waitMs + 4_000));
+
+    const finish = (outcome: (() => void) | "busy" | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const token = buf.slice(0, nl).trim();
+      if (token === "LOCKED") {
+        let closed = false;
+        finish(() => {
+          if (closed) return;
+          closed = true;
+          try {
+            child.stdin?.end();
+            child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+        });
+      } else if (token === "BUSY") {
+        finish("busy");
+      } else {
+        finish(undefined);
+      }
+    });
+    child.once("error", () => finish(undefined));
+    child.once("close", () => finish(undefined));
+  });
+}
+
+export async function tryLockDatabaseExclusive(
+  dbPath: string,
+  waitMs = 2_500,
+  coderUser?: string,
+): Promise<(() => void) | "busy" | undefined> {
+  if (shouldDropToCoder(coderUser)) {
+    return tryLockDatabaseExclusiveAsCoder(dbPath, coderUser, waitMs);
+  }
+  if (!(await fileExists(dbPath))) {
+    return undefined;
+  }
+  const DatabaseSync = await loadNodeSqlite();
+  if (!DatabaseSync) {
+    return undefined;
+  }
+
+  const deadline = Date.now() + Math.max(0, waitMs);
+  for (;;) {
+    let db: MinimalDatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec("PRAGMA locking_mode = EXCLUSIVE");
+      const row = db.prepare("PRAGMA journal_mode = DELETE").get();
+      if (String(row?.journal_mode ?? "").toLowerCase() === "delete") {
+        db.exec("BEGIN EXCLUSIVE");
+        const lockedDb = db;
+        db = undefined;
+        let closed = false;
+        return () => {
+          if (closed) return;
+          closed = true;
+          try {
+            lockedDb.close();
+          } catch {
+            // ignore close errors
+          }
+        };
+      }
+      db.close();
+      db = undefined;
+    } catch (err) {
+      try {
+        db?.close();
+      } catch {
+        // ignore close errors
+      }
+      db = undefined;
+      if (!isSqliteBusyError(err)) {
+        return undefined;
+      }
+    }
+
+    if (Date.now() >= deadline) {
+      return "busy";
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))),
+    );
+  }
+}
 
 export function serviceStateMirrorPath(t3HomeDir: string): string {
   return path.join(t3HomeDir, "runtime", SERVICE_STATE_FILE);
@@ -274,7 +513,34 @@ export function databaseBackupRootDir(gatewayDataDir: string): string {
 }
 
 export function databaseBackupDir(gatewayDataDir: string, updateId: string): string {
-  return path.join(databaseBackupRootDir(gatewayDataDir), updateId);
+  if (!isSafeUpdateId(updateId)) {
+    throw new Error(`Unsafe update identifier for database backup path: ${updateId}`);
+  }
+  const root = databaseBackupRootDir(gatewayDataDir);
+  const resolved = path.join(root, updateId);
+  if (!isStrictlyInsideDirectory(root, resolved)) {
+    throw new Error(`Database backup directory escapes backup root: ${resolved}`);
+  }
+  return resolved;
+}
+
+function resolveSafeBackupDir(
+  t3HomeDir: string,
+  updateId: string,
+  gatewayDataDir?: string,
+): string {
+  if (gatewayDataDir) {
+    return databaseBackupDir(gatewayDataDir, updateId);
+  }
+  if (!isSafeUpdateId(updateId)) {
+    throw new Error(`Unsafe update identifier for database backup path: ${updateId}`);
+  }
+  const root = path.join(t3HomeDir, "runtime", "db-backup");
+  const resolved = path.join(root, updateId);
+  if (!isStrictlyInsideDirectory(root, resolved)) {
+    throw new Error(`Database backup directory escapes backup root: ${resolved}`);
+  }
+  return resolved;
 }
 
 function databaseBackupFile(backupDir: string, suffix: (typeof DB_FILE_SUFFIXES)[number]): string {
@@ -305,7 +571,8 @@ export async function chownPathToCoderIfRoot(
 }
 
 async function syncFile(filePath: string): Promise<void> {
-  const handle = await fs.open(filePath, "r+");
+  const flags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(filePath, flags);
   try {
     await handle.sync();
   } finally {
@@ -480,7 +747,7 @@ export async function validateSafeCoderDatabasePath(
     throw new Error("Database symlink target escapes $T3CODE_HOME/userdata.");
   }
 
-  for (const suffix of DB_FILE_SUFFIXES) {
+  for (const suffix of [...DB_FILE_SUFFIXES, "-journal"] as const) {
     const checkPath = suffix === "" ? resolvedTarget : `${resolvedTarget}${suffix}`;
     const st = await fs.lstat(checkPath).catch((err: unknown) => {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -488,6 +755,18 @@ export async function validateSafeCoderDatabasePath(
     });
     if (st && (st.isSymbolicLink() || !st.isFile())) {
       throw new Error(`Database target ${checkPath} is not a regular file.`);
+    }
+  }
+  if (normalizedRequested !== resolvedTarget) {
+    for (const suffix of LIVE_SIDECAR_SUFFIXES) {
+      const checkSidecar = `${normalizedRequested}${suffix}`;
+      const st = await fs.lstat(checkSidecar).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      });
+      if (st && (st.isSymbolicLink() || !st.isFile())) {
+        throw new Error(`Database target ${checkSidecar} is not a regular file.`);
+      }
     }
   }
 
@@ -508,12 +787,15 @@ export async function readPersistedServiceState(
         return undefined;
       }
     }
-    // Never fall back to coder-writable mirror for `pending` updates (which carry `dbPath`)
+    // Never trust `update` records from coder-writable mirror (only adopt activeVersion)
     try {
       const rawMirror = await fs.readFile(serviceStateMirrorPath(t3HomeDir), "utf8");
       const parsedMirror = parseServiceState(rawMirror);
       if (parsedMirror && parsedMirror.update?.status !== "pending") {
-        return parsedMirror;
+        return {
+          protocol: parsedMirror.protocol,
+          activeVersion: parsedMirror.activeVersion,
+        };
       }
     } catch {
       return undefined;
@@ -598,7 +880,7 @@ export async function checkDatabaseBackupSpace(
 
   const entries = await fs.readdir(backupRoot).catch(() => []);
   for (const entry of entries) {
-    if (entry.includes(".staging")) {
+    if (entry.includes(".staging") || entry.endsWith(".retained")) {
       await fs.rm(path.join(backupRoot, entry), { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -622,16 +904,133 @@ export async function checkDatabaseBackupSpace(
   return `Not enough free disk space before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`;
 }
 
+async function assertOpenFdInsideDirectory(
+  handle: fs.FileHandle,
+  rootReal: string,
+): Promise<void> {
+  const st = await handle.stat();
+  if (!st.isFile()) {
+    throw new Error("Opened database descriptor is not a regular file.");
+  }
+  if (process.platform === "linux") {
+    const fdPath = await fs.readlink(`/proc/self/fd/${handle.fd}`).catch(() => null);
+    if (fdPath) {
+      const cleanPath = fdPath.replace(/ \(deleted\)$/, "");
+      if (!isStrictlyInsideDirectory(rootReal, cleanPath)) {
+        throw new Error(`Opened database descriptor escaped userdata boundary: ${cleanPath}`);
+      }
+    }
+  }
+}
+
+async function copyBetweenFileHandles(
+  srcHandle: fs.FileHandle,
+  dstHandle: fs.FileHandle,
+): Promise<void> {
+  const buf = Buffer.allocUnsafe(256 * 1024);
+  let position = 0;
+  for (;;) {
+    const { bytesRead } = await srcHandle.read(buf, 0, buf.length, position);
+    if (bytesRead <= 0) break;
+    let offset = 0;
+    while (offset < bytesRead) {
+      const { bytesWritten } = await dstHandle.write(buf, offset, bytesRead - offset);
+      offset += bytesWritten;
+    }
+    position += bytesRead;
+  }
+}
+
+async function copyUserdataSourceNoFollow(
+  sourcePath: string,
+  destBackupPath: string,
+  userdataReal: string,
+): Promise<void> {
+  const readFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+  const srcHandle = await fs.open(sourcePath, readFlags);
+  let dstHandle: fs.FileHandle | undefined;
+  try {
+    await assertOpenFdInsideDirectory(srcHandle, userdataReal);
+    dstHandle = await fs.open(destBackupPath, "wx", 0o600);
+    await copyBetweenFileHandles(srcHandle, dstHandle);
+    await dstHandle.sync();
+  } finally {
+    await dstHandle?.close().catch(() => undefined);
+    await srcHandle.close().catch(() => undefined);
+  }
+}
+
+async function writeBackupIntoUserdataNoFollow(params: {
+  readonly backupSourcePath: string;
+  readonly targetPath: string;
+  readonly userdataReal: string;
+  readonly coderUser?: string | undefined;
+  readonly exclusive: boolean;
+}): Promise<void> {
+  if (!isStrictlyInsideDirectory(params.userdataReal, params.targetPath)) {
+    throw new Error(`Refusing to write database file outside userdata: ${params.targetPath}`);
+  }
+  const writeFlags =
+    fsSync.constants.O_WRONLY |
+    fsSync.constants.O_CREAT |
+    (params.exclusive ? fsSync.constants.O_EXCL : fsSync.constants.O_TRUNC) |
+    (fsSync.constants.O_NOFOLLOW ?? 0);
+
+  const srcHandle = await fs.open(params.backupSourcePath, fsSync.constants.O_RDONLY);
+  let dstHandle: fs.FileHandle | undefined;
+  try {
+    dstHandle = await fs.open(params.targetPath, writeFlags, 0o600);
+    await assertOpenFdInsideDirectory(dstHandle, params.userdataReal);
+    await copyBetweenFileHandles(srcHandle, dstHandle);
+    await dstHandle.chmod(0o600);
+    const coderIds = await resolveCoderIds(params.coderUser);
+    if (coderIds) {
+      await dstHandle.chown(coderIds.uid, coderIds.gid);
+    }
+    await dstHandle.sync();
+  } finally {
+    await dstHandle?.close().catch(() => undefined);
+    await srcHandle.close().catch(() => undefined);
+  }
+}
+
+async function ensureSafeUserdataSubdir(
+  userdataReal: string,
+  targetDir: string,
+  coderUser?: string,
+): Promise<void> {
+  if (targetDir === userdataReal) return;
+  if (!isStrictlyInsideDirectory(userdataReal, targetDir)) {
+    throw new Error(`Database directory escapes userdata boundary: ${targetDir}`);
+  }
+  const rel = path.relative(userdataReal, targetDir);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cursor = userdataReal;
+  for (const seg of parts) {
+    cursor = path.join(cursor, seg);
+    const st = await fs.lstat(cursor).catch((err: unknown) => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    });
+    if (!st) {
+      await fs.mkdir(cursor, { mode: 0o755 });
+      await chownPathToCoderIfRoot(cursor, coderUser, false);
+    } else if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Unsafe non-directory component in database path: ${cursor}`);
+    }
+  }
+}
+
 export async function backupDatabaseForTrial(
   t3HomeDir: string,
   pending: PendingServiceUpdate,
   gatewayDataDir?: string,
 ): Promise<void> {
-  const { resolvedTarget } = await validateSafeCoderDatabasePath(t3HomeDir, pending.dbPath);
-  const rootDir = gatewayDataDir ?? path.join(t3HomeDir, "runtime");
-  const backupDir = gatewayDataDir
-    ? databaseBackupDir(gatewayDataDir, pending.id)
-    : path.join(rootDir, "db-backup", pending.id);
+  const { resolvedTarget, userdataReal } = await validateSafeCoderDatabasePath(
+    t3HomeDir,
+    pending.dbPath,
+  );
+  const backupDir = resolveSafeBackupDir(t3HomeDir, pending.id, gatewayDataDir);
   if (await fileExists(backupDir)) return;
 
   const stagingDir = `${backupDir}.staging.${crypto.randomBytes(4).toString("hex")}`;
@@ -639,7 +1038,7 @@ export async function backupDatabaseForTrial(
   await fs.mkdir(stagingDir, { recursive: true, mode: 0o700 });
 
   try {
-    for (const suffix of DB_FILE_SUFFIXES) {
+    for (const suffix of BACKUP_DB_SUFFIXES) {
       const source = suffix === "" ? resolvedTarget : `${resolvedTarget}${suffix}`;
       if (suffix === "") {
         const st = await fs.lstat(source);
@@ -657,8 +1056,15 @@ export async function backupDatabaseForTrial(
         }
       }
       const dest = databaseBackupFile(stagingDir, suffix);
-      await copyFilePreferReflink(source, dest);
-      await syncFile(dest);
+      try {
+        await copyUserdataSourceNoFollow(source, dest, userdataReal);
+      } catch (err) {
+        if (suffix !== "" && (err as NodeJS.ErrnoException).code === "ENOENT") {
+          await fs.rm(dest, { force: true }).catch(() => undefined);
+          continue;
+        }
+        throw err;
+      }
     }
     await fs.rename(stagingDir, backupDir);
     await syncDirectory(path.dirname(backupDir));
@@ -673,10 +1079,12 @@ export async function isDatabaseRestorePending(
   updateId: string,
   gatewayDataDir?: string,
 ): Promise<boolean> {
-  const dir = gatewayDataDir
-    ? databaseBackupDir(gatewayDataDir, updateId)
-    : path.join(t3HomeDir, "runtime", "db-backup", updateId);
+  const dir = resolveSafeBackupDir(t3HomeDir, updateId, gatewayDataDir);
   return fileExists(path.join(dir, RESTORE_MARKER));
+}
+
+export interface RestoreDatabaseOptions {
+  readonly lockProbe?: (dbPath: string) => Promise<(() => void) | "busy" | undefined>;
 }
 
 export async function restoreDatabaseFromTrialBackup(
@@ -684,21 +1092,24 @@ export async function restoreDatabaseFromTrialBackup(
   pending: PendingServiceUpdate,
   coderUser?: string,
   gatewayDataDir?: string,
+  options?: RestoreDatabaseOptions,
 ): Promise<void> {
-  const dir = gatewayDataDir
-    ? databaseBackupDir(gatewayDataDir, pending.id)
-    : path.join(t3HomeDir, "runtime", "db-backup", pending.id);
+  const dir = resolveSafeBackupDir(t3HomeDir, pending.id, gatewayDataDir);
   if (!(await fileExists(dir))) return;
 
   const mainBackup = databaseBackupFile(dir, "");
   if (!(await fileExists(mainBackup))) {
     throw new Error(`Trial database backup ${dir} is missing primary database file.`);
   }
+  const walBackup = databaseBackupFile(dir, "-wal");
 
   const { requestedPath, resolvedTarget, userdataReal } = await validateSafeCoderDatabasePath(
     t3HomeDir,
     pending.dbPath,
   );
+  if (!isStrictlyInsideDirectory(userdataReal, resolvedTarget)) {
+    throw new Error(`Refusing to restore database file outside userdata: ${resolvedTarget}`);
+  }
 
   const markerPath = path.join(dir, RESTORE_MARKER);
   if (!(await fileExists(markerPath))) {
@@ -706,44 +1117,233 @@ export async function restoreDatabaseFromTrialBackup(
   }
 
   const targetDir = path.dirname(resolvedTarget);
-  await fs.mkdir(targetDir, { recursive: true, mode: 0o755 });
-  await chownPathToCoderIfRoot(targetDir, coderUser, false);
+  await ensureSafeUserdataSubdir(userdataReal, targetDir, coderUser);
   const dirsToSync = new Set<string>([path.dirname(requestedPath), targetDir]);
 
-  for (const suffix of DB_FILE_SUFFIXES) {
-    const livePath = suffix === "" ? requestedPath : `${resolvedTarget}${suffix}`;
-    if (livePath !== `${requestedPath}${suffix}`) {
-      const straySidecar = `${requestedPath}${suffix}`;
-      if (isStrictlyInsideDirectory(userdataReal, straySidecar)) {
-        await fs.rm(straySidecar, { force: true });
+  const unlinkSafeNonDir = async (candidate: string): Promise<void> => {
+    if (!isStrictlyInsideDirectory(userdataReal, candidate)) return;
+    const st = await fs.lstat(candidate).catch((err: unknown) => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    });
+    if (!st) return;
+    if (st.isDirectory()) {
+      throw new Error(`Refusing to unlink directory at database sidecar path: ${candidate}`);
+    }
+    await fs.unlink(candidate).catch((err: unknown) => {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    });
+  };
+
+  const removeLiveSidecars = async (): Promise<void> => {
+    for (const suffix of LIVE_SIDECAR_SUFFIXES) {
+      await unlinkSafeNonDir(`${resolvedTarget}${suffix}`);
+      if (resolvedTarget !== requestedPath) {
+        await unlinkSafeNonDir(`${requestedPath}${suffix}`);
       }
     }
-    const backupSource = databaseBackupFile(dir, suffix);
-    if (await fileExists(backupSource)) {
-      const writeTarget = suffix === "" ? resolvedTarget : livePath;
-      if (!isStrictlyInsideDirectory(userdataReal, writeTarget)) {
-        throw new Error(`Refusing to restore database file outside userdata: ${writeTarget}`);
-      }
-      const existing = await fs.lstat(writeTarget).catch((err: unknown) => {
+  };
+
+  const lockProbe =
+    options?.lockProbe ?? ((p: string) => tryLockDatabaseExclusive(p, 2_500, coderUser));
+  const lock = process.platform === "win32" ? undefined : await lockProbe(resolvedTarget);
+
+  if (lock !== "busy") {
+    try {
+      await removeLiveSidecars();
+
+      const existingMain = await fs.lstat(resolvedTarget).catch((err: unknown) => {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw err;
       });
-      if (existing && (existing.isSymbolicLink() || existing.isDirectory())) {
-        throw new Error(`Refusing to overwrite non-regular file at ${writeTarget}`);
+      if (existingMain && (existingMain.isSymbolicLink() || existingMain.isDirectory())) {
+        throw new Error(`Refusing to overwrite non-regular file at ${resolvedTarget}`);
       }
-      await copyFilePreferReflink(backupSource, writeTarget);
-      await fs.chmod(writeTarget, 0o600);
-      await chownPathToCoderIfRoot(writeTarget, coderUser, false);
-      await syncFile(writeTarget);
-      dirsToSync.add(path.dirname(writeTarget));
-    } else {
-      await fs.rm(livePath, { force: true });
+      await writeBackupIntoUserdataNoFollow({
+        backupSourcePath: mainBackup,
+        targetPath: resolvedTarget,
+        userdataReal,
+        coderUser,
+        exclusive: false,
+      });
+
+      if (await fileExists(walBackup)) {
+        const targetWal = `${resolvedTarget}-wal`;
+        const existingWal = await fs.lstat(targetWal).catch((err: unknown) => {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+          throw err;
+        });
+        if (existingWal && (existingWal.isSymbolicLink() || existingWal.isDirectory())) {
+          throw new Error(`Refusing to overwrite non-regular file at ${targetWal}`);
+        }
+        await writeBackupIntoUserdataNoFollow({
+          backupSourcePath: walBackup,
+          targetPath: targetWal,
+          userdataReal,
+          coderUser,
+          exclusive: false,
+        });
+        dirsToSync.add(path.dirname(targetWal));
+      }
+    } finally {
+      if (typeof lock === "function") {
+        lock();
+      }
     }
+
+    await syncFile(resolvedTarget);
+    for (const syncDir of dirsToSync) {
+      await syncDirectory(syncDir);
+    }
+    return;
+  }
+
+  // Concurrent holder still has resolvedTarget open:
+  // 1. Fold mainBackup + walBackup inside private 0700 backup directory (never inside coder-writable userdata!).
+  const foldDir = `${dir}.fold.${crypto.randomBytes(6).toString("hex")}`;
+  await fs.rm(foldDir, { recursive: true, force: true }).catch(() => undefined);
+  await fs.mkdir(foldDir, { recursive: true, mode: 0o700 });
+
+  const safeId = pending.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const staged = `${resolvedTarget}.restore-${safeId}.${crypto.randomBytes(4).toString("hex")}`;
+  if (!isStrictlyInsideDirectory(userdataReal, staged)) {
+    await fs.rm(foldDir, { recursive: true, force: true }).catch(() => undefined);
+    throw new Error(`Refusing to stage database restore outside userdata: ${staged}`);
+  }
+
+  const removeStaged = async (): Promise<void> => {
+    for (const suffix of ["", ...LIVE_SIDECAR_SUFFIXES] as const) {
+      await unlinkSafeNonDir(`${staged}${suffix}`).catch(() => undefined);
+    }
+  };
+
+  try {
+    const foldedMain = path.join(foldDir, "database");
+    await copyFilePreferReflink(mainBackup, foldedMain);
+    await fs.chmod(foldedMain, 0o600);
+
+    if (await fileExists(walBackup)) {
+      const foldedWal = `${foldedMain}-wal`;
+      await copyFilePreferReflink(walBackup, foldedWal);
+      await fs.chmod(foldedWal, 0o600);
+
+      const DatabaseSync = await loadNodeSqlite();
+      if (!DatabaseSync) {
+        throw new Error(
+          "Cannot fold WAL backup during concurrent database restore: node:sqlite is unavailable.",
+        );
+      }
+      let db: MinimalDatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(foldedMain);
+        const res = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+        if (Number(res?.busy ?? 0) !== 0) {
+          throw new Error(`WAL checkpoint on folded restore ${foldedMain} reported busy.`);
+        }
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+
+      const walStat = await fs.lstat(foldedWal).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      });
+      if (walStat && walStat.size !== 0) {
+        throw new Error(
+          `WAL checkpoint on folded restore ${foldedMain} left ${walStat.size} uncheckpointed bytes.`,
+        );
+      }
+      await fs.rm(foldedWal, { force: true });
+      await fs.rm(`${foldedMain}-shm`, { force: true });
+    }
+
+    // 2. Write folded single-file DB into userdata with O_EXCL | O_NOFOLLOW + /proc/self/fd validation + fchown.
+    await removeStaged();
+    await writeBackupIntoUserdataNoFollow({
+      backupSourcePath: foldedMain,
+      targetPath: staged,
+      userdataReal,
+      coderUser,
+      exclusive: true,
+    });
+
+    const unlockStaged = await lockProbe(staged);
+    if (unlockStaged === "busy") {
+      throw new Error(`Could not lock staged restore ${staged}`);
+    }
+    try {
+      const stagedStat = await fs.lstat(staged);
+      if (stagedStat.isSymbolicLink() || !stagedStat.isFile()) {
+        throw new Error(`Staged database restore ${staged} was tampered with.`);
+      }
+      const existingTarget = await fs.lstat(resolvedTarget).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      });
+      if (existingTarget && (existingTarget.isSymbolicLink() || existingTarget.isDirectory())) {
+        throw new Error(`Refusing to overwrite non-regular file at ${resolvedTarget}`);
+      }
+      await fs.rename(staged, resolvedTarget);
+      await removeLiveSidecars();
+    } finally {
+      if (typeof unlockStaged === "function") {
+        unlockStaged();
+      }
+    }
+
+    for (const suffix of LIVE_SIDECAR_SUFFIXES) {
+      await unlinkSafeNonDir(`${staged}${suffix}`).catch(() => undefined);
+    }
+    await syncFile(resolvedTarget);
+  } catch (err) {
+    await removeStaged().catch(() => undefined);
+    throw err;
+  } finally {
+    await fs.rm(foldDir, { recursive: true, force: true }).catch(() => undefined);
   }
 
   for (const syncDir of dirsToSync) {
     await syncDirectory(syncDir);
   }
+}
+
+export async function retainDatabaseTrialBackup(
+  t3HomeDir: string,
+  updateId: string,
+  reason?: string,
+  gatewayDataDir?: string,
+): Promise<void> {
+  const dir = resolveSafeBackupDir(t3HomeDir, updateId, gatewayDataDir);
+  const existing = await fs.lstat(dir).catch(() => null);
+  if (!existing) return;
+
+  const retainedDir = `${dir}.retained`;
+  const existingRetained = await fs.lstat(retainedDir).catch(() => null);
+  if (existingRetained) {
+    const stagingDir = `${retainedDir}.staging.${crypto.randomBytes(4).toString("hex")}`;
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    const renamed = await fs
+      .rename(retainedDir, stagingDir)
+      .then(() => true)
+      .catch(() => false);
+    if (renamed) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    } else {
+      await fs.rm(retainedDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  await fs.rename(dir, retainedDir);
+  await fs
+    .writeFile(path.join(retainedDir, ".retained-reason"), `${reason ?? "rollback"}\n`, {
+      mode: 0o600,
+    })
+    .catch(() => undefined);
+  await syncDirectory(path.dirname(dir)).catch(() => undefined);
 }
 
 export async function discardDatabaseTrialBackup(
@@ -752,9 +1352,7 @@ export async function discardDatabaseTrialBackup(
   gatewayDataDir?: string,
   rmFn: typeof fs.rm = fs.rm,
 ): Promise<void> {
-  const dir = gatewayDataDir
-    ? databaseBackupDir(gatewayDataDir, updateId)
-    : path.join(t3HomeDir, "runtime", "db-backup", updateId);
+  const dir = resolveSafeBackupDir(t3HomeDir, updateId, gatewayDataDir);
   const existing = await fs.lstat(dir).catch(() => null);
   if (!existing) return;
 

@@ -62,6 +62,7 @@ export const zhCN = {
     phases: {
       running: "执行中…",
       installing: "正在下载安装…",
+      downloading: "正在流式下载安装包…",
       removing: "正在卸载清理…",
       reshimming: "正在刷新 shims 路径…",
       syncing: "正在同步配置…",
@@ -70,6 +71,9 @@ export const zhCN = {
       "backing-up": "正在一致性备份数据…",
       archiving: "正在压缩归档…",
       extracting: "正在安全解包…",
+      snapshotting: "正在创建切换前快照…",
+      activating: "正在切换并校验健康探针…",
+      migrating: "正在执行数据库迁移…",
       restoring: "正在停服还原数据…",
       restarting: "正在平滑重启服务…",
       cancelling: "正在中止任务…",
@@ -186,7 +190,9 @@ export const zhCN = {
       extracting: "正在解压隔离版本槽位…",
       snapshotting: "正在创建切换前自动配置快照…",
       activating: "正在平滑重启并等待健康探针验收…",
+      migrating: "正在执行数据库架构迁移（长迁移心跳自动续期中）…",
     },
+    viewLiveLogsBtn: "实时日志",
     resumeBadge: "断点续传 #",
   },
   connect: {

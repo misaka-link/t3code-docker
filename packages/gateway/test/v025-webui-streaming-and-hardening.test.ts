@@ -149,7 +149,7 @@ describe("v0.2.5 WebUI Streaming Tasks, Toolchain Fixes & Security Hardening", (
 
   describe("1. Log sanitization, ANSI/OSC stripping, CR folding & streaming decoder", () => {
     it("redacts proxy credentials, auth headers, signed query tokens, customVars secrets, and strips ANSI/OSC", async () => {
-      expect(SUITE_VERSION).toBe("0.2.7");
+      expect(SUITE_VERSION).toBe("0.2.8");
 
       const dirty =
         "\x1b]8;;https://example.com\x07\x1b[32mFetching\x1b[0m http://alice:s3cr3tPass@proxy.local:8080 " +

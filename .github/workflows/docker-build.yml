@@ -75,6 +75,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve latest upstream T3 Code stable version
+        id: t3_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH_ARGS=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+          VER="$(curl -fsSL --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json" "${AUTH_ARGS[@]}" https://api.github.com/repos/pingdotgg/t3code/releases/latest | jq -r '.tag_name // empty' | sed -E 's/^v//' || true)"
+          if ! [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            VER="$(curl -fsSL --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json" "${AUTH_ARGS[@]}" 'https://api.github.com/repos/pingdotgg/t3code/releases?per_page=30' | jq -r '[.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))][0].tag_name // empty' | sed -E 's/^v//' || true)"
+          fi
+          if ! [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Failed to resolve upstream stable T3 Code version" >&2
+            exit 1
+          fi
+          echo "Resolved upstream T3 Code stable version: ${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push by digest (push/dispatch)
         if: github.event_name != 'pull_request'
         id: build
@@ -84,6 +105,9 @@ jobs:
           file: docker/Dockerfile
           target: ${{ matrix.variant }}
           platforms: ${{ matrix.platform }}
+          build-args: |
+            SUITE_VERSION=0.2.8
+            T3_VERSION=${{ steps.t3_release.outputs.version }}
           provenance: false
           sbom: false
           outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.meta.outputs.image_lc }},push-by-digest=true,name-canonical=true,push=true
@@ -98,6 +122,9 @@ jobs:
           file: docker/Dockerfile
           target: ${{ matrix.variant }}
           platforms: ${{ matrix.platform }}
+          build-args: |
+            SUITE_VERSION=0.2.8
+            T3_VERSION=${{ steps.t3_release.outputs.version }}
           provenance: false
           sbom: false
           push: false

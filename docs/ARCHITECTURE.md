@@ -144,7 +144,7 @@ sequenceDiagram
 
 ### 4.1 `T3ProcessSupervisor`（核心进程守护与 Protocol 4 联动状态机）
 - **明确状态机**：`stopped` → `starting` → `healthy` → `restarting` | `updating` | `maintenance`（供快照还原与 `t3 doctor` 独占停服锁使用）→ `degraded`（异常崩溃指数退避自愈重启：`1s -> 2s -> 4s -> 10s`）。
-- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级）。权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离，同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed` 并立即原子销毁试运行 SQLite 临时备份（对齐上游 PR `#54316` 空间释放语义），若在提交前超时或崩溃则自动回滚数据库与版本软链。
+- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级），并支持 `migrating` 长耗时数据库迁移心跳续租（保障 >30 分钟大库 SQLite 升级不被启动超时误杀）。权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离（基于 `node:sqlite` 独占锁与 WAL 折叠实现并发安全快照及原子回滚还原），同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed` 并立即原子销毁试运行 SQLite 临时备份（对齐上游 PR `#54316` 空间释放语义），若在提交前超时或崩溃则自动回滚数据库（同时将故障库转存为 `.retained` 保留副本防丢数据）与版本软链。
 - **就绪与健康探针**：轮询 `GET http://127.0.0.1:3773/.well-known/t3/environment`，同步提取 `environmentId` 与精确的 `sessionCookieName`。
 - **可观测性**：内置固定容量环形日志缓冲（RingBuffer 2000 行）+ `/_t3gw/api/supervisor/logs/stream` SSE 实时流推送；集成一键运行 `t3 doctor --fix` 数据库空间回收。
 
@@ -161,7 +161,7 @@ sequenceDiagram
   3. 下载并校验 `SHA256SUMS`，原子移动至 `versions/<targetVer>`；
   4. 获取 Supervisor 切换锁，平滑停止旧版 `t3 serve`（若 VNC 桌面内开着 T3 桌面版客户端则平滑重启该窗口）；
   5. 原子切换 `current` 软链并拉起新版 `t3 serve`；
-  6. **30 秒健康探针验收**：若新版在超时内连续崩溃或未通过探针，**自动将 `current` 切回原版本并重新拉起服务**，同时向后台推送回滚诊断日志。
+  6. **健康探针验收与实时任务日志流**：版本下载、切换及跨端联动 `selfUpdate` 全链路推送 SSE 实时任务日志（控制台 `TaskDrawer` 实时呈现进度与诊断）；若新版在超时内连续崩溃或未通过探针（`migrating` 迁移心跳期间自动续期），**自动将 `current` 切回原版本、原子回滚 SQLite 并重新拉起服务**。
 
 ### 4.3 `DesktopSupervisor`（按需休眠虚拟桌面、双端共生与浏览器语言同步）
 - **能力硬边界**：由构建期烘焙的只读环境变量 `T3GW_VARIANT=full|headless` 派生唯一能力布尔值 `capabilities.desktopSupported`。`headless` 变体装配零开销 Stub。
@@ -212,9 +212,10 @@ sequenceDiagram
 - **双粒度快照**：
   - `config`（轻量配置级）：备份网关设置、`userdata` JSON 配置、自定义主题、Provider 配置与用户编写的 **自定义 Workflows (`$T3CODE_HOME/workflows`)**（自动排除 `.venv`、`node_modules` 等虚拟环境与依赖缓存）；
   - `full`（全量状态级）：额外包含 T3 SQLite 核心数据库（采用 SQLite 在线备份机制生成一致性副本，备份过程无需停服！自动排除可重新下载的 `runtime/versions` 二进制目录、`userdata/bin`、本地 Whisper/VAD/`audio.cpp`/`speech/cleanup` ONNX 模型、worktree 及受管 Provider 二进制缓存以保持快照小巧）。
-- **防呆还原机制**：
+- **防呆还原与跨端偏好同步**：
   - 归档导入前严格执行安全扫描：校验 `manifest.json` 版本与 SHA256、拒绝任何含 `..` 或绝对路径或越界软链的条目（防 Zip-Slip）、限制最大条目数与解压总大小；
-  - 执行还原时强制获取 `T3ProcessSupervisor` 的 `maintenance` 独占锁，平滑停止 `t3 serve` 与桌面客户端，清理残留 `-wal`/`-shm` 文件后原子替换，最后重新拉起服务并过健康探针。
+  - 执行还原时强制获取 `T3ProcessSupervisor` 的 `maintenance` 独占锁，平滑停止 `t3 serve` 与桌面客户端，基于 `node:sqlite` 独占锁与 WAL 折叠清理残留 `-wal`/`-shm` 后原子替换（必要时保留 `.retained` 现场备份），最后重新拉起服务并过健康探针；
+  - 支持 Desktop 与 Web 环境 UI 偏好一键同步（涵盖语音清理授权 `t3code:voice-cleanup-grant:v1`、原始录音开关 `t3code:voice-raw-audio:v1` 与项目最近调用脚本 `t3code:last-invoked-script-by-project` 等键值）。
 
 ---
 
@@ -254,8 +255,9 @@ flowchart LR
 ```
 
 - **GitHub Actions 自动编译与 GHCR 发布地址**（[查看 GitHub Container Registry 镜像主页](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)）：
-  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
-  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）。
+  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.8` / `:v0.2.8`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.8-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - **动态上游种子缓存击穿（Dynamic `T3_VERSION` Cache-Busting）**：CI 在构建前动态查询 `pingdotgg/t3code` 最新稳定版标签并作为 `T3_VERSION` 构建参数仅注入 `headless` 与 `full` 末级阶段，既保证上游发版时自动刷新内置 T3 Code 种子层，又使共享 `base-dev` 满血底座层缓存 100% 无损复用。
 
 ### 6.2 标准持久化数据卷规划
 

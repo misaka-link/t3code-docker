@@ -29,6 +29,7 @@ import type {
   RemoteSelfUpdateCoordinator,
   T3ProcessSupervisor,
 } from "../supervisor/t3-supervisor.js";
+import type { OperationTaskManager, TaskRunContext } from "../tasks/operation-task-manager.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
 import { getFreeDiskMb, runWorkerCommand, syncT3CliBinShim } from "../utils/cli-runner.js";
 
@@ -607,11 +608,21 @@ async function runSingleFetchSegment(params: {
   }
 }
 
+type VersionTaskLogContext = Pick<TaskRunContext, "log" | "setProgress">;
+
 export class VersionHubService implements RemoteSelfUpdateCoordinator {
   private readonly versionsDir: string;
   private readonly currentLinkPath: string;
   private readonly pinsDir: string;
   private readonly launchersFilePath: string;
+  private taskManager: OperationTaskManager | null = null;
+  private remoteTaskBridge: {
+    taskId?: string;
+    ctx: TaskRunContext;
+    resolve: () => void;
+    reject: (err: Error) => void;
+    settledPromise?: Promise<unknown>;
+  } | null = null;
   private cachedReleases: { fetchedAt: number; etag?: string; data: GithubReleasePayload[] } | null =
     null;
   private switching = false;
@@ -774,18 +785,40 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     return this.switching;
   }
 
+  public setTaskManager(taskManager: OperationTaskManager): void {
+    this.taskManager = taskManager;
+  }
+
   public assertNotBusy(): void {
+    const activeTask = this.taskManager?.getActiveTask("versions");
     if (this.switching) {
       const err = new Error("Another version switch operation is already in progress.") as Error & {
         statusCode?: number;
+        code?: string;
+        activeTaskId?: string;
       };
       err.statusCode = 409;
+      if (activeTask) {
+        err.code = "TASK_CONFLICT";
+        err.activeTaskId = activeTask.id;
+      }
+      throw err;
+    }
+    if (activeTask) {
+      const err = new Error("Another version switch operation is already in progress.") as Error & {
+        statusCode?: number;
+        code?: string;
+        activeTaskId?: string;
+      };
+      err.statusCode = 409;
+      err.code = "TASK_CONFLICT";
+      err.activeTaskId = activeTask.id;
       throw err;
     }
   }
 
   public tryReserveRemoteUpdate(): boolean {
-    if (this.switching) {
+    if (this.switching || Boolean(this.taskManager?.getActiveTask("versions"))) {
       return false;
     }
     if (this.backgroundPrestaging) {
@@ -842,6 +875,35 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       totalMb: needsDownload && knownSizeBytes ? roundMb(knownSizeBytes) : null,
       attempt: 1,
     };
+
+    if (this.taskManager && !this.taskManager.getActiveTask("versions")) {
+      const { task, promise } = this.taskManager.startTask({
+        domain: "versions",
+        action: "versions:linked-update",
+        title: `Linked Self-Update → v${pending.targetVersion}`,
+        target: {
+          kind: "version",
+          id: pending.targetVersion,
+          action: "linked-update",
+        },
+        initialPhase: needsDownload ? "downloading" : "activating",
+        cancellable: false,
+        run: async (ctx) => {
+          ctx.log(
+            "system",
+            `[versions] Accepted upstream linked self-update v${pending.fromVersion} -> v${pending.targetVersion} (${this.gatewayEnv.T3GW_VARIANT} variant)...`,
+          );
+          await new Promise<void>((resolve, reject) => {
+            this.remoteTaskBridge = { taskId: ctx.taskId, ctx, resolve, reject };
+          });
+          return { version: pending.targetVersion };
+        },
+      });
+      if (this.remoteTaskBridge) {
+        this.remoteTaskBridge.taskId = task.id;
+        this.remoteTaskBridge.settledPromise = promise.catch(() => undefined);
+      }
+    }
   }
 
   public async prepareVariantSlot(
@@ -849,14 +911,32 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     signal: AbortSignal,
   ): Promise<void> {
     await this.cancelBackgroundPrestageAndWait();
+    const taskCtx = this.remoteTaskBridge?.ctx;
     const targetDir = path.join(this.versionsDir, pending.targetVersion);
     if (this.gatewayEnv.T3GW_VARIANT === "headless") {
+      taskCtx?.log(
+        "system",
+        `[versions] Using upstream staged headless runtime slot for v${pending.targetVersion}.`,
+      );
       await this.chownToCoderIfRoot(targetDir);
     } else if (await this.isFullDebSlotComplete(targetDir, pending.targetVersion)) {
+      taskCtx?.log(
+        "system",
+        `[versions] Found complete pre-staged .deb runtime slot for v${pending.targetVersion}; skipping download.`,
+      );
       await this.chownToCoderIfRoot(targetDir);
     } else {
       try {
-        await this.downloadAndStageVersion(pending.targetVersion, targetDir, signal);
+        taskCtx?.log(
+          "system",
+          `[versions] Staging full Desktop (.deb) slot for linked self-update v${pending.targetVersion}...`,
+        );
+        await this.downloadAndStageVersion(
+          pending.targetVersion,
+          targetDir,
+          signal,
+          taskCtx ? { taskCtx } : undefined,
+        );
       } catch (err) {
         if (!signal.aborted) {
           if (!(await fileExists(path.join(targetDir, "t3-server-launcher")))) {
@@ -876,31 +956,57 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     // Create pre-switch config snapshot OUTSIDE supervisor.withExclusiveLock (prevents AB-BA mutex deadlock)
     this.updateProgress(pending.targetVersion, "snapshotting", { percent: null });
-    await this.snapshotService
+    taskCtx?.setProgress({ phase: "snapshotting", percent: null });
+    taskCtx?.log(
+      "system",
+      `[versions] Creating pre-update config snapshot (auto-pre-linked-update-to-${pending.targetVersion})...`,
+    );
+    const snap = await this.snapshotService
       .createSnapshot({
         scope: "config",
         note: `auto-pre-linked-update-to-${pending.targetVersion}`,
       })
-      .catch(() => undefined);
+      .catch(() => null);
+    if (snap) {
+      taskCtx?.log("system", `[versions] Pre-update config snapshot created (${snap.id}).`);
+    }
   }
 
   public async beforeTrialActivate(pending: PendingServiceUpdate): Promise<void> {
     this.updateProgress(pending.targetVersion, "activating", { percent: null });
+    const taskCtx = this.remoteTaskBridge?.ctx;
+    taskCtx?.setProgress({ phase: "activating", percent: null });
     const desktopState = this.desktopSupervisor?.getState();
     const isDesktopActive =
       Boolean(this.desktopSupervisor?.supported) &&
       (desktopState === "running" || desktopState === "waking");
     this.remoteUpdateWasDesktopRunning = this.remoteUpdateWasDesktopRunning || isDesktopActive;
     if (isDesktopActive) {
+      taskCtx?.log("system", "[versions] Suspending active VNC desktop before trial runtime handoff...");
       await this.desktopSupervisor?.stop().catch(() => undefined);
     }
 
+    taskCtx?.log(
+      "system",
+      `[versions] Activating trial runtime slot v${pending.targetVersion} and updating runtime/current symlink...`,
+    );
     const targetDir = path.join(this.versionsDir, pending.targetVersion);
     await this.replaceSymlinkAtomic(this.currentLinkPath, targetDir);
     await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
       () => undefined,
     );
     await this.onVersionSwitched?.(pending.targetVersion).catch(() => undefined);
+  }
+
+  public onTrialMigrating(pending: PendingServiceUpdate): void {
+    this.updateProgress(pending.targetVersion, "migrating", { percent: null });
+    if (this.remoteTaskBridge) {
+      this.remoteTaskBridge.ctx.setProgress({ phase: "migrating", percent: null });
+      this.remoteTaskBridge.ctx.log(
+        "system",
+        `[versions] Trial v${pending.targetVersion} is running SQLite schema migrations (prepared deadline renewed)...`,
+      );
+    }
   }
 
   public async onTrialCommitted(committed: TerminalServiceUpdateOutcome): Promise<boolean> {
@@ -915,9 +1021,22 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     const restartDesktop = this.remoteUpdateWasDesktopRunning;
     this.remoteUpdateWasDesktopRunning = false;
+
+    const bridge = this.remoteTaskBridge;
+    this.remoteTaskBridge = null;
+    if (bridge) {
+      bridge.ctx.log(
+        "system",
+        `[versions] Linked self-update committed: T3 Code v${committed.targetVersion} is now active.`,
+      );
+      bridge.resolve();
+      await bridge.settledPromise;
+    }
+
     this.remoteUpdateActive = false;
     this.switching = false;
     this.switchProgress = null;
+
     return restartDesktop;
   }
 
@@ -934,11 +1053,25 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     const restartDesktop = this.remoteUpdateWasDesktopRunning;
     this.remoteUpdateWasDesktopRunning = false;
+    const errReason =
+      outcome.reason ?? `Linked update to v${outcome.targetVersion} ${outcome.status}`;
+    this.lastOperationError = errReason;
+
+    const bridge = this.remoteTaskBridge;
+    this.remoteTaskBridge = null;
+    if (bridge) {
+      bridge.ctx.log(
+        "stderr",
+        `[versions] Linked self-update to v${outcome.targetVersion} reverted (${outcome.status}): ${errReason}`,
+      );
+      bridge.reject(new Error(errReason));
+      await bridge.settledPromise;
+    }
+
     this.remoteUpdateActive = false;
     this.switching = false;
     this.switchProgress = null;
-    this.lastOperationError =
-      outcome.reason ?? `Linked update to v${outcome.targetVersion} ${outcome.status}`;
+
     return restartDesktop;
   }
 
@@ -952,7 +1085,19 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     }
   }
 
-  public onRemoteUpdatePausedByStop(): void {
+  public async onRemoteUpdatePausedByStop(): Promise<void> {
+    this.remoteUpdateWasDesktopRunning = false;
+    const bridge = this.remoteTaskBridge;
+    this.remoteTaskBridge = null;
+    if (bridge) {
+      const taskId = bridge.taskId ?? bridge.ctx.taskId;
+      this.taskManager?.abortTaskInternal(
+        taskId,
+        "Linked self-update paused because server stop was requested.",
+      );
+      bridge.resolve();
+      await bridge.settledPromise;
+    }
     this.remoteUpdateActive = false;
     this.switching = false;
     this.switchProgress = null;
@@ -1175,7 +1320,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     return upgraded;
   }
 
-  public async getOverview(forceRefresh = false): Promise<VersionsOverview> {
+  public async getOverview(
+    forceRefresh = false,
+    opts?: { readonly cachedRemoteOnly?: boolean },
+  ): Promise<VersionsOverview> {
     const cfg = this.configStore.get();
     const channel = cfg.releaseChannel;
     const activeVersion =
@@ -1185,11 +1333,15 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     let releases: GithubReleasePayload[] = [];
     let remoteFetchError: string | null = null;
-    try {
-      releases = await this.fetchRemoteReleases(forceRefresh);
-    } catch (err) {
-      const secrets = extractRuntimeSecrets(this.configStore.get());
-      remoteFetchError = sanitizeLogLine(formatTransferError(err), secrets, 512);
+    if (opts?.cachedRemoteOnly && !forceRefresh) {
+      releases = this.cachedReleases?.data ?? [];
+    } else {
+      try {
+        releases = await this.fetchRemoteReleases(forceRefresh);
+      } catch (err) {
+        const secrets = extractRuntimeSecrets(this.configStore.get());
+        remoteFetchError = sanitizeLogLine(formatTransferError(err), secrets, 512);
+      }
     }
     const remoteReleases: ReleaseItem[] = [];
 
@@ -1225,6 +1377,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       switchProgress: this.switchProgress,
       lastOperationError: this.lastOperationError,
       remoteFetchError,
+      activeTask: this.taskManager?.getActiveTask("versions") ?? null,
+      lastTask: this.taskManager?.getLatestTask("versions") ?? null,
     };
   }
 
@@ -1237,8 +1391,29 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     readonly createSnapshotBeforeSwitch: boolean;
   }): Promise<VersionsOverview> {
     this.prepareSwitchLock(input.version);
-    void this.executeSwitchPipeline(input).catch(() => undefined);
-    return this.getOverview(false);
+    try {
+      if (this.taskManager && !this.taskManager.getActiveTask("versions")) {
+        this.taskManager.startTask({
+          domain: "versions",
+          action: "versions:switch",
+          title: `Switch T3 Code → v${input.version}`,
+          target: { kind: "version", id: input.version, action: "switch" },
+          initialPhase: "downloading",
+          cancellable: false,
+          run: async (ctx) => {
+            await this.executeSwitchPipeline(input, ctx);
+            return { version: input.version };
+          },
+        });
+      } else {
+        void this.executeSwitchPipeline(input).catch(() => undefined);
+      }
+    } catch (err) {
+      this.switching = false;
+      this.switchProgress = null;
+      throw err;
+    }
+    return this.getOverview(false, { cachedRemoteOnly: true });
   }
 
   /**
@@ -1252,7 +1427,29 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     this.assertNotBusy();
     await this.cancelBackgroundPrestageAndWait();
     this.prepareSwitchLock(input.version);
-    await this.executeSwitchPipeline(input);
+    try {
+      if (this.taskManager && !this.taskManager.getActiveTask("versions")) {
+        const { promise } = this.taskManager.startTask({
+          domain: "versions",
+          action: "versions:switch",
+          title: `Switch T3 Code → v${input.version}`,
+          target: { kind: "version", id: input.version, action: "switch" },
+          initialPhase: "downloading",
+          cancellable: false,
+          run: async (ctx) => {
+            await this.executeSwitchPipeline(input, ctx);
+            return { version: input.version };
+          },
+        });
+        await promise;
+      } else {
+        await this.executeSwitchPipeline(input);
+      }
+    } catch (err) {
+      this.switching = false;
+      this.switchProgress = null;
+      throw err;
+    }
     return this.getOverview(false);
   }
 
@@ -1300,11 +1497,19 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     };
   }
 
-  private async executeSwitchPipeline(input: {
-    readonly version: string;
-    readonly createSnapshotBeforeSwitch: boolean;
-  }): Promise<void> {
+  private async executeSwitchPipeline(
+    input: {
+      readonly version: string;
+      readonly createSnapshotBeforeSwitch: boolean;
+    },
+    taskCtx?: VersionTaskLogContext,
+  ): Promise<void> {
     try {
+      const variant = this.gatewayEnv.T3GW_VARIANT;
+      taskCtx?.log(
+        "system",
+        `[versions] Preparing switch to T3 Code v${input.version} (${variant} variant)...`,
+      );
       await this.cancelBackgroundPrestageAndWait();
       const targetDir = path.join(this.versionsDir, input.version);
       const markerPath = path.join(targetDir, ".install-complete");
@@ -1321,25 +1526,54 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
             `Insufficient free disk space: ${freeMb} MB available, need at least ${this.gatewayEnv.VERSIONS_MIN_FREE_MB} MB.`,
           );
         }
-        await this.downloadAndStageVersion(input.version, targetDir);
+        if (freeMb !== null) {
+          taskCtx?.log(
+            "system",
+            `[versions] Disk space check passed (${freeMb} MB free, minimum required ${this.gatewayEnv.VERSIONS_MIN_FREE_MB} MB).`,
+          );
+        }
+        await this.downloadAndStageVersion(
+          input.version,
+          targetDir,
+          undefined,
+          taskCtx ? { taskCtx } : undefined,
+        );
+      } else {
+        taskCtx?.log(
+          "system",
+          `[versions] Found verified local runtime slot for v${input.version}; skipping download.`,
+        );
       }
 
       if (input.createSnapshotBeforeSwitch) {
         this.updateProgress(input.version, "snapshotting", { percent: null });
-        await this.snapshotService
+        taskCtx?.setProgress({ phase: "snapshotting", percent: null });
+        taskCtx?.log(
+          "system",
+          `[versions] Creating pre-switch config snapshot (auto-pre-switch-to-${input.version})...`,
+        );
+        const snap = await this.snapshotService
           .createSnapshot({
             scope: "config",
             note: `auto-pre-switch-to-${input.version}`,
           })
-          .catch(() => undefined);
+          .catch(() => null);
+        if (snap) {
+          taskCtx?.log("system", `[versions] Pre-switch config snapshot created (${snap.id}).`);
+        } else {
+          taskCtx?.log(
+            "system",
+            "[versions] Pre-switch config snapshot skipped or unavailable; continuing.",
+          );
+        }
       }
 
       this.updateProgress(input.version, "activating", { percent: null });
-      await this.activateVersionWithRollback(input.version, targetDir, 45_000);
-      this.supervisor.logs.push(
-        "system",
-        `[versions] Successfully switched active T3 Code runtime to v${input.version}.`,
-      );
+      taskCtx?.setProgress({ phase: "activating", percent: null });
+      await this.activateVersionWithRollback(input.version, targetDir, 45_000, taskCtx);
+      const doneMsg = `[versions] Successfully switched active T3 Code runtime to v${input.version}.`;
+      this.supervisor.logs.push("system", doneMsg);
+      taskCtx?.log("system", doneMsg);
     } catch (err) {
       const secrets = extractRuntimeSecrets(this.configStore.get());
       const formatted = sanitizeLogLine(formatTransferError(err), secrets, 1024);
@@ -1356,7 +1590,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   }
 
   public async removeInstalledVersion(version: string): Promise<VersionsOverview> {
-    if (this.switching) {
+    if (this.switching || Boolean(this.taskManager?.getActiveTask("versions"))) {
       const err = new Error("Cannot delete versions while a version switch is in progress.") as Error & {
         statusCode?: number;
       };
@@ -1364,7 +1598,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       throw err;
     }
     await this.cancelBackgroundPrestageAndWait();
-    if (this.switching) {
+    if (this.switching || Boolean(this.taskManager?.getActiveTask("versions"))) {
       const err = new Error("Cannot delete versions while a version switch is in progress.") as Error & {
         statusCode?: number;
       };
@@ -1405,6 +1639,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     targetVersion: string,
     targetDir: string,
     healthTimeoutMs = 45_000,
+    taskCtx?: VersionTaskLogContext,
   ): Promise<void> {
     const previousTarget = await this.readSymlinkRaw(this.currentLinkPath);
     const previousVersion = await this.readCurrentLinkedVersion();
@@ -1412,6 +1647,11 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       Boolean(this.desktopSupervisor?.supported) &&
       (this.desktopSupervisor?.getState() === "running" ||
         this.desktopSupervisor?.getState() === "waking");
+
+    taskCtx?.log(
+      "system",
+      `[versions] Entering maintenance mode and stopping active runtime${previousVersion ? ` (v${previousVersion})` : ""}...`,
+    );
 
     let switchedOk = false;
     await this.supervisor.runInMaintenance(
@@ -1423,14 +1663,24 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           (innerState === "running" || innerState === "waking")
         ) {
           wasDesktopRunning = true;
+          taskCtx?.log("system", "[versions] Suspending active VNC desktop before runtime swap...");
           await this.desktopSupervisor?.stop().catch(() => undefined);
         }
         if (
           this.gatewayEnv.T3GW_VARIANT === "full" &&
           !(await this.isFullDebSlotComplete(targetDir, targetVersion))
         ) {
-          await this.downloadAndStageVersion(targetDir ? targetVersion : targetVersion, targetDir);
+          await this.downloadAndStageVersion(
+            targetVersion,
+            targetDir,
+            undefined,
+            taskCtx ? { taskCtx } : undefined,
+          );
         }
+        taskCtx?.log(
+          "system",
+          `[versions] Updating runtime/current symlink to v${targetVersion} and syncing CLI shims...`,
+        );
         await this.replaceSymlinkAtomic(this.currentLinkPath, targetDir);
         await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
           () => undefined,
@@ -1442,13 +1692,16 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       true,
     );
 
+    taskCtx?.log(
+      "system",
+      `[versions] Probing /.well-known/t3/environment readiness for v${targetVersion} (timeout ${Math.round(healthTimeoutMs / 1000)}s)...`,
+    );
     switchedOk = await this.supervisor.waitForHealthy(healthTimeoutMs);
 
     if (!switchedOk) {
-      this.supervisor.logs.push(
-        "system",
-        `[versions] Version ${targetVersion} failed health probe! Rolling back to ${previousVersion ?? "previous runtime"}...`,
-      );
+      const rollbackMsg = `[versions] Version ${targetVersion} failed health probe! Rolling back to ${previousVersion ?? "previous runtime"}...`;
+      this.supervisor.logs.push("system", rollbackMsg);
+      taskCtx?.log("stderr", rollbackMsg);
       if (previousTarget) {
         await this.supervisor.runInMaintenance(
           "updating",
@@ -1463,9 +1716,16 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           },
           true,
         );
-        await this.supervisor.waitForHealthy(20_000);
+        const restoredHealthy = await this.supervisor.waitForHealthy(20_000);
+        taskCtx?.log(
+          "system",
+          restoredHealthy
+            ? `[versions] Rollback complete: restored runtime ${previousVersion ?? "previous"} is healthy.`
+            : `[versions] Rollback symlink restored to ${previousVersion ?? "previous"} (waiting for background recovery).`,
+        );
       }
       if (wasDesktopRunning) {
+        taskCtx?.log("system", "[versions] Resuming VNC desktop after rollback...");
         await this.resumeDesktopAfterRemoteUpdate();
       }
       throw new Error(
@@ -1473,7 +1733,9 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       );
     }
 
+    taskCtx?.log("system", `[versions] Readiness probe succeeded for T3 Code v${targetVersion}.`);
     if (wasDesktopRunning) {
+      taskCtx?.log("system", "[versions] Resuming VNC desktop on new runtime...");
       await this.resumeDesktopAfterRemoteUpdate();
     }
   }
@@ -1649,9 +1911,13 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     version: string,
     targetDir: string,
     signal?: AbortSignal,
-    options?: { readonly silentBackground?: boolean },
+    options?: {
+      readonly silentBackground?: boolean;
+      readonly taskCtx?: VersionTaskLogContext;
+    },
   ): Promise<void> {
     const silentBackground = options?.silentBackground === true;
+    const taskCtx = silentBackground ? undefined : options?.taskCtx;
     const baseUrl =
       this.configStore.get().releaseBaseUrl ||
       "https://github.com/pingdotgg/t3code/releases/download";
@@ -1681,6 +1947,11 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         const ymlPrefix = version.includes("-nightly.") ? "nightly" : "latest";
         const ymlName =
           process.arch === "arm64" ? `${ymlPrefix}-linux-arm64.yml` : `${ymlPrefix}-linux.yml`;
+        taskCtx?.setProgress({ phase: "downloading", percent: 0 });
+        taskCtx?.log(
+          "system",
+          `[versions] Fetching release checksum manifest (${ymlName}) for v${version}...`,
+        );
         const ymlText = await this.fetchTextResilient(
           buildReleaseAssetUrl(baseUrl, `v${version}`, ymlName),
           undefined,
@@ -1693,6 +1964,11 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         const ymlSize = parseElectronBuilderSize(ymlText, assetName);
         if (ymlSize) expectedSizeBytes = ymlSize;
       } else {
+        taskCtx?.setProgress({ phase: "downloading", percent: 0 });
+        taskCtx?.log(
+          "system",
+          `[versions] Fetching release checksum manifest (SHA256SUMS) for v${version}...`,
+        );
         const sumsText = await this.fetchTextResilient(
           buildReleaseAssetUrl(baseUrl, `v${version}`, "SHA256SUMS"),
           undefined,
@@ -1708,17 +1984,20 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       const archivePath = path.join(stageDir, assetName);
       const assetUrl = buildReleaseAssetUrl(baseUrl, `v${version}`, assetName);
       if (!silentBackground) {
-        this.supervisor.logs.push(
-          "system",
-          `[versions] Downloading ${assetName}${expectedSizeBytes ? ` (${roundMb(expectedSizeBytes)} MB)` : ""}...`,
-        );
+        const downloadStartMsg = `[versions] Downloading ${assetName}${expectedSizeBytes ? ` (${roundMb(expectedSizeBytes)} MB)` : ""}...`;
+        this.supervisor.logs.push("system", downloadStartMsg);
+        taskCtx?.log("system", downloadStartMsg);
         this.updateProgress(version, "downloading", {
           downloadedMb: 0,
           totalMb: expectedSizeBytes ? roundMb(expectedSizeBytes) : null,
           percent: 0,
           attempt: 1,
         });
+        taskCtx?.setProgress({ phase: "downloading", percent: 0 });
       }
+
+      let lastLoggedBucket = 0;
+      let lastReportedPct: number | null = 0;
 
       await downloadArchiveResumable({
         url: assetUrl,
@@ -1728,26 +2007,41 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         ...(signal ? { signal } : {}),
         onProgress: ({ downloadedBytes, totalBytes, attempt }) => {
           if (silentBackground) return;
+          const dlMb = roundMb(downloadedBytes);
+          const totMb = totalBytes ? roundMb(totalBytes) : null;
           const pct =
             totalBytes && totalBytes > 0
               ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
               : null;
           this.updateProgress(version, "downloading", {
-            downloadedMb: roundMb(downloadedBytes),
-            totalMb: totalBytes ? roundMb(totalBytes) : null,
+            downloadedMb: dlMb,
+            totalMb: totMb,
             percent: pct,
             attempt,
           });
+          if (pct !== lastReportedPct) {
+            lastReportedPct = pct;
+            taskCtx?.setProgress({ phase: "downloading", percent: pct });
+          }
+          if (pct !== null) {
+            const bucket = Math.floor(pct / 10) * 10;
+            if (bucket >= 10 && bucket > lastLoggedBucket) {
+              lastLoggedBucket = bucket;
+              taskCtx?.log(
+                "system",
+                `[versions] Download progress: ${pct}% (${dlMb.toFixed(1)}${totMb !== null ? ` / ${totMb.toFixed(1)}` : ""} MB)`,
+              );
+            }
+          }
         },
         onRetry: ({ downloadedBytes, totalBytes, attempt, reason }) => {
           if (signal?.aborted) return;
           const logTag = silentBackground ? "[version-hub]" : "[versions]";
-          this.supervisor.logs.push(
-            "system",
-            `${logTag} Download interrupted at ${roundMb(downloadedBytes)}${totalBytes ? ` / ${roundMb(totalBytes)}` : ""} MB (${reason}); resuming via HTTP Range (attempt #${attempt})...`,
-          );
+          const retryMsg = `${logTag} Download interrupted at ${roundMb(downloadedBytes)}${totalBytes ? ` / ${roundMb(totalBytes)}` : ""} MB (${reason}); resuming via HTTP Range (attempt #${attempt})...`;
+          this.supervisor.logs.push("system", retryMsg);
           if (!silentBackground) {
             this.updateProgress(version, "downloading", { attempt });
+            taskCtx?.log("system", retryMsg);
           }
         },
       });
@@ -1758,21 +2052,32 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       }
       if (!silentBackground) {
         this.updateProgress(version, "verifying", { percent: 100 });
+        taskCtx?.setProgress({ phase: "verifying", percent: 100 });
       }
       if (expectedSha512) {
+        taskCtx?.log(
+          "system",
+          `[versions] Verifying SHA-512 cryptographic digest for ${assetName}...`,
+        );
         const actualSha512 = await computeFileHash(archivePath, "sha512", "base64");
         if (actualSha512 !== expectedSha512) {
           throw new Error(
             `SHA-512 mismatch for ${assetName}: expected ${expectedSha512}, got ${actualSha512}`,
           );
         }
+        taskCtx?.log("system", `[versions] SHA-512 digest verified for ${assetName}.`);
       } else if (expectedSha256) {
+        taskCtx?.log(
+          "system",
+          `[versions] Verifying SHA-256 cryptographic digest for ${assetName}...`,
+        );
         const actualSha256 = await computeFileHash(archivePath, "sha256", "hex");
         if (actualSha256 !== expectedSha256) {
           throw new Error(
             `SHA-256 mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}`,
           );
         }
+        taskCtx?.log("system", `[versions] SHA-256 digest verified for ${assetName}.`);
       }
 
       // 4. Unpack into isolated root-only staging directory, then publish atomically into versionsDir
@@ -1781,6 +2086,11 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       }
       if (!silentBackground) {
         this.updateProgress(version, "extracting", { percent: null });
+        taskCtx?.setProgress({ phase: "extracting", percent: null });
+        taskCtx?.log(
+          "system",
+          `[versions] Extracting ${assetName} into isolated staging slot...`,
+        );
       }
       const unpackDir = path.join(stageDir, "unpacked");
       await fs.mkdir(unpackDir, { recursive: true, mode: 0o755 });
@@ -1813,6 +2123,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           throw new Error(`dpkg-deb extraction failed: ${res.stderr}`);
         }
         await this.createCleanDesktopServerLauncher(unpackDir);
+        taskCtx?.log(
+          "system",
+          `[versions] Generated desktop server launcher shim (t3-server-launcher) for v${version}.`,
+        );
       } else {
         await tar.x({
           file: archivePath,
@@ -1881,6 +2195,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         await fs.rm(previousSlotBackup, { recursive: true, force: true }).catch(() => undefined);
       }
       await this.syncInstalledRuntimePins().catch(() => undefined);
+      taskCtx?.log(
+        "system",
+        `[versions] Published isolated runtime slot v${version} and synced runtime launcher pins.`,
+      );
     } finally {
       await fs.rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     }

@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.7";
+export const SUITE_VERSION = "0.2.8";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -99,6 +99,9 @@ export const SYNCABLE_WEB_EXTRA_KEYS = [
   "t3code:thread-search-history:v1",
   "t3code:worktree-repository-choices:v1",
   "t3code:closed-views:v2",
+  "t3code:voice-cleanup-grant:v1",
+  "t3code:voice-raw-audio:v1",
+  "t3code:last-invoked-script-by-project",
 ] as const;
 
 export const DESKTOP_RESOLUTION_PRESETS = [

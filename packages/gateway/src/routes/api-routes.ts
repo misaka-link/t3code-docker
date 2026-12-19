@@ -109,6 +109,7 @@ export function registerGatewayApiRoutes(
     services.clientSyncService ??
     new ClientSyncService(gatewayEnv, configStore, supervisor, desktopSupervisor);
   const taskManager = services.taskManager ?? providerService.getTaskManager();
+  versionHub.setTaskManager(taskManager);
   const sseTracker = services.sseTracker ?? new SseConnectionTracker();
 
   // Wire cross-module maintenance lock coordination

@@ -7,7 +7,7 @@
 Готовый к продакшену Docker-комплект для официального [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 Web Admin шлюз в стиле T3 · Горячие обновления без патчей · Управление T3 Connect · VNC-рабочий стол по запросу одной командой.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.7-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.8-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -26,11 +26,11 @@ Web Admin шлюз в стиле T3 · Горячие обновления бе�
 |---|---|
 | **Web Admin в стиле T3** | Единый порт (`:3080`) для WebUI (`/`), консоли (`/admin`) и VNC (`/vnc`), горячее изменение путей, двуязычный интерфейс и светлая/тёмная темы |
 | **Шлюз безопасности и идемпотентный pairing** | Мастер первичного пароля (`scrypt` + IP rate limit); `T3AuthBridge` переиспользует `t3_session_*` без дублирования сессий |
-| **Горячие и связанные обновления (Protocol 4)** | Полная поддержка **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`) для **Update everything** из клиента (фоновая предзагрузка `.deb` для `stageLatest()` без простоя + синхронизация VNC в `:latest`, пробный бэкап SQLite с атомарным удалением после commit `#54316` и автооткат), а также мгновенное переключение в `/admin` |
+| **Горячие и связанные обновления (Protocol 4)** | Полная поддержка **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, включая `migrating`-heartbeat для долгих миграций SQLite >30 мин) для **Update everything** из клиента (фоновая предзагрузка `.deb` для `stageLatest()` без простоя + синхронизация VNC в `:latest`, потокобезопасный пробный бэкап SQLite с эксклюзивной блокировкой `node:sqlite`/свёрткой WAL, удалением после commit `#54316` и атомарным откатом с сохранением `.retained`), потоковые SSE-логи задач (`TaskDrawer`) для загрузок, переключений и самообновлений Version Hub, а также мгновенное переключение в `/admin` |
 | **Управление T3 Connect** | Запрос подключения хоста по email без локального входа (`t3 connect --for <email>`) и Device-Code, панель `/admin` удалённого OAuth 2.1 MCP (`t3 mcp url`) для внешних агентов (одобрение `/connect-agent` под защитой шлюза), переключатель без повторного входа, диагностика `QUIC`/`HTTP2`, Live Activities и одобрение устройств |
 | **VNC-рабочий стол по запросу** | `:latest` в спящем режиме потребляет **0 МБ ОЗУ**; при запуске открывает T3 Desktop (подключённый к живому `t3 serve`) и Chromium для `localhost` OAuth |
-| **Полная база разработки и опциональный Root** | Полный набор инструментов (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, CJK/Emoji шрифты); по умолчанию изоляция двух UID, также поддерживается [запуск с правами Root](#оркестрация-контейнера-с-правами-root) |
-| **Безопасные снимки** | Консистентные бэкапы SQLite и **Workflows (`$T3CODE_HOME/workflows`)** (с исключением `userdata/bin`, речевых/ONNX-моделей, worktrees и бинарных кэшей), поддержка прямых загрузок до 2 ГиБ и ACP Registry, защита от Zip-Slip |
+| **Полная база разработки и опциональный Root** | Полный набор инструментов (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, CJK/Emoji шрифты) с динамическим сбросом кэша `T3_VERSION` в CI (обновляет встроенный T3 Code при 100% сохранении кэша слоя `base-dev`); по умолчанию изоляция двух UID, также поддерживается [запуск с правами Root](#оркестрация-контейнера-с-правами-root) |
+| **Безопасные снимки** | Потокобезопасные бэкапы SQLite и **Workflows (`$T3CODE_HOME/workflows`)** (с исключением `userdata/bin`, речевых/ONNX-моделей, worktrees и бинарных кэшей), поддержка прямых загрузок до 2 ГиБ и ACP Registry, защита от Zip-Slip и синхронизация UI-настроек Desktop/Web (`t3code:voice-cleanup-grant:v1`, `t3code:voice-raw-audio:v1`, `t3code:last-invoked-script-by-project`) |
 
 ---
 

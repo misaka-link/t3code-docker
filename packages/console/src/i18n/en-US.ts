@@ -64,6 +64,7 @@ export const enUS: TranslationDict = {
     phases: {
       running: "Running…",
       installing: "Downloading & installing…",
+      downloading: "Downloading release package…",
       removing: "Uninstalling…",
       reshimming: "Refreshing mise shims…",
       syncing: "Syncing configuration…",
@@ -72,6 +73,9 @@ export const enUS: TranslationDict = {
       "backing-up": "Backing up data consistently…",
       archiving: "Compressing archive…",
       extracting: "Extracting archive…",
+      snapshotting: "Creating pre-switch snapshot…",
+      activating: "Activating & probing health…",
+      migrating: "Running database migrations…",
       restoring: "Stopping server & restoring…",
       restarting: "Restarting T3 server…",
       cancelling: "Cancelling task…",
@@ -188,7 +192,9 @@ export const enUS: TranslationDict = {
       extracting: "Extracting isolated runtime slot…",
       snapshotting: "Creating pre-switch config snapshot…",
       activating: "Restarting service & running health probe…",
+      migrating: "Running database schema migrations (long-migration heartbeat active)…",
     },
+    viewLiveLogsBtn: "Live Logs",
     resumeBadge: "Resume #",
   },
   connect: {

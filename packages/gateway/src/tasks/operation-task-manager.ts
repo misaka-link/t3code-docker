@@ -321,6 +321,24 @@ export class OperationTaskManager {
   }
 
   /**
+   * Aborts an in-flight system task (even non-user-cancellable ones like a linked update paused by `supervisor.stop()`)
+   * so its outcome settles as `"cancelled"` rather than a false `"succeeded"` toast.
+   */
+  public abortTaskInternal(id: string, reason = "Task interrupted."): void {
+    const rec = this.tasks.get(id);
+    if (!rec || rec.summary.status !== "running") return;
+    rec.logs.pushLine("system", `[task] ${reason}`);
+    rec.summary = {
+      ...rec.summary,
+      phase: "cancelling",
+      updatedAt: new Date().toISOString(),
+      logCount: rec.summary.logCount + 1,
+    };
+    rec.emitter.emit("status", { ...rec.summary });
+    rec.abortController.abort();
+  }
+
+  /**
    * Aborts all active tasks on graceful gateway shutdown so detached worker child groups exit cleanly.
    */
   public cancelAllOnShutdown(): void {

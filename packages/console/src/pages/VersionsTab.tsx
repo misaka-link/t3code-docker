@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, Loader2, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { Download, Loader2, RefreshCw, RotateCcw, Terminal, Trash2 } from "lucide-react";
 import type { VersionsOverview } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
-import { gatewayApi } from "../lib/api";
+import { ApiError, gatewayApi } from "../lib/api";
 import { useGlobalTasks } from "../lib/global-tasks";
 import { Badge, Button, Select, Switch } from "../components/ui";
 
 export function VersionsTab(props: { readonly onVersionChanged: () => Promise<void> }) {
+  const { onVersionChanged } = props;
   const { t } = useUiPreferences();
-  const { setVersionSwitchProgress, showToast, confirm } = useGlobalTasks();
+  const {
+    activeTask,
+    trackTask,
+    attachToTaskById,
+    getRunningTaskForDomain,
+    drawerExpanded,
+    setDrawerExpanded,
+    setVersionSwitchProgress,
+    showToast,
+    confirm,
+  } = useGlobalTasks();
 
   const [data, setData] = useState<VersionsOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -19,7 +30,18 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
   const [error, setError] = useState<string | null>(null);
   const wasSwitchingRef = useRef(false);
   const targetVerRef = useRef<string | null>(null);
+  const trackedTaskIdRef = useRef<string | null>(null);
   const progressRef = useRef<HTMLElement | null>(null);
+  const taskHelpersRef = useRef({
+    activeTask,
+    getRunningTaskForDomain,
+    trackTask,
+  });
+  taskHelpersRef.current = {
+    activeTask,
+    getRunningTaskForDomain,
+    trackTask,
+  };
 
   const load = useCallback(
     async (refresh = false) => {
@@ -28,6 +50,14 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
       try {
         const next = await gatewayApi.getVersions(refresh);
         setData(next);
+        if (next.activeTask?.status === "running") {
+          trackedTaskIdRef.current = next.activeTask.id;
+          if (
+            taskHelpersRef.current.getRunningTaskForDomain("versions")?.id !== next.activeTask.id
+          ) {
+            taskHelpersRef.current.trackTask(next.activeTask, { autoExpand: false });
+          }
+        }
         if (next.switching && next.switchProgress) {
           setSwitchingVer(next.switchProgress.targetVersion);
           targetVerRef.current = next.switchProgress.targetVersion;
@@ -78,6 +108,16 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
           pollFailures = 0;
           setData(latest);
 
+          if (latest.activeTask?.status === "running") {
+            trackedTaskIdRef.current = latest.activeTask.id;
+            if (
+              taskHelpersRef.current.getRunningTaskForDomain("versions")?.id !==
+              latest.activeTask.id
+            ) {
+              taskHelpersRef.current.trackTask(latest.activeTask, { autoExpand: false });
+            }
+          }
+
           if (latest.switching) {
             if (latest.switchProgress) {
               setVersionSwitchProgress(latest.switchProgress);
@@ -86,20 +126,36 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
           } else {
             setSwitchingVer(null);
             setVersionSwitchProgress(null);
+            const finalVer = latest.activeVersion ?? targetVerRef.current ?? "";
+            const currentFocused = taskHelpersRef.current.activeTask;
+            const runningVersionsTask =
+              taskHelpersRef.current.getRunningTaskForDomain("versions");
+            const handledByTaskDrawer = Boolean(
+              runningVersionsTask ||
+                (trackedTaskIdRef.current &&
+                  (latest.lastTask?.id === trackedTaskIdRef.current ||
+                    currentFocused?.id === trackedTaskIdRef.current)) ||
+                (finalVer &&
+                  latest.lastTask?.target?.id === finalVer &&
+                  currentFocused?.id === latest.lastTask?.id),
+            );
+            trackedTaskIdRef.current = null;
+
             if (latest.lastOperationError) {
               setError(latest.lastOperationError);
-              showToast({ tone: "error", title: latest.lastOperationError });
+              if (!handledByTaskDrawer) {
+                showToast({ tone: "error", title: latest.lastOperationError });
+              }
               wasSwitchingRef.current = false;
             } else if (wasSwitchingRef.current) {
               wasSwitchingRef.current = false;
-              const finalVer = latest.activeVersion ?? targetVerRef.current ?? "";
-              if (finalVer) {
+              if (finalVer && !handledByTaskDrawer) {
                 showToast({
                   tone: "success",
                   title: t.versions.switchSuccessNotice.replace("{version}", finalVer),
                 });
               }
-              await props.onVersionChanged();
+              await onVersionChanged();
             }
           }
         } catch {
@@ -125,7 +181,7 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     };
   }, [
     data?.switching,
-    props,
+    onVersionChanged,
     setVersionSwitchProgress,
     showToast,
     t.versions.pollFailedError,
@@ -152,6 +208,7 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     targetVerRef.current = version;
     setError(null);
     wasSwitchingRef.current = true;
+    let trackedViaDrawer = false;
     try {
       const next = await gatewayApi.installVersion({
         version,
@@ -159,6 +216,15 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         async: true,
       });
       setData(next);
+      if (next.activeTask) {
+        trackedTaskIdRef.current = next.activeTask.id;
+        trackedViaDrawer = true;
+        trackTask(next.activeTask, { autoExpand: true });
+      } else if (next.lastTask && next.lastTask.target?.id === version) {
+        trackedTaskIdRef.current = next.lastTask.id;
+        trackedViaDrawer = true;
+        trackTask(next.lastTask, { autoExpand: true });
+      }
       if (next.switching && next.switchProgress) {
         setVersionSwitchProgress(next.switchProgress);
         requestAnimationFrame(() => {
@@ -169,22 +235,36 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         setVersionSwitchProgress(null);
         if (next.lastOperationError) {
           setError(next.lastOperationError);
-          showToast({ tone: "error", title: next.lastOperationError });
+          if (!trackedViaDrawer) {
+            showToast({ tone: "error", title: next.lastOperationError });
+          }
         } else {
-          showToast({
-            tone: "success",
-            title: t.versions.switchSuccessNotice.replace("{version}", next.activeVersion ?? version),
-          });
-          await props.onVersionChanged();
+          if (!trackedViaDrawer) {
+            showToast({
+              tone: "success",
+              title: t.versions.switchSuccessNotice.replace(
+                "{version}",
+                next.activeVersion ?? version,
+              ),
+            });
+          }
+          await onVersionChanged();
         }
       }
     } catch (err) {
       setSwitchingVer(null);
       setVersionSwitchProgress(null);
       wasSwitchingRef.current = false;
-      const msg = err instanceof Error ? err.message : t.common.error;
-      setError(msg);
-      showToast({ tone: "error", title: msg });
+      if (err instanceof ApiError && err.status === 409 && err.activeTaskId) {
+        trackedTaskIdRef.current = err.activeTaskId;
+        await attachToTaskById(err.activeTaskId, { autoExpand: true });
+        showToast({ tone: "info", title: t.tasks.taskConflictHint });
+        void load(false);
+      } else {
+        const msg = err instanceof Error ? err.message : t.common.error;
+        setError(msg);
+        showToast({ tone: "error", title: msg });
+      }
     }
   };
 
@@ -278,6 +358,26 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
                   {prog.percent != null ? ` (${prog.percent}%)` : ""}
                 </span>
               )}
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-pressed={drawerExpanded}
+                onClick={() => {
+                  const nextExpanded = !drawerExpanded;
+                  if (
+                    nextExpanded &&
+                    data?.activeTask &&
+                    activeTask?.id !== data.activeTask.id
+                  ) {
+                    trackTask(data.activeTask, { autoExpand: true });
+                  } else {
+                    setDrawerExpanded(nextExpanded);
+                  }
+                }}
+              >
+                <Terminal className="h-3.5 w-3.5" />
+                <span className="font-sans">{t.versions.viewLiveLogsBtn}</span>
+              </Button>
             </div>
           </div>
 

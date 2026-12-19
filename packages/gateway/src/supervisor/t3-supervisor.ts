@@ -33,6 +33,7 @@ import {
   isExactServiceVersion,
   readPersistedServiceState,
   restoreDatabaseFromTrialBackup,
+  retainDatabaseTrialBackup,
   validateSafeCoderDatabasePath,
   writePersistedServiceState,
   writeServiceStopMarker,
@@ -56,10 +57,11 @@ export interface RemoteSelfUpdateCoordinator {
   onUpdateAccepted(pending: PendingServiceUpdate): void;
   prepareVariantSlot(pending: PendingServiceUpdate, signal: AbortSignal): Promise<void>;
   beforeTrialActivate(pending: PendingServiceUpdate): Promise<void>;
+  onTrialMigrating?(pending: PendingServiceUpdate): void;
   onTrialCommitted(committed: TerminalServiceUpdateOutcome): Promise<boolean>;
   onTrialReverted(outcome: TerminalServiceUpdateOutcome): Promise<boolean>;
   resumeDesktopAfterRemoteUpdate(): Promise<void>;
-  onRemoteUpdatePausedByStop(): void;
+  onRemoteUpdatePausedByStop(): Promise<void> | void;
 }
 
 export interface T3SupervisorOptions {
@@ -187,6 +189,9 @@ export class T3ProcessSupervisor {
   private probeTimer: NodeJS.Timeout | null = null;
   private handoffTimer: NodeJS.Timeout | null = null;
   private preparedTimer: NodeJS.Timeout | null = null;
+  private migratingHeartbeatQueued = false;
+  private lastMigratingLogUpdateId: string | null = null;
+  private lastMigratingLogAtMs = 0;
   private lockPromise: Promise<void> = Promise.resolve();
   private beforeMaintenanceHook?: () => Promise<void>;
   private externalBusyCheck?: () => boolean;
@@ -315,7 +320,7 @@ export class T3ProcessSupervisor {
       if (this.pendingUpdate) {
         this.pendingUpdate = null;
         this.handoffAbort = null;
-        this.coordinator?.onRemoteUpdatePausedByStop();
+        await this.coordinator?.onRemoteUpdatePausedByStop();
       }
       this.state = "stopped";
       this.logs.push("system", "[supervisor] T3 Code server stopped.");
@@ -631,11 +636,23 @@ export class T3ProcessSupervisor {
     }
 
     if (persisted?.update) {
-      await discardDatabaseTrialBackup(
-        this.gatewayEnv.T3CODE_HOME,
-        persisted.update.id,
-        this.gatewayEnv.T3GW_DATA_DIR,
-      ).catch(() => undefined);
+      if (persisted.update.status === "committed") {
+        await discardDatabaseTrialBackup(
+          this.gatewayEnv.T3CODE_HOME,
+          persisted.update.id,
+          this.gatewayEnv.T3GW_DATA_DIR,
+        ).catch(() => undefined);
+      } else if (
+        persisted.update.status === "rolled-back" ||
+        persisted.update.status === "failed"
+      ) {
+        await retainDatabaseTrialBackup(
+          this.gatewayEnv.T3CODE_HOME,
+          persisted.update.id,
+          persisted.update.reason ?? persisted.update.status,
+          this.gatewayEnv.T3GW_DATA_DIR,
+        ).catch(() => undefined);
+      }
     }
 
     await this.spawnActiveProcess();
@@ -812,11 +829,17 @@ export class T3ProcessSupervisor {
     if (useProtocol4) {
       child.on("message", (raw: unknown) => {
         const decoded = decodeServiceLauncherChildMessage(raw);
-        if (decoded) {
-          this.enqueueExclusive(async () => {
-            await this.handleChildIpcMessage(handle, decoded);
-          });
+        if (!decoded) return;
+        if (decoded.type === "migrating") {
+          if (this.migratingHeartbeatQueued) return;
+          this.migratingHeartbeatQueued = true;
         }
+        this.enqueueExclusive(async () => {
+          if (decoded.type === "migrating") {
+            this.migratingHeartbeatQueued = false;
+          }
+          await this.handleChildIpcMessage(handle, decoded);
+        });
       });
     }
 
@@ -998,6 +1021,28 @@ export class T3ProcessSupervisor {
     }
     if (message.type === "request-update") {
       await this.handleUpdateRequest(handle, message);
+      return;
+    }
+    if (message.type === "migrating") {
+      if (
+        handle.role === "trial" &&
+        this.pendingUpdate?.status === "pending" &&
+        this.pendingUpdate.id === message.updateId &&
+        this.pendingUpdate.targetVersion === handle.version
+      ) {
+        this.armPreparedTimeout(this.pendingUpdate.id);
+        const now = Date.now();
+        const isFirstForUpdate = this.lastMigratingLogUpdateId !== this.pendingUpdate.id;
+        if (isFirstForUpdate || now - this.lastMigratingLogAtMs >= 30_000) {
+          this.lastMigratingLogUpdateId = this.pendingUpdate.id;
+          this.lastMigratingLogAtMs = now;
+          this.coordinator?.onTrialMigrating?.(this.pendingUpdate);
+          this.logs.push(
+            "system",
+            `[supervisor] Trial v${this.pendingUpdate.targetVersion} reported active database migration; extended prepared deadline.`,
+          );
+        }
+      }
       return;
     }
     await this.handleTrialPrepared(handle, message.updateId);
@@ -1295,16 +1340,27 @@ export class T3ProcessSupervisor {
       status: "committed",
     };
 
-    await writePersistedServiceState(
-      this.gatewayEnv.T3CODE_HOME,
-      {
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: pending.targetVersion,
-        update: committed,
-      },
-      this.gatewayEnv.CODER_USER,
-      this.gatewayEnv.T3GW_DATA_DIR,
-    );
+    try {
+      await writePersistedServiceState(
+        this.gatewayEnv.T3CODE_HOME,
+        {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: pending.targetVersion,
+          update: committed,
+        },
+        this.gatewayEnv.CODER_USER,
+        this.gatewayEnv.T3GW_DATA_DIR,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.revertUpdateAndRespawnPrevious(
+        pending,
+        "failed",
+        `commit-state-write-failed:${msg}`,
+        handle.process,
+      );
+      return;
+    }
 
     handle.role = "active";
     this.state = "starting";
@@ -1370,45 +1426,70 @@ export class T3ProcessSupervisor {
       await this.terminateChild();
     }
 
-    // Do NOT swallow restore or state-write errors before discarding the backup!
-    await restoreDatabaseFromTrialBackup(
-      this.gatewayEnv.T3CODE_HOME,
-      pending,
-      this.gatewayEnv.CODER_USER,
-      this.gatewayEnv.T3GW_DATA_DIR,
-    );
+    let restoreError: string | null = null;
+    try {
+      await restoreDatabaseFromTrialBackup(
+        this.gatewayEnv.T3CODE_HOME,
+        pending,
+        this.gatewayEnv.CODER_USER,
+        this.gatewayEnv.T3GW_DATA_DIR,
+      );
+    } catch (err) {
+      restoreError = err instanceof Error ? err.message : String(err);
+      this.logs.push(
+        "stderr",
+        `[supervisor] Critical error restoring trial database backup (preserving raw backup for recovery): ${restoreError}`,
+      );
+    }
 
+    const effectiveReason = restoreError ? `${reason} (restore-error: ${restoreError})` : reason;
     const outcome: TerminalServiceUpdateOutcome = {
       id: pending.id,
       fromVersion: pending.fromVersion,
       targetVersion: pending.targetVersion,
-      status,
-      reason,
+      status: restoreError ? "failed" : status,
+      reason: effectiveReason,
     };
 
-    await writePersistedServiceState(
-      this.gatewayEnv.T3CODE_HOME,
-      {
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: pending.fromVersion,
-        update: outcome,
-      },
-      this.gatewayEnv.CODER_USER,
-      this.gatewayEnv.T3GW_DATA_DIR,
-    );
+    if (!restoreError) {
+      try {
+        await writePersistedServiceState(
+          this.gatewayEnv.T3CODE_HOME,
+          {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: pending.fromVersion,
+            update: outcome,
+          },
+          this.gatewayEnv.CODER_USER,
+          this.gatewayEnv.T3GW_DATA_DIR,
+        );
+        await retainDatabaseTrialBackup(
+          this.gatewayEnv.T3CODE_HOME,
+          pending.id,
+          effectiveReason,
+          this.gatewayEnv.T3GW_DATA_DIR,
+        ).catch(() => undefined);
+      } catch (err) {
+        restoreError = err instanceof Error ? err.message : String(err);
+        this.logs.push(
+          "stderr",
+          `[supervisor] Warning persisting rollback state: ${restoreError}`,
+        );
+      }
+    }
 
     this.pendingUpdate = null;
     this.handoffAbort = null;
     this.activeVersion = pending.fromVersion;
-    this.lastError = `Update to v${pending.targetVersion} ${status}: ${reason}`;
+    this.lastError = `Update to v${pending.targetVersion} ${outcome.status}: ${effectiveReason}`;
 
-    await discardDatabaseTrialBackup(
-      this.gatewayEnv.T3CODE_HOME,
-      pending.id,
-      this.gatewayEnv.T3GW_DATA_DIR,
-    ).catch(() => undefined);
     const shouldResumeDesktop =
       (await this.coordinator?.onTrialReverted(outcome).catch(() => false)) ?? false;
+
+    if (restoreError) {
+      this.state = "degraded";
+      return;
+    }
 
     if (this.desiredRunning) {
       try {

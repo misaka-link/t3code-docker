@@ -108,7 +108,7 @@ describe("v0.2.6 Adaptations for Upstream T3 Code v0.1.17-nightly", () => {
 
   describe("Adaptation 1: External Agent Remote MCP OAuth 2.1 / Bearer Passthrough & HTTPS publicUrl Issuer Alignment", () => {
     it("strictly scopes allowExternalMcp to machine-to-machine OAuth 2.1 & /mcp routes while keeping human approval behind t3gw_session", () => {
-      expect(SUITE_VERSION).toBe("0.2.7");
+      expect(SUITE_VERSION).toBe("0.2.8");
 
       const disabledCfg = {
         allowPublicWebhooks: false,

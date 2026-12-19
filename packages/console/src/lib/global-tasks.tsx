@@ -10,9 +10,11 @@ import {
 import { AlertCircle, Check, Info, X } from "lucide-react";
 import {
   GATEWAY_API_PREFIX,
+  VersionSwitchPhaseEnum,
   type BackgroundTaskDomain,
   type BackgroundTaskSummary,
   type TaskLogEntry,
+  type VersionSwitchPhase,
   type VersionSwitchProgress,
 } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
@@ -100,6 +102,7 @@ export function GlobalTasksProvider(props: {
   } | null>(null);
 
   // Batch SSE log updates via rAF to prevent UI jank on noisy npm/mise output
+  const focusedTaskIdRef = useRef<string | null>(null);
   const pendingLogsRef = useRef<TaskLogEntry[]>([]);
   const seenLogIdsRef = useRef<Set<number>>(new Set());
   const lastLogIdRef = useRef(0);
@@ -157,7 +160,10 @@ export function GlobalTasksProvider(props: {
   }, [confirmState, settleConfirm]);
 
   const flushPendingLogs = useCallback(() => {
-    rafRef.current = null;
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     const batch = pendingLogsRef.current;
     if (batch.length === 0) return;
     pendingLogsRef.current = [];
@@ -165,6 +171,17 @@ export function GlobalTasksProvider(props: {
       const next = [...prev, ...batch];
       return next.length > MAX_DRAWER_LOGS ? next.slice(next.length - MAX_DRAWER_LOGS) : next;
     });
+  }, []);
+
+  const resetLogBuffer = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    seenLogIdsRef.current.clear();
+    lastLogIdRef.current = 0;
+    pendingLogsRef.current = [];
+    setLogs([]);
   }, []);
 
   const enqueueLogEntry = useCallback(
@@ -193,10 +210,27 @@ export function GlobalTasksProvider(props: {
     }
   }, []);
 
+  const syncCrossTabVersionProgress = useCallback((task: BackgroundTaskSummary) => {
+    if (task.domain !== "versions" || task.status !== "running") return;
+    const parsedPhase = task.phase ? VersionSwitchPhaseEnum.safeParse(task.phase) : null;
+    setVersionSwitchProgress((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        ...(parsedPhase?.success ? { phase: parsedPhase.data as VersionSwitchPhase } : {}),
+        ...(task.percent !== undefined ? { percent: task.percent } : {}),
+      };
+    });
+  }, []);
+
   const handleTaskFinished = useCallback(
     (task: BackgroundTaskSummary) => {
+      flushPendingLogs();
       setFocusedTask((prev) => (prev && prev.id === task.id ? task : prev));
       setTasksByDomain((prev) => ({ ...prev, [task.domain]: task }));
+      if (task.domain === "versions") {
+        setVersionSwitchProgress(null);
+      }
       setStreamState("closed");
       closeActiveStream();
 
@@ -227,7 +261,14 @@ export function GlobalTasksProvider(props: {
         });
       }
     },
-    [closeActiveStream, showToast, t.tasks.cancelled, t.tasks.failed, t.tasks.succeeded],
+    [
+      closeActiveStream,
+      flushPendingLogs,
+      showToast,
+      t.tasks.cancelled,
+      t.tasks.failed,
+      t.tasks.succeeded,
+    ],
   );
 
   const subscribeRunningTask = useCallback(
@@ -237,19 +278,21 @@ export function GlobalTasksProvider(props: {
       let consecutiveErrors = 0;
 
       const startFallbackPolling = () => {
-        if (fallbackPollRef.current) return;
+        if (fallbackPollRef.current || focusedTaskIdRef.current !== taskId) return;
         let inFlight = false;
         fallbackPollRef.current = setInterval(() => {
-          if (inFlight) return;
+          if (inFlight || focusedTaskIdRef.current !== taskId) return;
           inFlight = true;
           void gatewayApi
             .getTask(taskId, lastLogIdRef.current, 250)
             .then((res) => {
+              if (focusedTaskIdRef.current !== taskId) return;
               for (const entry of res.logs) {
                 enqueueLogEntry(entry);
               }
               setFocusedTask(res.task);
               setTasksByDomain((prev) => ({ ...prev, [res.task.domain]: res.task }));
+              syncCrossTabVersionProgress(res.task);
               if (res.task.status !== "running") {
                 handleTaskFinished(res.task);
               }
@@ -269,11 +312,13 @@ export function GlobalTasksProvider(props: {
       esRef.current = es;
 
       es.onopen = () => {
+        if (esRef.current !== es || focusedTaskIdRef.current !== taskId) return;
         consecutiveErrors = 0;
         setStreamState("live");
       };
 
       es.addEventListener("log", (ev) => {
+        if (esRef.current !== es || focusedTaskIdRef.current !== taskId) return;
         try {
           const entry = JSON.parse((ev as MessageEvent<string>).data) as TaskLogEntry;
           enqueueLogEntry(entry);
@@ -283,33 +328,38 @@ export function GlobalTasksProvider(props: {
       });
 
       es.addEventListener("status", (ev) => {
+        if (esRef.current !== es || focusedTaskIdRef.current !== taskId) return;
         try {
           const nextTask = JSON.parse((ev as MessageEvent<string>).data) as BackgroundTaskSummary;
           setFocusedTask(nextTask);
           setTasksByDomain((prev) => ({ ...prev, [nextTask.domain]: nextTask }));
+          syncCrossTabVersionProgress(nextTask);
         } catch {
           // Ignore malformed frame
         }
       });
 
       es.addEventListener("done", (ev) => {
+        if (esRef.current !== es || focusedTaskIdRef.current !== taskId) return;
         try {
           const finalTask = JSON.parse((ev as MessageEvent<string>).data) as BackgroundTaskSummary;
           handleTaskFinished(finalTask);
         } catch {
+          flushPendingLogs();
           closeActiveStream();
           setStreamState("closed");
         }
       });
 
       es.addEventListener("unauthorized", () => {
+        if (esRef.current !== es) return;
         closeActiveStream();
         setStreamState("closed");
         props.onUnauthorized();
       });
 
       es.onerror = () => {
-        if (esRef.current !== es) return;
+        if (esRef.current !== es || focusedTaskIdRef.current !== taskId) return;
         consecutiveErrors += 1;
         setStreamState("reconnecting");
         if (consecutiveErrors >= 2) {
@@ -319,21 +369,25 @@ export function GlobalTasksProvider(props: {
         }
       };
     },
-    [closeActiveStream, enqueueLogEntry, handleTaskFinished, props],
+    [
+      closeActiveStream,
+      enqueueLogEntry,
+      flushPendingLogs,
+      handleTaskFinished,
+      props,
+      syncCrossTabVersionProgress,
+    ],
   );
 
   const trackTask = useCallback(
     (task: BackgroundTaskSummary, opts?: { readonly autoExpand?: boolean }) => {
       setTasksByDomain((prev) => ({ ...prev, [task.domain]: task }));
-      setFocusedTask((prev) => {
-        if (prev?.id !== task.id) {
-          seenLogIdsRef.current.clear();
-          lastLogIdRef.current = 0;
-          pendingLogsRef.current = [];
-          setLogs([]);
-        }
-        return task;
-      });
+      if (focusedTaskIdRef.current !== task.id) {
+        closeActiveStream();
+        focusedTaskIdRef.current = task.id;
+        resetLogBuffer();
+      }
+      setFocusedTask(task);
       if (opts?.autoExpand !== undefined) {
         setDrawerExpanded(opts.autoExpand);
       }
@@ -342,30 +396,34 @@ export function GlobalTasksProvider(props: {
       } else {
         closeActiveStream();
         setStreamState("closed");
+        const targetId = task.id;
         void gatewayApi
-          .getTask(task.id, 0, 250)
+          .getTask(targetId, lastLogIdRef.current, 250)
           .then((res) => {
+            if (focusedTaskIdRef.current !== targetId) return;
             for (const entry of res.logs) {
               enqueueLogEntry(entry);
             }
+            flushPendingLogs();
           })
           .catch(() => undefined);
       }
     },
-    [closeActiveStream, enqueueLogEntry, subscribeRunningTask],
+    [closeActiveStream, enqueueLogEntry, flushPendingLogs, resetLogBuffer, subscribeRunningTask],
   );
 
   const attachToTaskById = useCallback(
     async (taskId: string, opts?: { readonly autoExpand?: boolean }) => {
+      closeActiveStream();
+      focusedTaskIdRef.current = taskId;
+      resetLogBuffer();
       try {
         const res = await gatewayApi.getTask(taskId, 0, 250);
-        seenLogIdsRef.current.clear();
-        lastLogIdRef.current = 0;
-        pendingLogsRef.current = [];
-        setLogs([]);
+        if (focusedTaskIdRef.current !== taskId) return;
         for (const entry of res.logs) {
           enqueueLogEntry(entry);
         }
+        flushPendingLogs();
         setFocusedTask(res.task);
         setTasksByDomain((prev) => ({ ...prev, [res.task.domain]: res.task }));
         if (opts?.autoExpand !== undefined) {
@@ -380,7 +438,7 @@ export function GlobalTasksProvider(props: {
         // Ignore if task no longer exists
       }
     },
-    [enqueueLogEntry, subscribeRunningTask],
+    [closeActiveStream, enqueueLogEntry, flushPendingLogs, resetLogBuffer, subscribeRunningTask],
   );
 
   const refreshTasks = useCallback(async () => {
@@ -410,9 +468,10 @@ export function GlobalTasksProvider(props: {
   useEffect(() => {
     if (!props.authenticated) {
       closeActiveStream();
+      focusedTaskIdRef.current = null;
       setFocusedTask(null);
       setTasksByDomain({});
-      setLogs([]);
+      resetLogBuffer();
       setStreamState("idle");
       return;
     }
@@ -437,13 +496,18 @@ export function GlobalTasksProvider(props: {
       return;
     }
     closeActiveStream();
+    focusedTaskIdRef.current = null;
     setFocusedTask(null);
-    setLogs([]);
+    resetLogBuffer();
     setStreamState("idle");
     setDrawerExpanded(false);
-  }, [closeActiveStream, focusedTask?.status]);
+  }, [closeActiveStream, focusedTask?.status, resetLogBuffer]);
 
   const clearTaskLogs = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     pendingLogsRef.current = [];
     setLogs([]);
   }, []);
