@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { GatewayEnv, SupervisorState, SupervisorStatus } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
+import type { SecretServiceSessionProvider } from "../desktop/secret-service-supervisor.js";
 import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
 import { extractRuntimeSecrets, sanitizeLogLine } from "../security/log-sanitizer.js";
 import { fileExists } from "../utils/atomic-fs.js";
@@ -65,6 +66,7 @@ export interface T3SupervisorOptions {
   readonly handoffDelayMs?: number;
   readonly preparedTimeoutMs?: number;
   readonly enableLauncherProtocol?: boolean;
+  readonly secretService?: SecretServiceSessionProvider;
   readonly backupSpaceCheck?: (
     t3HomeDir: string,
     dbPath: string,
@@ -192,6 +194,7 @@ export class T3ProcessSupervisor {
   private readonly handoffDelayMs: number;
   private readonly preparedTimeoutMs: number;
   private readonly enableLauncherProtocol: boolean;
+  private readonly secretService: SecretServiceSessionProvider | null;
   private readonly backupSpaceCheck: (
     t3HomeDir: string,
     dbPath: string,
@@ -207,6 +210,7 @@ export class T3ProcessSupervisor {
     this.handoffDelayMs = options?.handoffDelayMs ?? DEFAULT_HANDOFF_DELAY_MS;
     this.preparedTimeoutMs = options?.preparedTimeoutMs ?? DEFAULT_PREPARED_TIMEOUT_MS;
     this.enableLauncherProtocol = options?.enableLauncherProtocol ?? true;
+    this.secretService = options?.secretService ?? null;
     this.backupSpaceCheck = options?.backupSpaceCheck ?? checkDatabaseBackupSpace;
     this.logs.setSanitizer((raw) =>
       sanitizeLogLine(raw, extractRuntimeSecrets(this.configStore.get())),
@@ -754,17 +758,20 @@ export class T3ProcessSupervisor {
     ];
 
     const cfg = this.configStore.get();
+    const secretSessionEnv = this.secretService?.getSessionEnv() ?? {};
+    const extraEnv: Record<string, string> = {
+      ...secretSessionEnv,
+      ...(launcherContext
+        ? {
+            [SERVICE_LAUNCHER_CONTEXT_ENV]: encodeServiceLauncherContext(launcherContext),
+          }
+        : {}),
+    };
     const cleanEnv = buildCleanWorkerEnv({
       gatewayEnv: this.gatewayEnv,
       workerEnv: cfg.workerEnv,
       releaseBaseUrl: cfg.releaseBaseUrl,
-      ...(launcherContext
-        ? {
-            extraEnv: {
-              [SERVICE_LAUNCHER_CONTEXT_ENV]: encodeServiceLauncherContext(launcherContext),
-            },
-          }
-        : {}),
+      ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
     });
     const wrapped = wrapPrivilegeDrop(bin, args, this.gatewayEnv.CODER_USER);
 

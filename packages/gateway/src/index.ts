@@ -4,6 +4,7 @@ import { T3AuthBridge } from "./auth-bridge/t3-auth-bridge.js";
 import { ConfigStore } from "./config/config-store.js";
 import { T3ConnectService } from "./connect/t3-connect-service.js";
 import { DesktopSupervisor } from "./desktop/desktop-supervisor.js";
+import { SecretServiceSupervisor } from "./desktop/secret-service-supervisor.js";
 import { ProviderToolchainService } from "./providers/provider-service.js";
 import { GatewayAuthService } from "./security/auth-service.js";
 import { consumeAndScrubProcessSecrets } from "./security/env-sanitizer.js";
@@ -28,8 +29,18 @@ async function bootstrap(): Promise<void> {
 
   // 3. Assemble domain services
   const authBridge = new T3AuthBridge(gatewayEnv, configStore);
-  const supervisor = new T3ProcessSupervisor(gatewayEnv, configStore);
-  const desktopSupervisor = new DesktopSupervisor(gatewayEnv, configStore, authBridge);
+  let supervisorRef: T3ProcessSupervisor | null = null;
+  const secretService = new SecretServiceSupervisor(gatewayEnv, configStore, {
+    log: (line) => supervisorRef?.logs.push("system", line),
+  });
+  const supervisor = new T3ProcessSupervisor(gatewayEnv, configStore, { secretService });
+  supervisorRef = supervisor;
+  const desktopSupervisor = new DesktopSupervisor(
+    gatewayEnv,
+    configStore,
+    authBridge,
+    secretService,
+  );
   const snapshotService = new SnapshotService(
     gatewayEnv,
     configStore,
@@ -94,7 +105,13 @@ async function bootstrap(): Promise<void> {
     `[t3-gateway] Listening on http://${gatewayEnv.PROXY_HOST}:${gatewayEnv.PROXY_PORT} (admin=${cfg.adminPath}, vnc=${cfg.vncPath}, variant=${gatewayEnv.T3GW_VARIANT})\n`,
   );
 
-  // 5. Start upstream `t3 serve` and optional first-boot Agent CLI preinstall
+  // 5. Start shared Secret Service session (full variant), upstream `t3 serve`, and optional first-boot Agent CLI preinstall
+  await secretService.start().catch((err) => {
+    supervisor.logs.push(
+      "system",
+      `[secret-service] Failed to start shared session bus: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  });
   await supervisor.start();
   versionHub.startBackgroundPrestageLoop();
   providerService.startBackgroundPreinstallIfNeeded();
@@ -112,6 +129,7 @@ async function bootstrap(): Promise<void> {
       desktopSupervisor.shutdown(),
       supervisor.stop(),
     ]);
+    await secretService.shutdown().catch(() => undefined);
     process.exit(0);
   };
 

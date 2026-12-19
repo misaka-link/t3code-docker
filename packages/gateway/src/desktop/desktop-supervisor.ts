@@ -16,11 +16,24 @@ import { buildCleanWorkerEnv } from "../security/env-sanitizer.js";
 import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
 import { runWorkerCommand, syncT3CliBinShim, wrapPrivilegeDrop } from "../utils/cli-runner.js";
 import { resolveEffectiveDesktopLocale, toT3ClientLanguage } from "./browser-locale.js";
+import {
+  decryptLibsecretOsCryptV11,
+  encryptLibsecretOsCryptV11,
+  mergeDesktopKeyringIni,
+} from "./keyring-ini.js";
+import type { SecretServiceSupervisor } from "./secret-service-supervisor.js";
+
+export {
+  buildPreseededKeyringIni,
+  decryptLibsecretOsCryptV11,
+  encryptLibsecretOsCryptV11,
+  extractLibsecretFromKeyringIni,
+  isBinaryOrUnsupportedKeyring,
+  mergeDesktopKeyringIni,
+} from "./keyring-ini.js";
 
 const DISPLAY_ID = ":99";
 const VNC_INTERNAL_PORT = 5900;
-const DBUS_SOCKET_PATH = "/tmp/t3-dbus-session";
-const DBUS_SESSION_ADDRESS = `unix:path=${DBUS_SOCKET_PATH}`;
 
 function isLoopbackUrl(rawUrl: string): boolean {
   try {
@@ -29,148 +42,6 @@ function isLoopbackUrl(rawUrl: string): boolean {
   } catch {
     return true;
   }
-}
-
-/**
- * Encrypts a UTF-8 string using Chromium/Electron's Linux `os_crypt` (`gnome_libsecret` v11) format:
- * `"v11" || AES-128-CBC(plaintext, PBKDF2-HMAC-SHA1(secret, "saltysalt", 1, 16), iv=16x0x20)`.
- */
-export function encryptLibsecretOsCryptV11(plaintext: string, keyringSecret: string): string {
-  const key = crypto.pbkdf2Sync(
-    Buffer.from(keyringSecret, "utf8"),
-    Buffer.from("saltysalt", "utf8"),
-    1,
-    16,
-    "sha1",
-  );
-  const iv = Buffer.alloc(16, 0x20);
-  const cipher = crypto.createCipheriv("aes-128-cbc", key, iv);
-  const encrypted = Buffer.concat([
-    Buffer.from("v11", "ascii"),
-    cipher.update(plaintext, "utf8"),
-    cipher.final(),
-  ]);
-  return encrypted.toString("base64");
-}
-
-/**
- * Decrypts a base64-encoded Chromium/Electron Linux `os_crypt` v11 payload, or returns `null` if invalid.
- */
-export function decryptLibsecretOsCryptV11(encodedBase64: string, keyringSecret: string): string | null {
-  try {
-    const raw = Buffer.from(encodedBase64, "base64");
-    if (raw.length <= 3 || raw.subarray(0, 3).toString("ascii") !== "v11") {
-      return null;
-    }
-    const key = crypto.pbkdf2Sync(
-      Buffer.from(keyringSecret, "utf8"),
-      Buffer.from("saltysalt", "utf8"),
-      1,
-      16,
-      "sha1",
-    );
-    const iv = Buffer.alloc(16, 0x20);
-    const decipher = crypto.createDecipheriv("aes-128-cbc", key, iv);
-    const decrypted = Buffer.concat([decipher.update(raw.subarray(3)), decipher.final()]);
-    return decrypted.toString("utf8");
-  } catch {
-    return null;
-  }
-}
-
-export function extractLibsecretFromKeyringIni(iniText: string): string | null {
-  const itemSecrets = new Map<string, string>();
-  const attrNames = new Map<string, string>();
-  const osCryptItemIds = new Set<string>();
-
-  let currentSection = "";
-  for (const rawLine of iniText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const secMatch = /^\[([^\]]+)\]$/.exec(line);
-    if (secMatch) {
-      currentSection = secMatch[1]!;
-      continue;
-    }
-    const eqIdx = line.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const k = line.slice(0, eqIdx).trim();
-    const v = line.slice(eqIdx + 1).trim();
-
-    if (/^\d+$/.test(currentSection) && k === "secret" && v) {
-      itemSecrets.set(currentSection, v);
-    } else if (/^\d+:attribute\d+$/.test(currentSection)) {
-      if (k === "name") {
-        attrNames.set(currentSection, v);
-      } else if (
-        k === "value" &&
-        v === "chrome_libsecret_os_crypt_password_v2" &&
-        attrNames.get(currentSection) === "xdg:schema"
-      ) {
-        const itemId = currentSection.split(":")[0]!;
-        osCryptItemIds.add(itemId);
-      }
-    }
-  }
-
-  for (const id of osCryptItemIds) {
-    const sec = itemSecrets.get(id);
-    if (sec) return sec;
-  }
-  return null;
-}
-
-export function buildPreseededKeyringIni(secret: string): string {
-  const apps = ["t3code", "t3-code", "t3-code-nightly"];
-  const lines = [
-    "[keyring]",
-    "display-name=login",
-    "ctime=0",
-    "mtime=0",
-    "lock-on-idle=false",
-    "lock-after=false",
-    "",
-    "[1]",
-    "item-type=0",
-    "display-name=Chrome Safe Storage Control",
-    "secret=The meaning of life",
-    "mtime=0",
-    "ctime=0",
-    "",
-    "[1:attribute0]",
-    "name=explanation",
-    "type=string",
-    "value=Chrome Safe Storage Control",
-    "",
-    "[1:attribute1]",
-    "name=xdg:schema",
-    "type=string",
-    "value=_chrome_dummy_schema_for_unlocking",
-    "",
-  ];
-  apps.forEach((appName, idx) => {
-    const itemNum = idx + 2;
-    lines.push(
-      `[${itemNum}]`,
-      "item-type=0",
-      "display-name=Chromium Safe Storage",
-      `secret=${secret}`,
-      "mtime=0",
-      "ctime=0",
-      "",
-      `[${itemNum}:attribute0]`,
-      "name=application",
-      "type=string",
-      `value=${appName}`,
-      "",
-      `[${itemNum}:attribute1]`,
-      "name=xdg:schema",
-      "type=string",
-      "value=chrome_libsecret_os_crypt_password_v2",
-      "",
-    );
-  });
-  return `${lines.join("\n")}\n`;
 }
 
 export class DesktopSupervisor {
@@ -184,12 +55,14 @@ export class DesktopSupervisor {
   private activeLocale = "zh-CN";
   private lastError: string | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
+  private shuttingDown = false;
   private mutex: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
     private readonly configStore: ConfigStore,
     private readonly authBridge: T3AuthBridge,
+    private readonly secretService?: SecretServiceSupervisor,
   ) {
     this.supported = gatewayEnv.T3GW_VARIANT === "full";
     this.state = this.supported ? "hibernated" : "unsupported";
@@ -440,7 +313,7 @@ export class DesktopSupervisor {
       }
       let decrypted = decryptLibsecretOsCryptV11(rawWrapper.encryptedCatalog, secret);
       if (!decrypted) {
-        secret = await this.ensureDesktopKeyringSecret();
+        secret = await this.ensureDesktopKeyringSecret(true);
         decrypted = secret
           ? decryptLibsecretOsCryptV11(rawWrapper.encryptedCatalog, secret)
           : null;
@@ -563,7 +436,7 @@ export class DesktopSupervisor {
       if (typeof rawWrapper.encryptedCatalog === "string") {
         let dec = decryptLibsecretOsCryptV11(rawWrapper.encryptedCatalog, secret);
         if (!dec) {
-          secret = await this.ensureDesktopKeyringSecret();
+          secret = await this.ensureDesktopKeyringSecret(true);
           dec = secret ? decryptLibsecretOsCryptV11(rawWrapper.encryptedCatalog, secret) : null;
         }
         if (dec) {
@@ -815,16 +688,23 @@ export class DesktopSupervisor {
   }
 
   public async shutdown(): Promise<void> {
+    this.shuttingDown = true;
     if (this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
     }
-    if (this.supported && this.state !== "hibernated") {
-      await this.stopStackInternal();
-    }
+    if (!this.supported) return;
+    await this.withMutex(async () => {
+      if (this.state !== "hibernated" || this.procs.size > 0) {
+        await this.stopStackInternal();
+      }
+    });
   }
 
   private async startStackInternal(): Promise<void> {
+    if (this.shuttingDown) {
+      throw new Error("Desktop supervisor is shutting down.");
+    }
     this.state = "waking";
     this.lastError = null;
     const cfg = this.configStore.get().desktop;
@@ -833,9 +713,8 @@ export class DesktopSupervisor {
 
     try {
       await fs.rm("/tmp/.X99-lock", { force: true }).catch(() => undefined);
-      await fs.rm(DBUS_SOCKET_PATH, { force: true }).catch(() => undefined);
 
-      await this.startSecretServiceSession(localeBundle.envOverrides);
+      await this.startSecretServiceSession();
       await this.prepareDesktopEnvironmentFiles(localeBundle.bcp47).catch(() => undefined);
 
       this.spawnManagedProcess(
@@ -938,16 +817,9 @@ export class DesktopSupervisor {
       await this.terminateProcess(proc);
     }
 
-    // Stop session D-Bus & gnome-keyring-daemon cleanly so hibernate returns to 0 MB RAM
-    await this.runDesktopCommand(
-      "sh",
-      [
-        "-c",
-        "pkill -f 'gnome-keyring-daemon' 2>/dev/null || true; pkill -f '/tmp/t3-dbus-session' 2>/dev/null || true",
-      ],
-      3_000,
-    ).catch(() => undefined);
-    await fs.rm(DBUS_SOCKET_PATH, { force: true }).catch(() => undefined);
+    // Desktop hibernate stops only GUI processes (t3-desktop, chromium, tint2, idesk,
+    // websockify, x11vnc, openbox, xvfb) and preserves Gateway's shared session D-Bus
+    // and keyring so CLI tools (e.g. gh, git) keep working with zero orphan leaks.
     this.sessionEnv = {};
     await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
       () => undefined,
@@ -956,53 +828,53 @@ export class DesktopSupervisor {
   }
 
   /**
-   * Starts a session D-Bus bus and unlocks a passwordless GNOME login keyring as `coder`
-   * so Electron's `safeStorage` (`gnome_libsecret`) works out-of-the-box without GUI password prompts.
+   * Attaches desktop processes to Gateway's shared session D-Bus and unlocked GNOME login
+   * keyring so Electron's `safeStorage` (`gnome_libsecret`) works without GUI prompts.
+   * When invoked standalone without a `SecretServiceSupervisor`, falls back to ensuring the
+   * keyring directory symlink and non-destructive keyring seeding without spawning daemons.
    */
-  private async startSecretServiceSession(
-    localeEnv: Readonly<Record<string, string>>,
-  ): Promise<void> {
+  private async startSecretServiceSession(): Promise<void> {
     this.sessionEnv = {};
-    await this.ensureDesktopKeyringSecret().catch(() => undefined);
-
-    const setupScript = [
-      "set -e",
-      `keyrings_target="${this.gatewayEnv.T3CODE_HOME}/.keyrings"`,
-      `keyrings_link="${this.gatewayEnv.CODER_HOME}/.local/share/keyrings"`,
-      'mkdir -p -m 0700 "$keyrings_target" "$(dirname "$keyrings_link")"',
-      'if [ ! -e "$keyrings_link" ]; then ln -s "$keyrings_target" "$keyrings_link"; fi',
-      "if command -v dbus-daemon >/dev/null 2>&1; then",
-      `  dbus-daemon --session --address="${DBUS_SESSION_ADDRESS}" --fork`,
-      `  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_ADDRESS}"`,
-      "  if command -v gnome-keyring-daemon >/dev/null 2>&1; then",
-      "    printf '' | gnome-keyring-daemon --unlock --components=secrets || true",
-      "  fi",
-      "fi",
-    ].join("\n");
-
-    const res = await runWorkerCommand({
-      command: "sh",
-      args: ["-c", setupScript],
-      gatewayEnv: this.gatewayEnv,
-      workerEnv: this.configStore.get().workerEnv,
-      extraEnv: {
-        ...localeEnv,
-      },
-      timeoutMs: 8_000,
-    }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-
-    if (await fileExists(DBUS_SOCKET_PATH)) {
-      const envMap: Record<string, string> = {
-        DBUS_SESSION_BUS_ADDRESS: DBUS_SESSION_ADDRESS,
-      };
-      for (const line of res.stdout.split(/\r?\n/)) {
-        const trimmed = line.trim().replace(/^export\s+/, "");
-        if (trimmed.startsWith("GNOME_KEYRING_CONTROL=")) {
-          const val = trimmed.slice("GNOME_KEYRING_CONTROL=".length).replace(/^['"]|['"]$/g, "");
-          if (val) envMap.GNOME_KEYRING_CONTROL = val;
-        }
+    if (this.secretService) {
+      await this.secretService.start().catch(() => undefined);
+      await this.secretService.ensureKeyringUnlocked().catch(() => false);
+      const secret = this.secretService.getKeyringSecret();
+      if (secret) {
+        this.keyringSecret = secret;
       }
-      this.sessionEnv = envMap;
+      this.sessionEnv = { ...this.secretService.getSessionEnv() };
+      return;
+    }
+
+    await this.ensureDesktopKeyringSecret().catch(() => undefined);
+    const keyringsTarget = path.join(this.gatewayEnv.T3CODE_HOME, ".keyrings");
+    const keyringsLink = path.join(this.gatewayEnv.CODER_HOME, ".local", "share", "keyrings");
+    if (process.platform === "linux" && this.gatewayEnv.CODER_USER) {
+      await runWorkerCommand({
+        command: "sh",
+        args: [
+          "-c",
+          'set -e; mkdir -p -m 0700 "$1" "$(dirname "$2")"; if [ ! -e "$2" ] && [ ! -L "$2" ]; then ln -s "$1" "$2"; fi',
+          "--",
+          keyringsTarget,
+          keyringsLink,
+        ],
+        gatewayEnv: this.gatewayEnv,
+        workerEnv: this.configStore.get().workerEnv,
+        timeoutMs: 5_000,
+      }).catch(() => undefined);
+    } else {
+      await fs.mkdir(keyringsTarget, { recursive: true, mode: 0o700 }).catch(() => undefined);
+      await fs
+        .mkdir(path.dirname(keyringsLink), { recursive: true, mode: 0o700 })
+        .catch(() => undefined);
+      const linkExists = await fs
+        .lstat(keyringsLink)
+        .then(() => true)
+        .catch(() => false);
+      if (!linkExists) {
+        await fs.symlink(keyringsTarget, keyringsLink).catch(() => undefined);
+      }
     }
   }
 
@@ -1010,43 +882,70 @@ export class DesktopSupervisor {
    * Ensures `$T3CODE_HOME/.keyrings/login.keyring` holds a known `chrome_libsecret_os_crypt_password_v2`
    * key before `gnome-keyring-daemon` unlocks it, allowing Gateway to pre-encrypt `connection-catalog.json`.
    */
-  private async ensureDesktopKeyringSecret(): Promise<string> {
+  private async ensureDesktopKeyringSecret(forceRefresh = false): Promise<string> {
+    if (this.secretService) {
+      const secret = await this.secretService.ensureKeyringSecret({ forceRefresh });
+      this.keyringSecret = secret ?? "";
+      return this.keyringSecret;
+    }
+
     const keyringDir = path.join(this.gatewayEnv.T3CODE_HOME, ".keyrings");
     const keyringPath = path.join(keyringDir, "login.keyring");
     const defaultPath = path.join(keyringDir, "default");
 
-    const existingRaw = await fs.readFile(keyringPath, "utf8").catch(() => "");
-    const existingSecret = existingRaw ? extractLibsecretFromKeyringIni(existingRaw) : null;
-    if (existingSecret) {
-      this.keyringSecret = existingSecret;
-      return existingSecret;
+    let existingRaw: Buffer | null = null;
+    try {
+      existingRaw = await fs.readFile(keyringPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        this.keyringSecret = "";
+        return "";
+      }
     }
 
     const generated = crypto.randomBytes(16).toString("base64");
-    const iniPayload = buildPreseededKeyringIni(generated);
+    const merged = mergeDesktopKeyringIni(existingRaw, generated);
+    if (merged.action === "skip-unsupported") {
+      this.keyringSecret = "";
+      return "";
+    }
+    if (merged.action === "noop") {
+      this.keyringSecret = merged.secret ?? "";
+      return this.keyringSecret;
+    }
+    if (merged.content === undefined) {
+      return "";
+    }
+
     if (process.platform === "linux" && this.gatewayEnv.CODER_USER) {
       await runWorkerCommand({
         command: process.execPath,
         args: [
           "-e",
-          "const fs=require('node:fs'),dir=process.argv[1],defFile=process.argv[2],krFile=process.argv[3],body=process.argv[4];fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.chmodSync(dir,0o700);fs.writeFileSync(defFile,'login',{mode:0o600});const tmp=krFile+'.tmp';fs.writeFileSync(tmp,body,{mode:0o600});fs.renameSync(tmp,krFile);",
+          "const fs=require('node:fs'),crypto=require('node:crypto'),dir=process.argv[1],defFile=process.argv[2],krFile=process.argv[3],body=process.env.T3_KEYRING_BODY||'';fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.chmodSync(dir,0o700);if(!fs.existsSync(defFile)||!fs.readFileSync(defFile,'utf8').trim()){const defTmp=defFile+'.'+crypto.randomUUID()+'.tmp';fs.writeFileSync(defTmp,'login',{flag:'wx',mode:0o600});fs.renameSync(defTmp,defFile);}const tmp=krFile+'.'+crypto.randomUUID()+'.tmp';try{fs.writeFileSync(tmp,body,{flag:'wx',mode:0o600,flush:true});fs.renameSync(tmp,krFile);}finally{fs.rmSync(tmp,{force:true});}",
           keyringDir,
           defaultPath,
           keyringPath,
-          iniPayload,
         ],
         gatewayEnv: this.gatewayEnv,
         workerEnv: this.configStore.get().workerEnv,
+        extraEnv: { T3_KEYRING_BODY: merged.content },
         cwd: "/tmp",
         timeoutMs: 5_000,
       });
     } else {
       await fs.mkdir(keyringDir, { recursive: true, mode: 0o700 });
-      await writeFileAtomic(defaultPath, "login", 0o600);
-      await writeFileAtomic(keyringPath, iniPayload, 0o600);
+      const existingDefault = await fs.readFile(defaultPath, "utf8").catch(() => "");
+      if (!existingDefault.trim()) {
+        await writeFileAtomic(defaultPath, "login", 0o600);
+      }
+      await writeFileAtomic(keyringPath, merged.content, 0o600);
     }
-    this.keyringSecret = generated;
-    return generated;
+    if (merged.secret) {
+      this.keyringSecret = merged.secret;
+    }
+    return merged.secret ?? "";
   }
 
   /**

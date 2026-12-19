@@ -87,6 +87,23 @@ describe("Environment Sanitizer & Gateway Security", () => {
     expect(clean.HTTP_PROXY).toBe("http://127.0.0.1:7890");
     expect(clean.ANTHROPIC_API_KEY).toBe("sk-ant-test");
 
+    const customDbus = buildCleanWorkerEnv({
+      baseEnv: dirtyBase,
+      gatewayEnv,
+      workerEnv: WorkerEnvConfigSchema.parse({
+        customVars: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/worker/custom" },
+      }),
+    });
+    expect(customDbus.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+
+    const explicitFullSession = buildCleanWorkerEnv({
+      baseEnv: dirtyBase,
+      gatewayEnv,
+      workerEnv,
+      extraEnv: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/t3-dbus/bus" },
+    });
+    expect(explicitFullSession.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/t3-dbus/bus");
+
     // Both T3 Code and Antigravity telemetry are disabled by default
     expect(clean.T3CODE_TELEMETRY_ENABLED).toBe("false");
     expect(clean.T3CODE_OTEL_SDK_DISABLED).toBe("true");

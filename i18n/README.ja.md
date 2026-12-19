@@ -7,7 +7,7 @@
 公式 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 向けの本番コンテナスイート<br>
 T3 公式スタイル Web Admin ゲートウェイ · 無改変ホットアップデート · T3 Connect 管理 · オンデマンド VNC デスクトップを 1 コマンドで起動。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.6-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.7-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)

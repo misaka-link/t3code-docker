@@ -71,8 +71,9 @@ flowchart TB
    - 网关自身运行模式统一使用私有变量 `T3GW_RUNTIME_MODE=production`；派生 `t3 serve` 前由 `EnvSanitizer` 剥离所有 `T3GW_*` 变量并确保 `NODE_ENV` 未定义，防止用户在 `/workspace` 执行 `npm/pnpm install` 时静默漏装 `devDependencies`。
 2. **严禁泄漏 `ELECTRON_RUN_AS_NODE`**：
    - 在 Full 镜像复用桌面包内置 `server.asar` 启动 `t3 serve` 时，通过轻量引导脚本在加载入口前立即执行 `delete process.env.ELECTRON_RUN_AS_NODE` 与 `delete process.env.T3CODE_DESKTOP_CLI_LAUNCHER`，杜绝污染用户在工作区内开发的 Electron / Playwright 项目。
-3. **严禁全局设置 `DISPLAY` 与 `DBUS_SESSION_BUS_ADDRESS`**：
+3. **严禁全局设置 `DISPLAY` 与未受控的 `DBUS_SESSION_BUS_ADDRESS`**：
    - 默认无头态下所有终端与 `t3 serve` 均无 `DISPLAY` 变量，避免 `git`、`ssh`、`gh` 在桌面休眠时因尝试连接 `:99` X11 Server 而阻塞报错；仅在 `DesktopSupervisor` 唤醒桌面子进程组时局部注入 `DISPLAY=:99`。
+   - `headless` 变体不安装 D-Bus / `gnome-keyring` 且完全剥离 `DBUS_SESSION_BUS_ADDRESS`；`full` 变体则移除 `dbus-x11`（彻底消除 `dbus-launch` 按次 autolaunch 导致的 `dbus-daemon` / `gnome-keyring-daemon` 孤儿进程泄漏），改由网关 `SecretServiceSupervisor` 在 `0700` 私有目录 `/run/t3-dbus/bus` 托管唯一 Session `dbus-daemon --nofork` 进程组（按需激活唯一 `gnome-keyring-daemon` 并使用 `dbus-send` 幂等解锁），显式注入给 `t3 serve` 与 VNC 桌面，桌面休眠不再误杀共享总线，同时在启动前对 `login.keyring` 执行无损追加以保护 `gh` 等已有凭据。
 4. **网关机密物理隔离（防 Prompt Injection 窃密）**：
    - `AUTH_TOKEN`、`SESSION_SECRET` 在网关启动读取落盘后立即从内存 `process.env` 销毁；`/data/gateway` 属主锁死为 `root:root (0700)`，运行在 `coder (uid=1000)` 下的 AI Agent 在操作系统内核层面无权读取网关凭据或强杀网关进程；所有反代请求与内部 API 调用自动剥离 `t3gw_session` 管理员 Cookie。
 5. **四层包路径解耦（防全局包升级互踩）**：

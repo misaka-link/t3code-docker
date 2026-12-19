@@ -67,7 +67,7 @@ export function consumeAndScrubProcessSecrets(
  * Guarantees:
  * - No NODE_ENV=production (preserves devDependencies in /workspace)
  * - No ELECTRON_RUN_AS_NODE (preserves Electron projects in /workspace)
- * - No DISPLAY or DBUS_SESSION_BUS_ADDRESS when headless
+ * - No inherited DISPLAY or DBUS_SESSION_BUS_ADDRESS (explicit full-variant sessions inject them via extraEnv)
  * - No gateway secrets or T3GW_* control-plane variables
  */
 export function buildCleanWorkerEnv(input: {

@@ -7,7 +7,7 @@
 Turnkey production Docker suite for official [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 1:1 T3-styled Web Admin Security Gateway · Zero-Patch Hot Updates · T3 Connect Control · On-Demand VNC Desktop, up in one command.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.6-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.7-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -64,8 +64,8 @@ Registry: `ghcr.io/misaka-link/t3code-docker` ([GHCR Package](https://github.com
 
 | Variant | Floating Tag | Pinned Tags | Alias | Architectures |
 |---|---|---|---|---|
-| Full Desktop | `:latest` | `:0.2.6` · `:v0.2.6` | — | `linux/amd64` · `linux/arm64` |
-| Headless | `:headless` | `:0.2.6-headless` · `:v0.2.6-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| Full Desktop | `:latest` | `:0.2.7` · `:v0.2.7` | — | `linux/amd64` · `linux/arm64` |
+| Headless | `:headless` | `:0.2.7-headless` · `:v0.2.7-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 docker pull ghcr.io/misaka-link/t3code-docker:latest

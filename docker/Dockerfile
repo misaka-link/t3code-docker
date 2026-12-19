@@ -35,7 +35,7 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.2.6
+ARG SUITE_VERSION=0.2.7
 LABEL org.opencontainers.image.version="${SUITE_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -200,6 +200,8 @@ ARG TARGETARCH
 ARG T3_VERSION=""
 
 ENV T3GW_VARIANT=full
+# Allow direct `docker exec` commands (e.g. `gh`/`git`) to attach to Gateway's supervised shared D-Bus session without autolaunch
+ENV DBUS_SESSION_BUS_ADDRESS=unix:path=/run/t3-dbus/bus
 LABEL org.opencontainers.image.variant="full"
 
 # 1. Install lightweight X11/VNC stack, unlocked Secret Service keyring & headed Chromium with multi-language .pak packs
@@ -211,7 +213,8 @@ RUN set -eux; \
       tint2 \
       idesk \
       wmctrl \
-      dbus-x11 \
+      dbus-daemon \
+      dbus-bin \
       gnome-keyring \
       x11-utils \
       x11-xserver-utils \

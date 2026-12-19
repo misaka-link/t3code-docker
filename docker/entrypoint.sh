@@ -10,6 +10,7 @@ T3CODE_HOME="${T3CODE_HOME:-/data/t3}"
 T3GW_PROVIDERS_DIR="${T3GW_PROVIDERS_DIR:-/data/providers}"
 T3GW_SNAPSHOTS_DIR="${T3GW_SNAPSHOTS_DIR:-/data/snapshots}"
 T3_WORKSPACE="${T3_WORKSPACE:-/workspace}"
+DBUS_RUNTIME_DIR="/run/t3-dbus"
 
 # 1. Align unprivileged `coder` UID/GID with host PUID/PGID so bind-mounted /workspace stays clean
 if [ "$(id -u)" = "0" ]; then
@@ -35,6 +36,17 @@ if [ "$(id -u)" = "0" ]; then
 
   if [ "$PUID" != "$current_uid" ] || [ "$PGID" != "$current_gid" ]; then
     chown -RP "$PUID:$PGID" "$T3CODE_HOME" "$T3GW_PROVIDERS_DIR" "$CODER_HOME" 2>/dev/null || true
+  fi
+
+  # Prepare private runtime directory for Gateway's supervised shared D-Bus session
+  # (lifecycle of dbus-daemon & gnome-keyring-daemon is owned by Gateway's SecretServiceSupervisor)
+  if command -v dbus-daemon >/dev/null 2>&1; then
+    if [ -L "$DBUS_RUNTIME_DIR" ]; then
+      rm -f "$DBUS_RUNTIME_DIR"
+    fi
+    mkdir -p "$DBUS_RUNTIME_DIR"
+    chown -h "$PUID:$PGID" "$DBUS_RUNTIME_DIR"
+    chmod 0700 "$DBUS_RUNTIME_DIR"
   fi
 
   gosu "$CODER_USER" env \
@@ -131,7 +143,8 @@ EOF
   export CODER_USER="coder"
 fi
 
-# Never export NODE_ENV, DISPLAY, LC_ALL, or LANGUAGE globally
-unset NODE_ENV DISPLAY LC_ALL LANGUAGE ELECTRON_RUN_AS_NODE
+# Never let Gateway inherit unmanaged NODE_ENV, DISPLAY, LC_ALL, LANGUAGE, ELECTRON_RUN_AS_NODE,
+# or DBUS_SESSION_BUS_ADDRESS (direct `docker exec` processes still receive Dockerfile's DBUS_SESSION_BUS_ADDRESS)
+unset NODE_ENV DISPLAY LC_ALL LANGUAGE ELECTRON_RUN_AS_NODE DBUS_SESSION_BUS_ADDRESS
 
 exec node /opt/t3-gateway/packages/gateway/dist/index.js
