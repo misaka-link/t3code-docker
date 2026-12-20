@@ -5,13 +5,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 import * as tar from "tar";
-import type {
-  GatewayEnv,
-  ReleaseChannel,
-  ReleaseItem,
-  VersionSwitchPhase,
-  VersionSwitchProgress,
-  VersionsOverview,
+import {
+  resolvePreSwitchSnapshotScope,
+  type GatewayEnv,
+  type PreSwitchSnapshotMode,
+  type ReleaseChannel,
+  type ReleaseItem,
+  type VersionSwitchPhase,
+  type VersionSwitchProgress,
+  type VersionsOverview,
 } from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
@@ -954,21 +956,50 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       throw new Error("Download aborted");
     }
 
-    // Create pre-switch config snapshot OUTSIDE supervisor.withExclusiveLock (prevents AB-BA mutex deadlock)
-    this.updateProgress(pending.targetVersion, "snapshotting", { percent: null });
-    taskCtx?.setProgress({ phase: "snapshotting", percent: null });
-    taskCtx?.log(
-      "system",
-      `[versions] Creating pre-update config snapshot (auto-pre-linked-update-to-${pending.targetVersion})...`,
-    );
-    const snap = await this.snapshotService
-      .createSnapshot({
-        scope: "config",
-        note: `auto-pre-linked-update-to-${pending.targetVersion}`,
-      })
-      .catch(() => null);
-    if (snap) {
-      taskCtx?.log("system", `[versions] Pre-update config snapshot created (${snap.id}).`);
+    const linkedSnapshotMode = this.configStore.get().linkedUpdateSnapshotMode;
+    if (linkedSnapshotMode === "config" || linkedSnapshotMode === "full") {
+      // Create pre-update snapshot OUTSIDE supervisor.withExclusiveLock (prevents AB-BA mutex deadlock)
+      this.updateProgress(pending.targetVersion, "snapshotting", { percent: null });
+      taskCtx?.setProgress({ phase: "snapshotting", percent: null });
+      const note = `auto-pre-linked-update-${linkedSnapshotMode}-to-${pending.targetVersion}`;
+      taskCtx?.log(
+        "system",
+        `[versions] Creating pre-update ${linkedSnapshotMode} snapshot (${note})...`,
+      );
+      const snap = await this.snapshotService
+        .createSnapshot(
+          {
+            scope: linkedSnapshotMode,
+            note,
+          },
+          {
+            onProgress: (_phase, logLine) => {
+              if (logLine) taskCtx?.log("system", logLine);
+            },
+          },
+        )
+        .catch(() => null);
+      if (snap) {
+        taskCtx?.log(
+          "system",
+          `[versions] Pre-update ${linkedSnapshotMode} snapshot created (${snap.id}, ${(snap.sizeBytes / (1024 * 1024)).toFixed(2)} MB).`,
+        );
+      } else {
+        taskCtx?.log(
+          "system",
+          `[versions] Pre-update ${linkedSnapshotMode} snapshot skipped or unavailable; continuing.`,
+        );
+      }
+      if (signal.aborted) {
+        throw new Error("Download aborted");
+      }
+    } else {
+      // Linked self-update already creates an atomic SQLite trial rollback backup under
+      // `T3GW_DATA_DIR/supervisor/db-backup` (retained on rollback, discarded on commit).
+      taskCtx?.log(
+        "system",
+        "[versions] Skipping pre-update snapshot archive (linkedUpdateSnapshotMode=none; native SQLite trial rollback backup is active).",
+      );
     }
   }
 
@@ -1369,6 +1400,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     return {
       channel,
+      linkedUpdateSnapshotMode: cfg.linkedUpdateSnapshotMode,
       activeVersion,
       installedVersions,
       remoteReleases,
@@ -1388,7 +1420,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
    */
   public async startInstallAndSwitchVersion(input: {
     readonly version: string;
-    readonly createSnapshotBeforeSwitch: boolean;
+    readonly createSnapshotBeforeSwitch?: boolean;
+    readonly snapshotMode?: PreSwitchSnapshotMode;
   }): Promise<VersionsOverview> {
     this.prepareSwitchLock(input.version);
     try {
@@ -1422,7 +1455,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
    */
   public async installAndSwitchVersion(input: {
     readonly version: string;
-    readonly createSnapshotBeforeSwitch: boolean;
+    readonly createSnapshotBeforeSwitch?: boolean;
+    readonly snapshotMode?: PreSwitchSnapshotMode;
   }): Promise<VersionsOverview> {
     this.assertNotBusy();
     await this.cancelBackgroundPrestageAndWait();
@@ -1500,7 +1534,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   private async executeSwitchPipeline(
     input: {
       readonly version: string;
-      readonly createSnapshotBeforeSwitch: boolean;
+      readonly createSnapshotBeforeSwitch?: boolean;
+      readonly snapshotMode?: PreSwitchSnapshotMode;
     },
     taskCtx?: VersionTaskLogContext,
   ): Promise<void> {
@@ -1545,27 +1580,41 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         );
       }
 
-      if (input.createSnapshotBeforeSwitch) {
+      const snapshotScope = resolvePreSwitchSnapshotScope(input);
+      if (snapshotScope) {
         this.updateProgress(input.version, "snapshotting", { percent: null });
         taskCtx?.setProgress({ phase: "snapshotting", percent: null });
+        const note = `auto-pre-switch-${snapshotScope}-to-${input.version}`;
         taskCtx?.log(
           "system",
-          `[versions] Creating pre-switch config snapshot (auto-pre-switch-to-${input.version})...`,
+          `[versions] Creating pre-switch ${snapshotScope} snapshot (${note})...`,
         );
         const snap = await this.snapshotService
-          .createSnapshot({
-            scope: "config",
-            note: `auto-pre-switch-to-${input.version}`,
-          })
+          .createSnapshot(
+            {
+              scope: snapshotScope,
+              note,
+            },
+            {
+              onProgress: (_phase, logLine) => {
+                if (logLine) taskCtx?.log("system", logLine);
+              },
+            },
+          )
           .catch(() => null);
         if (snap) {
-          taskCtx?.log("system", `[versions] Pre-switch config snapshot created (${snap.id}).`);
+          taskCtx?.log(
+            "system",
+            `[versions] Pre-switch ${snapshotScope} snapshot created (${snap.id}, ${(snap.sizeBytes / (1024 * 1024)).toFixed(2)} MB).`,
+          );
         } else {
           taskCtx?.log(
             "system",
-            "[versions] Pre-switch config snapshot skipped or unavailable; continuing.",
+            `[versions] Pre-switch ${snapshotScope} snapshot skipped or unavailable; continuing.`,
           );
         }
+      } else {
+        taskCtx?.log("system", "[versions] Pre-switch snapshot skipped (default fast switch).");
       }
 
       this.updateProgress(input.version, "activating", { percent: null });

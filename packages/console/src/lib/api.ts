@@ -157,6 +157,7 @@ export const gatewayApi = {
     version: string;
     channel?: "stable" | "nightly";
     createSnapshotBeforeSwitch?: boolean;
+    snapshotMode?: "none" | "config" | "full";
     async?: boolean;
   }) =>
     requestJson<VersionsOverview>("/versions/install", {

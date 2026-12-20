@@ -7,7 +7,7 @@
 Turnkey production Docker suite for official [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 1:1 T3-styled Web Admin Security Gateway · Zero-Patch Hot Updates · T3 Connect Control · On-Demand VNC Desktop, up in one command.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.8-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.9-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -28,12 +28,12 @@ Built with **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CS
 |---|---|
 | **1:1 T3-Styled Web Admin** | Matches official T3 Code aesthetics on a single port (`:3080`) serving WebUI (`/`), Admin Console (`/admin`), and VNC Desktop (`/vnc`) with **2 GiB direct/Tailscale file attachment proxy support** (Docker bridge `X-Forwarded-For` normalization & `95s` keep-alive), hot-reloadable paths, bilingual UI (`zh-CN` / `en-US`), and Light/Dark/System themes |
 | **Security Gate & Zero-Duplicate Pairing** | First-boot setup wizard (`scrypt` hashing + IP rate limiting); `T3AuthBridge` checks native `t3_session_*` cookies with Singleflight locks so signing in once enters WebUI seamlessly without accumulating zombie sessions |
-| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, incl. `migrating` long-migration heartbeats for >30m SQLite upgrades) for one-click **Update everything** from Desktop/Mobile clients (background zero-downtime `.deb` pre-staging for upstream `stageLatest()` + VNC Desktop sync on `:latest`, concurrent-safe `node:sqlite` exclusive-lock / WAL-folded trial backup with post-commit discard `#54316` & `.retained`-preserving atomic rollback restore), live SSE streaming task logs (`TaskDrawer`) across Version Hub downloads, switches & linked self-updates, plus `/admin` `Stable`/`Nightly` switching & cached slot pinning |
+| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, incl. `migrating` long-migration heartbeats for >30m SQLite upgrades) for one-click **Update everything** from Desktop/Mobile clients (background zero-downtime `.deb` pre-staging for upstream `stageLatest()` + VNC Desktop sync on `:latest`, concurrent-safe `node:sqlite` exclusive-lock / WAL-folded trial backup with post-commit discard `#54316` & `.retained`-preserving atomic rollback restore), live SSE streaming task logs (`TaskDrawer`), pre-switch confirmation dialog (default no backup, selectable `none` / `config` / `full`), and persistent linked self-update snapshot policy (`LINKED_UPDATE_SNAPSHOT_MODE`, default `none`) |
 | **T3 Connect Visual Control** | Zero-sign-in email host enrollment (`t3 connect --for <email>`) & headless Device-Code modal, `/admin` **External Agent Remote MCP (`t3 mcp url`)** card with one-click Claude Code / Codex OAuth 2.1 commands & direct passthrough gate (`/connect-agent` approval stays gateway-protected), credential-preserving tunnel toggle, live reachability/protocol (`QUIC` / `HTTP2`) diagnostics, Live Activities toggle, and device approvals |
 | **On-Demand Hibernating VNC Desktop** | `:latest` hibernates at **0 MB RAM** by default; wakes with T3 Desktop attached to the running `t3 serve` (closing desktop never interrupts agents) plus headed Chromium for `localhost` OAuth flows |
 | **3-Way Browser Engine Switch** | Defaults to T3 built-in headless `preview_*` with zero overhead; switchable to lazy-waking `@t3-docker/desktop-browser-mcp` or standalone headless `@playwright/mcp` |
 | **Full Dev Base & Dual Permission Modes** | Both variants share full toolchains (`build-essential`, `git`/`gh`, `Node 22`, `Python3 + uv`, `mise`, `1Password CLI`, built-in **ACP Registry (`npx`/`uvx`/binary) agent detection**, `libvulkan1` local speech runtime, Noto Color Emoji, CJK & 13 UTF-8 locales incl. `sv`); defaults to dual-UID isolation and also supports [Root-Permission Compose](#root-permission-container-orchestration) |
-| **Safe Snapshots & Config Sync** | Concurrent-safe online SQLite & custom **Workflows (`$T3CODE_HOME/workflows`)** backups (auto-excluding `userdata/bin`, speech/ONNX cleanup models, worktrees, and managed provider binaries), Zip-Slip validation, maintenance-locked restores, and Desktop-to-Web UI preference sync (incl. `t3code:voice-cleanup-grant:v1`, `t3code:voice-raw-audio:v1`, and `t3code:last-invoked-script-by-project`) |
+| **Safe Snapshots & Config Sync** | Concurrent-safe online SQLite & custom **Workflows (`$T3CODE_HOME/workflows`)** backups (aggressively slimmed to exclude `server-browser/profiles`, `providers/**` caches/builtin assets/transient logs & `.system_generated` dumps, speech/ONNX models, worktrees & process ledgers, plus a **2 MiB per-file non-destructive guard** in `config` mode), Zip-Slip validation, maintenance-locked restores, and Desktop-to-Web UI preference sync (incl. `t3code:voice-cleanup-grant:v1`, `t3code:voice-raw-audio:v1`, and `t3code:last-invoked-script-by-project`) |
 
 ---
 
@@ -64,8 +64,8 @@ Registry: `ghcr.io/misaka-link/t3code-docker` ([GHCR Package](https://github.com
 
 | Variant | Floating Tag | Pinned Tags | Alias | Architectures |
 |---|---|---|---|---|
-| Full Desktop | `:latest` | `:0.2.8` · `:v0.2.8` | — | `linux/amd64` · `linux/arm64` |
-| Headless | `:headless` | `:0.2.8-headless` · `:v0.2.8-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| Full Desktop | `:latest` | `:0.2.9` · `:v0.2.9` | — | `linux/amd64` · `linux/arm64` |
+| Headless | `:headless` | `:0.2.9-headless` · `:v0.2.9-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 docker pull ghcr.io/misaka-link/t3code-docker:latest
@@ -189,6 +189,7 @@ docker run -d \
 | `DEFAULT_LOCALE` | `zh-CN` | Initial UI locale (`zh-CN` / `en-US`) |
 | `RELEASE_CHANNEL` | `stable` | Update channel (`stable` / `nightly`) |
 | `RELEASE_BASE_URL` | *(empty)* | Optional custom T3 release mirror URL (also accepts `T3CODE_RELEASE_BASE_URL`; shared by Version Hub & linked `selfUpdate`) |
+| `LINKED_UPDATE_SNAPSHOT_MODE` | `none` | Pre-update `/data/snapshots` archive policy for in-app linked updates: `none` (default) / `config` (lightweight) / `full` (with SQLite DB); hot-editable in console |
 | `VERSIONS_MIN_FREE_MB` | `1536` | Minimum free disk space required before version installs |
 | `PUID` / `PGID` | `1000` / `1000` | Worker `coder` UID/GID; set to `0` / `0` for root worker mode |
 | `TZ` | `Asia/Shanghai` | Container timezone |

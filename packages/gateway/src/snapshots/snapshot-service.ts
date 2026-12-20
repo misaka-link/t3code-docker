@@ -24,6 +24,8 @@ import { runWorkerCommand, wrapPrivilegeDrop } from "../utils/cli-runner.js";
 const MAX_ARCHIVE_ENTRIES = 500_000;
 const MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const MAX_SQLITE_BACKUP_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB
+/** Maximum single-file size copied into lightweight `config` snapshots (2 MiB). */
+export const CONFIG_SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SAFE_SNAPSHOT_ID_RE = /^snap-\d+-[a-f0-9]{6,16}$/;
 
 export interface SnapshotProgressCallbacks {
@@ -45,19 +47,130 @@ const ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA = new Set([
   "bin",
   "tools",
   "caches",
+  "cache",
   "logs",
+  "tmp",
+  "temp",
   "browser-artifacts",
   "worktrees",
   "worktree-checkouts",
   "provider-status-cache",
   "audio-cpp",
   "antigravity-tmp",
+  "relay-clients",
+  "opencode-servers",
+  "provider-processes",
+  "device",
+  "triage",
+]);
+
+const ALWAYS_EXCLUDED_TOP_LEVEL_FILES = new Set([
+  "server-runtime.json",
+  "storage-cleanup-leftovers.json",
+]);
+
+const ALWAYS_EXCLUDED_PROVIDER_SEGMENTS = new Set([
+  ".staging",
+  "cache",
+  "caches",
+  "logs",
+  "log",
+  "tmp",
+  "temp",
+  "crashpad",
+  "telemetry",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "codex-runtime",
+  "managed-runtime",
+  "shell_snapshots",
+  "worktrees",
+  "mcp-oauth-locks",
+  "thread-writer-locks",
+]);
+
+const ALWAYS_EXCLUDED_ANTIGRAVITY_ACP_SUBDIRS = new Set([
+  "versions",
+  ".staging",
+  "builtin",
+  "browser_recordings",
+  "code_tracker",
+  "implicit",
+  "mcp",
+  "logs",
+  "cache",
+  "caches",
+  "tmp",
+  "temp",
+  "crashpad",
+  "telemetry",
+]);
+
+const CONFIG_EXCLUDED_PROVIDER_SEGMENTS = new Set([
+  "brain",
+  "conversations",
+  "annotations",
+  "knowledge",
+  "sessions",
+  "archived_sessions",
+  "memories",
+  "sqlite",
+  "recordings",
+  "artifacts",
+  "attachments",
+  "media",
+  "downloads",
+]);
+
+const CONFIG_EXCLUDED_PROVIDER_EXTENSIONS = new Set([
+  ".pb",
+  ".db",
+  ".sqlite",
+  ".jsonl",
+  ".ndjson",
+  ".log",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".bmp",
+  ".ico",
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".avi",
+  ".wav",
+  ".mp3",
+  ".m4a",
+  ".ogg",
+  ".flac",
+  ".tar",
+  ".gz",
+  ".tgz",
+  ".zip",
+  ".zst",
+  ".xz",
+  ".7z",
+  ".wasm",
+  ".onnx",
+  ".gguf",
+  ".bin",
+  ".so",
+  ".dylib",
+  ".dll",
+  ".exe",
+  ".deb",
+  ".appimage",
 ]);
 
 /**
  * Decides whether a relative path inside `$T3CODE_HOME/userdata` should be omitted
- * from a snapshot archive so rebuildable caches, speech models, managed provider
- * binaries, and git worktrees do not bloat or break backups.
+ * from a snapshot archive so rebuildable caches, browser profiles, speech models,
+ * managed provider runtimes, ephemeral process ledgers, agent transcript/media bloat,
+ * and git worktrees do not bloat or break backups.
  */
 export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope): boolean {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -71,12 +184,28 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
     return true;
   }
 
-  // Always exclude SQLite WAL/SHM/journal sidecar files & transient partial download `.part` files
+  if (segments.length === 1 && ALWAYS_EXCLUDED_TOP_LEVEL_FILES.has(top)) {
+    return true;
+  }
+
+  // Always exclude SQLite WAL/SHM/journal sidecar files, transient partial download `.part` files,
+  // and ephemeral runtime lockfiles.
   if (
     base.endsWith("-wal") ||
     base.endsWith("-shm") ||
     base.endsWith("-journal") ||
-    base.endsWith(".part")
+    base.endsWith(".part") ||
+    base === ".DS_Store" ||
+    base === "auth.lock" ||
+    base === ".sqlite-maintenance.lock"
+  ) {
+    return true;
+  }
+
+  // Server headless preview browser profiles, downloads & launchers (keeps tiny reported-profiles.json)
+  if (
+    top === "server-browser" &&
+    (segments[1] === "profiles" || segments[1] === "downloads" || segments[1] === "launchers")
   ) {
     return true;
   }
@@ -93,28 +222,53 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
     return true;
   }
 
-  // Managed native provider binary caches under userdata/providers/**
+  // Managed native provider binaries, rebuildable caches, logs, and (in config scope) session/transcript blobs
   if (top === "providers") {
-    if (
-      segments.includes("antigravity-acp") &&
-      (segments.includes("versions") ||
-        segments.includes(".staging") ||
-        base === "active.json")
-    ) {
+    const subSegments = segments.slice(1);
+    if (subSegments.some((seg) => ALWAYS_EXCLUDED_PROVIDER_SEGMENTS.has(seg))) {
       return true;
     }
-    if (
-      segments[1] === "codex" &&
-      (segments[2] === "versions" ||
+
+    const acpIdx = segments.indexOf("antigravity-acp");
+    if (acpIdx !== -1) {
+      const acpSub = segments[acpIdx + 1];
+      if (
+        base === "active.json" ||
+        (acpSub !== undefined && ALWAYS_EXCLUDED_ANTIGRAVITY_ACP_SUBDIRS.has(acpSub))
+      ) {
+        return true;
+      }
+      // Even in `full` snapshots, omit multi-hundred-MB `.system_generated` transcript/screenshot dumps & scratch dirs
+      if (acpSub === "brain") {
+        const brainTail = segments.slice(acpIdx + 2);
+        if (brainTail.includes(".system_generated") || brainTail.includes("scratch")) {
+          return true;
+        }
+      }
+    }
+
+    if (segments[1] === "codex") {
+      if (
+        segments[2] === "versions" ||
         segments[2] === ".staging" ||
         (typeof segments[2] === "string" &&
           /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(segments[2])) ||
-        base === "active.json")
-    ) {
-      return true;
+        base === "active.json" ||
+        base === "models_cache.json" ||
+        /^models_cache\.[^.]+\.json$/i.test(base)
+      ) {
+        return true;
+      }
     }
-    if (segments.includes("codex-runtime") || segments.includes("managed-runtime")) {
-      return true;
+
+    if (scope === "config") {
+      if (subSegments.some((seg) => CONFIG_EXCLUDED_PROVIDER_SEGMENTS.has(seg))) {
+        return true;
+      }
+      const ext = path.extname(base).toLowerCase();
+      if (ext && CONFIG_EXCLUDED_PROVIDER_EXTENSIONS.has(ext)) {
+        return true;
+      }
     }
   }
 
@@ -136,6 +290,12 @@ const EXCLUDED_WORKFLOW_SEGMENT_NAMES = new Set([
   ".pytest_cache",
   ".mypy_cache",
   ".ruff_cache",
+  ".cache",
+  ".tox",
+  ".nox",
+  ".uv-cache",
+  ".pnpm-store",
+  ".DS_Store",
 ]);
 
 /**
@@ -235,14 +395,28 @@ export class SnapshotService {
         }
 
         const userdataSrc = path.join(this.gatewayEnv.T3CODE_HOME, "userdata");
+        let skippedOversizedFiles = 0;
+        let skippedOversizedBytes = 0;
         if (await fileExists(userdataSrc)) {
           callbacks?.onProgress?.(
             "backing-up",
             input.scope === "full"
               ? "[snapshot] Backing up userdata & consistent SQLite databases..."
-              : "[snapshot] Copying config files from userdata...",
+              : "[snapshot] Copying lightweight config files from userdata...",
           );
-          await this.stageUserdata(userdataSrc, path.join(stageDir, "userdata"), input.scope);
+          const stageStats = await this.stageUserdata(
+            userdataSrc,
+            path.join(stageDir, "userdata"),
+            input.scope,
+          );
+          skippedOversizedFiles = stageStats.skippedOversizedFiles;
+          skippedOversizedBytes = stageStats.skippedOversizedBytes;
+          if (skippedOversizedFiles > 0) {
+            callbacks?.onProgress?.(
+              "backing-up",
+              `[snapshot] Skipped ${skippedOversizedFiles} oversized non-config file(s) (> ${(CONFIG_SNAPSHOT_MAX_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB, ${(skippedOversizedBytes / (1024 * 1024)).toFixed(1)} MB saved).`,
+            );
+          }
         }
 
         const workflowsSrc = path.join(this.gatewayEnv.T3CODE_HOME, "workflows");
@@ -563,7 +737,13 @@ export class SnapshotService {
     return (await fileExists(p)) ? p : null;
   }
 
-  private async stageUserdata(srcDir: string, destDir: string, scope: SnapshotScope): Promise<void> {
+  private async stageUserdata(
+    srcDir: string,
+    destDir: string,
+    scope: SnapshotScope,
+  ): Promise<{ readonly skippedOversizedFiles: number; readonly skippedOversizedBytes: number }> {
+    let skippedOversizedFiles = 0;
+    let skippedOversizedBytes = 0;
     const entries = await fs.readdir(srcDir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isSymbolicLink() || shouldExcludeUserdataEntry(entry.name, scope)) {
@@ -576,25 +756,42 @@ export class SnapshotService {
       if (entry.isFile() && isSqlite) {
         await this.backupSqliteConsistent(srcPath, destPath);
       } else if (entry.isFile()) {
+        if (scope === "config") {
+          const st = await fs.lstat(srcPath).catch(() => null);
+          if (st && st.size > CONFIG_SNAPSHOT_MAX_FILE_BYTES) {
+            skippedOversizedFiles += 1;
+            skippedOversizedBytes += st.size;
+            continue;
+          }
+        }
         await fs.copyFile(srcPath, destPath);
       } else if (entry.isDirectory()) {
         await fs.cp(srcPath, destPath, {
           recursive: true,
           dereference: false,
           filter: (candidate) => {
+            let st: fsSync.Stats;
             try {
-              if (fsSync.lstatSync(candidate).isSymbolicLink()) return false;
+              st = fsSync.lstatSync(candidate);
             } catch {
               return false;
             }
+            if (st.isSymbolicLink()) return false;
             const rel = path.relative(srcDir, candidate);
             if (!rel || rel === ".") return true;
-            return !shouldExcludeUserdataEntry(rel, scope);
+            if (shouldExcludeUserdataEntry(rel, scope)) return false;
+            if (scope === "config" && st.isFile() && st.size > CONFIG_SNAPSHOT_MAX_FILE_BYTES) {
+              skippedOversizedFiles += 1;
+              skippedOversizedBytes += st.size;
+              return false;
+            }
+            return true;
           },
         });
         await this.pruneEmptyDirectories(destPath);
       }
     }
+    return { skippedOversizedFiles, skippedOversizedBytes };
   }
 
   private async stageWorkflows(srcDir: string, destDir: string): Promise<void> {
@@ -803,7 +1000,8 @@ export class SnapshotService {
     }
 
     // Remove stale non-excluded entries inside restored subdirectories (never touching top-level
-    // directories absent from partial archives or any excluded live descendants).
+    // directories absent from partial archives, excluded live descendants, or oversized files
+    // skipped by `config` scope's size guard).
     if (relPrefix) {
       const liveEntries = await fs.readdir(liveDir, { withFileTypes: true }).catch(() => []);
       for (const liveEntry of liveEntries) {
@@ -814,10 +1012,17 @@ export class SnapshotService {
         if (liveEntry.isDirectory()) {
           await this.removeNonExcludedTree(childLivePath, childRel, scope);
         } else {
+          if (await this.isOversizedConfigPreserved(childLivePath, scope)) continue;
           await fs.rm(childLivePath, { force: true }).catch(() => undefined);
         }
       }
     }
+  }
+
+  private async isOversizedConfigPreserved(filePath: string, scope: SnapshotScope): Promise<boolean> {
+    if (scope !== "config") return false;
+    const st = await fs.lstat(filePath).catch(() => null);
+    return Boolean(st && st.isFile() && st.size > CONFIG_SNAPSHOT_MAX_FILE_BYTES);
   }
 
   private async removeNonExcludedTree(
@@ -838,6 +1043,10 @@ export class SnapshotService {
         const childKept = await this.removeNonExcludedTree(childPath, childRel, scope);
         if (childKept) keptAny = true;
       } else {
+        if (await this.isOversizedConfigPreserved(childPath, scope)) {
+          keptAny = true;
+          continue;
+        }
         await fs.rm(childPath, { force: true }).catch(() => undefined);
       }
     }

@@ -7,7 +7,7 @@
 专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的开箱即用容器化套件<br>
 1:1 同源 Web Admin 安全网关 · 官方原版零补丁热更新 · T3 Connect 管控 · 按需休眠 VNC 桌面，一条命令启动。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.8-111827?style=flat-square)](package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.9-111827?style=flat-square)](package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -28,12 +28,12 @@
 |---|---|
 | **1:1 同源 Web Admin** | 复刻 T3 Code 官方视觉规范；单端口（默认 `:3080`）统一承载 WebUI（`/`）、管理控制台（`/admin`）与虚拟桌面（`/vnc`），支持 **2 GiB 大附件直连/Tailscale 上传透传**（自动净化 Docker 网桥 `X-Forwarded-For` 与 `95s` Keep-Alive）、免重启热修改路径、中英双语（默认 `zh-CN`）及深浅色主题 |
 | **安全门禁与零重复签发** | 首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 基于原生 `t3_session_*` 检测与 Singleflight 互斥锁，实现输一次网关口令直进 WebUI 且绝不堆积重复会话 |
-| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`，含 `migrating` 长迁移心跳支持 >30 分钟 SQLite 大库升级），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像支持响应上游 `stageLatest()` 后台零停机预解包 `.deb` 并同步重启 VNC 桌面，附带基于 `node:sqlite` 独占锁 / WAL 折叠的并发安全试运行备份、`committed` 原子清理（PR `#54316`）与保留 `.retained` 现场备份的原子回滚还原），内置实时 SSE 任务日志抽屉（`TaskDrawer`）展示版本中心下载、切换与联动自更新全流程，亦支持 `/admin` 控制台 `Stable`/`Nightly` 多版本秒切与防误删保护 |
+| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`，含 `migrating` 长迁移心跳支持 >30 分钟 SQLite 大库升级），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像支持响应上游 `stageLatest()` 后台零停机预解包 `.deb` 并同步重启 VNC 桌面，附带基于 `node:sqlite` 独占锁 / WAL 折叠的并发安全试运行备份、`committed` 原子清理（PR `#54316`）与保留 `.retained` 现场备份的原子回滚还原），内置实时 SSE 任务日志抽屉（`TaskDrawer`）、切换前确认弹窗（默认不备份，可选不备份 / 仅配置 / 全量快照）与持久化的联动自更新快照策略（`LINKED_UPDATE_SNAPSHOT_MODE`，默认 `none`） |
 | **T3 Connect 可视化管控** | 同时支持 **免本机登录按邮箱发起接入请求 (`t3 connect --for <email>`)** 与无头设备码（Device-Code）绑定，内置 **外部 Agent 远程 OAuth 2.1 MCP (`t3 mcp url`)** 接入卡片与门禁开关（一键复制 Claude Code / Codex 接入命令，审批页 `/connect-agent` 仍受网关口令保护），支持保留授权免重登随时开/关云隧道、连通性（QUIC/HTTP2）诊断、手机端实时进度推送与接入设备审批 |
 | **按需休眠 VNC 桌面** | `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后支持 T3 官方桌面版客户端模式挂载运行中的 `t3 serve`（双端实时同步、关桌面不断任务）与有头 Chromium（闭环 `localhost` OAuth 登录） |
 | **三选一浏览器引擎** | 默认使用 T3 原生内置无头 `preview_*` 流式浏览器零额外开销；可按需切换至 `@t3-docker/desktop-browser-mcp`（有头桌面懒唤醒）或独立无头 `@playwright/mcp` |
 | **满血底座与双模式权限** | 双镜像共享完整编译链（`build-essential`、`git`/`gh`、`Node 22`、`Python3 + uv`、`mise`、`1Password CLI (op)`、**ACP Registry (`npx`/`uvx`/二进制) 内置 Agent 探测**、`libvulkan1` 本地语音合成支持、全彩 `Noto Color Emoji` 与中日韩及 `sv` 等 13 语系 Locale）；默认双 UID 安全隔离，亦支持 [Root 权限编排启动](#root-权限启动容器编排) |
-| **安全快照与配置同步** | 支持并发安全的 SQLite 在线一致性快照与自定义 **Workflows (`$T3CODE_HOME/workflows`)** 备份还原（自动排除 `userdata/bin`、语音/ONNX 清理模型、worktree 与托管二进制缓存）、Zip-Slip 归档校验、停服原子还原，以及 Desktop 与 Web 环境 UI 偏好同步（含 `t3code:voice-cleanup-grant:v1`、`t3code:voice-raw-audio:v1`、`t3code:last-invoked-script-by-project` 等语音与项目脚本记忆键） |
+| **安全快照与配置同步** | 支持并发安全的 SQLite 在线一致性快照与自定义 **Workflows (`$T3CODE_HOME/workflows`)** 备份还原（深度瘦身自动排除 `server-browser/profiles`、`providers/**` 缓存/内置资产/临时日志与 `.system_generated` 聊天转储、语音/ONNX 模型、worktree 与瞬态进程台账；`config` 轻量模式更内置 **2 MiB 单文件兜底上限**与非破坏性还原）、Zip-Slip 归档校验、停服原子还原，以及 Desktop 与 Web 环境 UI 偏好同步（含 `t3code:voice-cleanup-grant:v1`、`t3code:voice-raw-audio:v1`、`t3code:last-invoked-script-by-project` 等语音与项目脚本记忆键） |
 
 ---
 
@@ -64,8 +64,8 @@
 
 | 变体 | 浮动标签 | 版本锁定标签 | 别名 | 架构 |
 |---|---|---|---|---|
-| 完整桌面版 | `:latest` | `:0.2.8` · `:v0.2.8` | — | `linux/amd64` · `linux/arm64` |
-| 无桌面版 | `:headless` | `:0.2.8-headless` · `:v0.2.8-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| 完整桌面版 | `:latest` | `:0.2.9` · `:v0.2.9` | — | `linux/amd64` · `linux/arm64` |
+| 无桌面版 | `:headless` | `:0.2.9-headless` · `:v0.2.9-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 # 完整桌面版（默认）
@@ -295,6 +295,7 @@ docker run -d \
 | `DEFAULT_LOCALE` | `zh-CN` | 首次启动默认界面语言（`zh-CN` / `en-US`） |
 | `RELEASE_CHANNEL` | `stable` | 默认 T3 Code 更新检测通道（`stable` / `nightly`） |
 | `RELEASE_BASE_URL` | *(空)* | 可选自定义 T3 发行版镜像源（亦兼容 `T3CODE_RELEASE_BASE_URL`，同时作用于网关版本中心与客户端联动自更新） |
+| `LINKED_UPDATE_SNAPSHOT_MODE` | `none` | 联动自更新前是否额外保存 `/data/snapshots` 归档：`none`（默认不备份）/ `config`（轻量配置）/ `full`（全量含会话库），亦可在后台热修改 |
 | `VERSIONS_MIN_FREE_MB` | `1536` | 安装新版本前最低剩余磁盘空间阈值（MB） |
 | `PUID` / `PGID` | `1000` / `1000` | 工作平面 `coder` 用户 UID/GID；设为 `0` / `0` 即以 Root 身份运行工作平面 |
 | `TZ` | `Asia/Shanghai` | 容器与日志时区 |

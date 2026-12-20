@@ -51,6 +51,9 @@ export class ConfigStore {
         : {}),
       ...(!loaded && this.env.DEFAULT_LOCALE ? { locale: this.env.DEFAULT_LOCALE } : {}),
       ...(!loaded && this.env.RELEASE_CHANNEL ? { releaseChannel: this.env.RELEASE_CHANNEL } : {}),
+      ...(!loaded && this.env.LINKED_UPDATE_SNAPSHOT_MODE
+        ? { linkedUpdateSnapshotMode: this.env.LINKED_UPDATE_SNAPSHOT_MODE }
+        : {}),
       ...(this.env.RELEASE_BASE_URL || this.env.T3CODE_RELEASE_BASE_URL
         ? { releaseBaseUrl: this.env.RELEASE_BASE_URL ?? this.env.T3CODE_RELEASE_BASE_URL ?? "" }
         : {}),

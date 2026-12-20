@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.8";
+export const SUITE_VERSION = "0.2.9";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -45,6 +45,9 @@ export type ThemeMode = (typeof THEME_MODES)[number];
 
 export const RELEASE_CHANNELS = ["stable", "nightly"] as const;
 export type ReleaseChannel = (typeof RELEASE_CHANNELS)[number];
+
+export const PRE_SWITCH_SNAPSHOT_MODES = ["none", "config", "full"] as const;
+export type PreSwitchSnapshotMode = (typeof PRE_SWITCH_SNAPSHOT_MODES)[number];
 
 export const IMAGE_VARIANTS = ["full", "headless"] as const;
 export type ImageVariant = (typeof IMAGE_VARIANTS)[number];

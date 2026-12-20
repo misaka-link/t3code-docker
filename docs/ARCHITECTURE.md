@@ -255,8 +255,8 @@ flowchart LR
 ```
 
 - **GitHub Actions 自动编译与 GHCR 发布地址**（[查看 GitHub Container Registry 镜像主页](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)）：
-  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.8` / `:v0.2.8`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
-  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.8-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.9` / `:v0.2.9`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.9-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
   - **动态上游种子缓存击穿（Dynamic `T3_VERSION` Cache-Busting）**：CI 在构建前动态查询 `pingdotgg/t3code` 最新稳定版标签并作为 `T3_VERSION` 构建参数仅注入 `headless` 与 `full` 末级阶段，既保证上游发版时自动刷新内置 T3 Code 种子层，又使共享 `base-dev` 满血底座层缓存 100% 无损复用。
 
 ### 6.2 标准持久化数据卷规划

@@ -2,9 +2,11 @@ import { z } from "zod";
 import {
   BROWSER_ENGINE_MODES,
   IMAGE_VARIANTS,
+  PRE_SWITCH_SNAPSHOT_MODES,
   RELEASE_CHANNELS,
   SUPPORTED_LOCALES,
   THEME_MODES,
+  type PreSwitchSnapshotMode,
 } from "./constants.js";
 import {
   CustomRoutePathSchema,
@@ -178,8 +180,11 @@ export const VersionSwitchProgressSchema = z.object({
 });
 export type VersionSwitchProgress = z.infer<typeof VersionSwitchProgressSchema>;
 
+export const PreSwitchSnapshotModeEnum = z.enum(PRE_SWITCH_SNAPSHOT_MODES);
+
 export const VersionsOverviewSchema = z.object({
   channel: z.enum(RELEASE_CHANNELS),
+  linkedUpdateSnapshotMode: PreSwitchSnapshotModeEnum.default("none"),
   activeVersion: z.string().nullable(),
   installedVersions: z.array(
     z.object({
@@ -203,10 +208,29 @@ export type VersionsOverview = z.infer<typeof VersionsOverviewSchema>;
 export const InstallVersionRequestSchema = z.object({
   version: z.string().min(1).max(80),
   channel: z.enum(RELEASE_CHANNELS).optional(),
-  createSnapshotBeforeSwitch: z.boolean().default(true),
+  createSnapshotBeforeSwitch: z.boolean().optional(),
+  snapshotMode: PreSwitchSnapshotModeEnum.optional(),
   async: z.boolean().optional(),
 });
 export type InstallVersionRequest = z.infer<typeof InstallVersionRequestSchema>;
+
+/**
+ * Resolves the effective pre-switch snapshot scope from either the explicit 3-way
+ * `snapshotMode` (`"none" | "config" | "full"`) or legacy boolean `createSnapshotBeforeSwitch`.
+ * Defaults to `null` (no snapshot) when neither is set.
+ */
+export function resolvePreSwitchSnapshotScope(input: {
+  readonly snapshotMode?: PreSwitchSnapshotMode | undefined;
+  readonly createSnapshotBeforeSwitch?: boolean | undefined;
+}): SnapshotScope | null {
+  if (input.snapshotMode === "config" || input.snapshotMode === "full") {
+    return input.snapshotMode;
+  }
+  if (input.snapshotMode === "none") {
+    return null;
+  }
+  return input.createSnapshotBeforeSwitch === true ? "config" : null;
+}
 
 export const ConnectStateEnum = z.enum(["off", "signin", "authorizing", "pending", "on"]);
 export type ConnectState = z.infer<typeof ConnectStateEnum>;
@@ -439,6 +463,7 @@ export const UpdateGatewaySettingsRequestSchema = z.object({
   allowExternalMcp: z.boolean().optional(),
   releaseChannel: z.enum(RELEASE_CHANNELS).optional(),
   releaseBaseUrl: ReleaseBaseUrlSchema.optional(),
+  linkedUpdateSnapshotMode: PreSwitchSnapshotModeEnum.optional(),
   newPassword: z.string().min(6).max(128).optional(),
   revokeAllSessions: z.boolean().default(false),
 });

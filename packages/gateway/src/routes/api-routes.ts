@@ -511,12 +511,18 @@ export function registerGatewayApiRoutes(
     if (body.async) {
       return versionHub.startInstallAndSwitchVersion({
         version: body.version,
-        createSnapshotBeforeSwitch: body.createSnapshotBeforeSwitch,
+        ...(body.createSnapshotBeforeSwitch !== undefined
+          ? { createSnapshotBeforeSwitch: body.createSnapshotBeforeSwitch }
+          : {}),
+        ...(body.snapshotMode !== undefined ? { snapshotMode: body.snapshotMode } : {}),
       });
     }
     return versionHub.installAndSwitchVersion({
       version: body.version,
-      createSnapshotBeforeSwitch: body.createSnapshotBeforeSwitch,
+      ...(body.createSnapshotBeforeSwitch !== undefined
+        ? { createSnapshotBeforeSwitch: body.createSnapshotBeforeSwitch }
+        : {}),
+      ...(body.snapshotMode !== undefined ? { snapshotMode: body.snapshotMode } : {}),
     });
   });
 
@@ -648,6 +654,9 @@ export function registerGatewayApiRoutes(
         : {}),
       ...(body.releaseChannel ? { releaseChannel: body.releaseChannel } : {}),
       ...(body.releaseBaseUrl !== undefined ? { releaseBaseUrl: body.releaseBaseUrl } : {}),
+      ...(body.linkedUpdateSnapshotMode !== undefined
+        ? { linkedUpdateSnapshotMode: body.linkedUpdateSnapshotMode }
+        : {}),
       ...(body.environmentLabel !== undefined
         ? {
             workerEnv: {

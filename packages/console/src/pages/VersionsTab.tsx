@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Loader2, RefreshCw, RotateCcw, Terminal, Trash2 } from "lucide-react";
-import type { VersionsOverview } from "@t3-docker/shared";
+import type { PreSwitchSnapshotMode, VersionsOverview } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
 import { ApiError, gatewayApi } from "../lib/api";
 import { useGlobalTasks } from "../lib/global-tasks";
-import { Badge, Button, Select, Switch } from "../components/ui";
+import { Badge, Button, Select } from "../components/ui";
 
 export function VersionsTab(props: { readonly onVersionChanged: () => Promise<void> }) {
   const { onVersionChanged } = props;
@@ -24,9 +24,14 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
   const [data, setData] = useState<VersionsOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [channelBusy, setChannelBusy] = useState(false);
+  const [linkedPolicyBusy, setLinkedPolicyBusy] = useState(false);
   const [removingVer, setRemovingVer] = useState<string | null>(null);
-  const [autoSnapshot, setAutoSnapshot] = useState(true);
   const [switchingVer, setSwitchingVer] = useState<string | null>(null);
+  const [pendingSwitchTarget, setPendingSwitchTarget] = useState<{
+    readonly version: string;
+    readonly installed: boolean;
+  } | null>(null);
+  const [snapshotMode, setSnapshotMode] = useState<PreSwitchSnapshotMode>("none");
   const [error, setError] = useState<string | null>(null);
   const wasSwitchingRef = useRef(false);
   const targetVerRef = useRef<string | null>(null);
@@ -80,6 +85,18 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  useEffect(() => {
+    if (!pendingSwitchTarget) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPendingSwitchTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingSwitchTarget]);
 
   useEffect(() => {
     const isSwitching = Boolean(data?.switching);
@@ -203,7 +220,34 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     }
   };
 
-  const handleInstallSwitch = async (version: string) => {
+  const handleLinkedPolicyChange = async (mode: PreSwitchSnapshotMode) => {
+    setLinkedPolicyBusy(true);
+    setError(null);
+    try {
+      await gatewayApi.updateGatewaySettings({
+        linkedUpdateSnapshotMode: mode,
+        revokeAllSessions: false,
+      });
+      setData((prev) => (prev ? { ...prev, linkedUpdateSnapshotMode: mode } : prev));
+      showToast({ tone: "success", title: t.versions.linkedSnapshotPolicySaved });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setLinkedPolicyBusy(false);
+    }
+  };
+
+  const openSwitchPrompt = (version: string, installed: boolean) => {
+    setSnapshotMode("none");
+    setPendingSwitchTarget({ version, installed });
+  };
+
+  const handleInstallSwitch = async (
+    version: string,
+    selectedSnapshotMode: PreSwitchSnapshotMode,
+  ) => {
     setSwitchingVer(version);
     targetVerRef.current = version;
     setError(null);
@@ -212,7 +256,8 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     try {
       const next = await gatewayApi.installVersion({
         version,
-        createSnapshotBeforeSwitch: autoSnapshot,
+        snapshotMode: selectedSnapshotMode,
+        createSnapshotBeforeSwitch: selectedSnapshotMode !== "none",
         async: true,
       });
       setData(next);
@@ -394,14 +439,25 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         </section>
       )}
 
-      <section className="t3-card p-4 flex items-center justify-between gap-4">
-        <span className="text-xs font-medium">{t.versions.autoSnapshotLabel}</span>
-        <Switch
-          ariaLabel={t.versions.autoSnapshotLabel}
-          checked={autoSnapshot}
-          disabled={isBusy}
-          onChange={setAutoSnapshot}
-        />
+      <section className="t3-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5 min-w-0 flex-1">
+          <div className="text-xs font-medium">{t.versions.linkedSnapshotPolicyTitle}</div>
+          <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+            {t.versions.linkedSnapshotPolicyDesc}
+          </p>
+        </div>
+        <Select
+          aria-label={t.versions.linkedSnapshotPolicyTitle}
+          value={data?.linkedUpdateSnapshotMode ?? "none"}
+          disabled={!data || isBusy || linkedPolicyBusy}
+          onChange={(e) =>
+            void handleLinkedPolicyChange(e.target.value as PreSwitchSnapshotMode)
+          }
+        >
+          <option value="none">{t.versions.confirmSwitchOptionNoneTitle}</option>
+          <option value="config">{t.versions.confirmSwitchOptionConfigTitle}</option>
+          <option value="full">{t.versions.confirmSwitchOptionFullTitle}</option>
+        </Select>
       </section>
 
       <section className="t3-card p-5 space-y-3">
@@ -438,7 +494,7 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
                         <Button
                           size="sm"
                           disabled={isBusy}
-                          onClick={() => void handleInstallSwitch(item.version)}
+                          onClick={() => openSwitchPrompt(item.version, true)}
                         >
                           {isSwitchingThis ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
@@ -520,7 +576,7 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
                         size="sm"
                         variant="primary"
                         disabled={isBusy}
-                        onClick={() => void handleInstallSwitch(rel.version)}
+                        onClick={() => openSwitchPrompt(rel.version, rel.installed)}
                       >
                         {isSwitchingThis ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -548,6 +604,119 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
           </div>
         )}
       </section>
+
+      {pendingSwitchTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="t3gw-switch-version-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-[2px]"
+          onClick={() => setPendingSwitchTarget(null)}
+        >
+          <div
+            className="t3-card w-full max-w-md p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h3 id="t3gw-switch-version-title" className="text-sm font-semibold tracking-tight">
+                {t.versions.confirmSwitchTitle.replace("{version}", pendingSwitchTarget.version)}
+              </h3>
+              <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
+                {(pendingSwitchTarget.installed
+                  ? t.versions.confirmSwitchDescLocal
+                  : t.versions.confirmSwitchDescRemote
+                )
+                  .replace("{current}", data?.activeVersion ? `v${data.activeVersion}` : "—")
+                  .replace("{version}", pendingSwitchTarget.version)}
+              </p>
+            </div>
+
+            <div className="space-y-2" role="radiogroup" aria-label={t.versions.confirmSwitchBackupSectionLabel}>
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                {t.versions.confirmSwitchBackupSectionLabel}
+              </div>
+              {(
+                [
+                  {
+                    mode: "none" as const,
+                    title: t.versions.confirmSwitchOptionNoneTitle,
+                    desc: t.versions.confirmSwitchOptionNoneDesc,
+                  },
+                  {
+                    mode: "config" as const,
+                    title: t.versions.confirmSwitchOptionConfigTitle,
+                    desc: t.versions.confirmSwitchOptionConfigDesc,
+                  },
+                  {
+                    mode: "full" as const,
+                    title: t.versions.confirmSwitchOptionFullTitle,
+                    desc: t.versions.confirmSwitchOptionFullDesc,
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = snapshotMode === opt.mode;
+                return (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setSnapshotMode(opt.mode)}
+                    className={`w-full text-left rounded-lg border p-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 ${
+                      selected
+                        ? "border-[var(--accent)] bg-[var(--accent)]/10"
+                        : "border-[var(--border)] bg-[var(--muted)]/35 hover:bg-[var(--sidebar-row-hover)]"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                          selected
+                            ? "border-[var(--accent)] bg-[var(--accent)]"
+                            : "border-[var(--muted-foreground)]/60"
+                        }`}
+                      >
+                        {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                      </span>
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="text-xs font-medium">{opt.title}</div>
+                        <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+                          {opt.desc}
+                        </p>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button size="sm" onClick={() => setPendingSwitchTarget(null)}>
+                {t.common.cancel}
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={isBusy}
+                autoFocus
+                onClick={() => {
+                  const chosen = pendingSwitchTarget;
+                  const chosenMode = snapshotMode;
+                  setPendingSwitchTarget(null);
+                  void handleInstallSwitch(chosen.version, chosenMode);
+                }}
+              >
+                {snapshotMode === "full"
+                  ? t.versions.confirmSwitchFullBackupBtn
+                  : snapshotMode === "config"
+                    ? t.versions.confirmSwitchConfigBackupBtn
+                    : t.versions.confirmSwitchNowBtn}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

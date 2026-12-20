@@ -9,8 +9,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   GATEWAY_API_PREFIX,
   GatewayEnvSchema,
+  InstallVersionRequestSchema,
   SUITE_VERSION,
   SYNCABLE_WEB_EXTRA_KEYS,
+  resolvePreSwitchSnapshotScope,
 } from "@t3-docker/shared";
 import { buildGatewayApp } from "../src/app.js";
 import { T3AuthBridge } from "../src/auth-bridge/t3-auth-bridge.js";
@@ -19,7 +21,11 @@ import { T3ConnectService } from "../src/connect/t3-connect-service.js";
 import { DesktopSupervisor } from "../src/desktop/desktop-supervisor.js";
 import { ProviderToolchainService } from "../src/providers/provider-service.js";
 import { GatewayAuthService } from "../src/security/auth-service.js";
-import { SnapshotService } from "../src/snapshots/snapshot-service.js";
+import {
+  CONFIG_SNAPSHOT_MAX_FILE_BYTES,
+  SnapshotService,
+  shouldExcludeUserdataEntry,
+} from "../src/snapshots/snapshot-service.js";
 import {
   backupDatabaseForTrial,
   checkDatabaseBackupSpace,
@@ -207,7 +213,7 @@ describe("v0.2.8 Adaptations: migrating Heartbeat, Concurrent node:sqlite Rollba
   });
 
   it("1. decodes migrating child IPC heartbeats, renews preparedTimeout past 2x deadline, and streams linked-update logs", async () => {
-    expect(SUITE_VERSION).toBe("0.2.8");
+    expect(SUITE_VERSION).toBe("0.2.9");
     expect(decodeServiceLauncherChildMessage({ type: "migrating", updateId: "u-123" })).toEqual({
       type: "migrating",
       updateId: "u-123",
@@ -817,5 +823,336 @@ describe("v0.2.8 Adaptations: migrating Heartbeat, Concurrent node:sqlite Rollba
     await waitUntil(() => supervisor.getActiveVersion() === targetVer && supervisor.getState() === "healthy", 10_000);
     const taskDetail = taskManager.getTask(taskId);
     expect(taskDetail?.status).toBe("succeeded");
+
+    // 3. Omitting `createSnapshotBeforeSwitch` defaults to false (no new snapshot archive created)
+    const snapshotsBeforeDefaultSwitch = await snapshotService.listSnapshots();
+    const defaultSwitchRes = await fetch(`${addr}${GATEWAY_API_PREFIX}/versions/install`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie,
+        origin: addr,
+      },
+      body: JSON.stringify({
+        version: "0.1.17",
+        async: true,
+      }),
+    });
+    expect(defaultSwitchRes.status).toBe(200);
+    const defaultOverview = (await defaultSwitchRes.json()) as {
+      activeTask?: { id: string } | null;
+    };
+    const defaultTaskId = defaultOverview.activeTask!.id;
+    const defaultSse = await fetch(`${addr}${GATEWAY_API_PREFIX}/tasks/${defaultTaskId}/stream`, {
+      headers: { cookie },
+    });
+    const defaultSseText = await defaultSse.text();
+    expect(defaultSseText).toContain("Pre-switch snapshot skipped");
+    await waitUntil(
+      () => supervisor.getActiveVersion() === "0.1.17" && supervisor.getState() === "healthy",
+      10_000,
+    );
+    const snapshotsAfterDefaultSwitch = await snapshotService.listSnapshots();
+    expect(snapshotsAfterDefaultSwitch.length).toBe(snapshotsBeforeDefaultSwitch.length);
+
+    // 4. Explicit `snapshotMode: "full"` creates a `full` snapshot before switching!
+    const fullSwitchRes = await fetch(`${addr}${GATEWAY_API_PREFIX}/versions/install`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie,
+        origin: addr,
+      },
+      body: JSON.stringify({
+        version: targetVer,
+        snapshotMode: "full",
+        async: true,
+      }),
+    });
+    expect(fullSwitchRes.status).toBe(200);
+    const fullOverview = (await fullSwitchRes.json()) as {
+      activeTask?: { id: string } | null;
+    };
+    const fullSse = await fetch(`${addr}${GATEWAY_API_PREFIX}/tasks/${fullOverview.activeTask!.id}/stream`, {
+      headers: { cookie },
+    });
+    const fullSseText = await fullSse.text();
+    expect(fullSseText).toContain("Creating pre-switch full snapshot");
+    await waitUntil(
+      () => supervisor.getActiveVersion() === targetVer && supervisor.getState() === "healthy",
+      10_000,
+    );
+    const snapshotsAfterFullSwitch = await snapshotService.listSnapshots();
+    expect(snapshotsAfterFullSwitch.length).toBe(snapshotsAfterDefaultSwitch.length + 1);
+    expect(snapshotsAfterFullSwitch[0]?.scope).toBe("full");
+    expect(snapshotsAfterFullSwitch[0]?.note).toBe(`auto-pre-switch-full-to-${targetVer}`);
+
+    // 5. Linked self-update snapshot policy (`linkedUpdateSnapshotMode`) hot-saves via PUT /settings & drives prepareVariantSlot
+    const initialVersionsRes = await fetch(`${addr}${GATEWAY_API_PREFIX}/versions`, {
+      headers: { cookie },
+    });
+    expect(initialVersionsRes.status).toBe(200);
+    const initialVersions = (await initialVersionsRes.json()) as {
+      linkedUpdateSnapshotMode?: string;
+    };
+    expect(initialVersions.linkedUpdateSnapshotMode).toBe("none");
+
+    // Mode "none" (default) -> prepareVariantSlot creates 0 new snapshot archives
+    const beforeLinkedNone = await snapshotService.listSnapshots();
+    await versionHub.prepareVariantSlot(
+      {
+        id: "upd-linked-none",
+        fromVersion: "0.1.17",
+        targetVersion: targetVer,
+        dbPath: path.join(gatewayEnv.T3CODE_HOME, "userdata", "statev2.sqlite"),
+        status: "pending",
+      },
+      new AbortController().signal,
+    );
+    expect((await snapshotService.listSnapshots()).length).toBe(beforeLinkedNone.length);
+
+    // Hot-switch policy to "config" via PUT /settings -> GET /versions reflects it and prepareVariantSlot creates a config archive
+    const setConfigRes = await fetch(`${addr}${GATEWAY_API_PREFIX}/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", cookie, origin: addr },
+      body: JSON.stringify({ linkedUpdateSnapshotMode: "config", revokeAllSessions: false }),
+    });
+    expect(setConfigRes.status).toBe(200);
+    const versionsAfterConfig = (await (
+      await fetch(`${addr}${GATEWAY_API_PREFIX}/versions`, { headers: { cookie } })
+    ).json()) as { linkedUpdateSnapshotMode?: string };
+    expect(versionsAfterConfig.linkedUpdateSnapshotMode).toBe("config");
+
+    await versionHub.prepareVariantSlot(
+      {
+        id: "upd-linked-config",
+        fromVersion: "0.1.17",
+        targetVersion: targetVer,
+        dbPath: path.join(gatewayEnv.T3CODE_HOME, "userdata", "statev2.sqlite"),
+        status: "pending",
+      },
+      new AbortController().signal,
+    );
+    const afterLinkedConfig = await snapshotService.listSnapshots();
+    expect(afterLinkedConfig.length).toBe(beforeLinkedNone.length + 1);
+    expect(afterLinkedConfig[0]?.scope).toBe("config");
+    expect(afterLinkedConfig[0]?.note).toBe(`auto-pre-linked-update-config-to-${targetVer}`);
+
+    // Hot-switch policy to "full" -> prepareVariantSlot creates a full archive
+    const setFullRes = await fetch(`${addr}${GATEWAY_API_PREFIX}/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", cookie, origin: addr },
+      body: JSON.stringify({ linkedUpdateSnapshotMode: "full", revokeAllSessions: false }),
+    });
+    expect(setFullRes.status).toBe(200);
+    await versionHub.prepareVariantSlot(
+      {
+        id: "upd-linked-full",
+        fromVersion: "0.1.17",
+        targetVersion: targetVer,
+        dbPath: path.join(gatewayEnv.T3CODE_HOME, "userdata", "statev2.sqlite"),
+        status: "pending",
+      },
+      new AbortController().signal,
+    );
+    const afterLinkedFull = await snapshotService.listSnapshots();
+    expect(afterLinkedFull.length).toBe(afterLinkedConfig.length + 1);
+    expect(afterLinkedFull[0]?.scope).toBe("full");
+    expect(afterLinkedFull[0]?.note).toBe(`auto-pre-linked-update-full-to-${targetVer}`);
+
+    // Verify LINKED_UPDATE_SNAPSHOT_MODE env seeds first-boot config cleanly
+    const seededTmp = await fs.mkdtemp(path.join(os.tmpdir(), "t3gw-v029-envseed-"));
+    tempDirs.push(seededTmp);
+    const seededEnv = GatewayEnvSchema.parse({
+      T3GW_DATA_DIR: path.join(seededTmp, "gw"),
+      LINKED_UPDATE_SNAPSHOT_MODE: "config",
+    });
+    const seededStore = new ConfigStore(seededEnv);
+    const seededCfg = await seededStore.init();
+    expect(seededCfg.linkedUpdateSnapshotMode).toBe("config");
+  });
+
+  it("5. Defaults version switches to no backup, supports none/config/full selection, and slims snapshots with non-destructive 2 MiB guard", async () => {
+    // 1. 3-way snapshotMode resolution defaults to null (no backup) and preserves legacy boolean compatibility
+    expect(resolvePreSwitchSnapshotScope(InstallVersionRequestSchema.parse({ version: "0.1.17" }))).toBeNull();
+    expect(resolvePreSwitchSnapshotScope(InstallVersionRequestSchema.parse({ version: "0.1.17", snapshotMode: "none" }))).toBeNull();
+    expect(resolvePreSwitchSnapshotScope(InstallVersionRequestSchema.parse({ version: "0.1.17", snapshotMode: "config" }))).toBe("config");
+    expect(resolvePreSwitchSnapshotScope(InstallVersionRequestSchema.parse({ version: "0.1.17", snapshotMode: "full" }))).toBe("full");
+    expect(resolvePreSwitchSnapshotScope(InstallVersionRequestSchema.parse({ version: "0.1.17", createSnapshotBeforeSwitch: true }))).toBe("config");
+    expect(resolvePreSwitchSnapshotScope(InstallVersionRequestSchema.parse({ version: "0.1.17", snapshotMode: "none", createSnapshotBeforeSwitch: true }))).toBeNull();
+
+    // 2. Always-excluded browser profiles, ephemeral ledgers, device/triage & agent caches
+    expect(shouldExcludeUserdataEntry("server-browser/profiles/default/Cache/data_0", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("server-browser/downloads/archive.zip", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("server-browser/launchers/chrome", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("server-browser/reported-profiles.json", "full")).toBe(false);
+    expect(shouldExcludeUserdataEntry("server-browser/reported-profiles.json", "config")).toBe(false);
+    expect(shouldExcludeUserdataEntry("relay-clients/1234.json", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("opencode-servers/5678.json", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("provider-processes/abc.json", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("device/hub/daemon.json", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("triage/2026-12-20/context.md", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("server-runtime.json", "full")).toBe(true);
+    expect(shouldExcludeUserdataEntry("storage-cleanup-leftovers.json", "full")).toBe(true);
+
+    // Antigravity rebuildable assets & `.system_generated` / `scratch` omitted in both full and config
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/builtin/skills/foo.md",
+        "full",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/browser_recordings/clip.webm",
+        "full",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/brain/conv-1/.system_generated/logs/transcript_full.jsonl",
+        "full",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/brain/conv-1/scratch/big.png",
+        "full",
+      ),
+    ).toBe(true);
+
+    // History/conversation state excluded in `config`, kept in `full`
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/brain/conv-1/plan.md",
+        "config",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/brain/conv-1/plan.md",
+        "full",
+      ),
+    ).toBe(false);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/conversations/c1.pb",
+        "config",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/codex/codex-2/shadow/sessions/s1.jsonl",
+        "config",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/codex/codex-2/shadow/models_cache.codex.json",
+        "full",
+      ),
+    ).toBe(true);
+    expect(
+      shouldExcludeUserdataEntry("providers/codex/codex-2/shadow/auth.lock", "full"),
+    ).toBe(true);
+
+    // Core provider auth & settings MUST be preserved in both `config` and `full`
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/acp_token.json",
+        "config",
+      ),
+    ).toBe(false);
+    expect(
+      shouldExcludeUserdataEntry(
+        "providers/antigravity/hash1/antigravity-acp/settings.json",
+        "config",
+      ),
+    ).toBe(false);
+    expect(
+      shouldExcludeUserdataEntry("providers/codex/codex-2/shadow/auth.json", "config"),
+    ).toBe(false);
+    expect(
+      shouldExcludeUserdataEntry("providers/codex/codex-2/shadow/config.toml", "config"),
+    ).toBe(false);
+    expect(
+      shouldExcludeUserdataEntry("provider-auth/cursor/cursor.json", "config"),
+    ).toBe(false);
+
+    // 3. End-to-end slimming + >2 MiB non-config file skip + non-destructive config restore
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "t3gw-v028-slim-"));
+    tempDirs.push(tmp);
+    const gatewayEnv = GatewayEnvSchema.parse({
+      T3GW_VARIANT: "headless",
+      CODER_USER: "",
+      T3GW_DATA_DIR: path.join(tmp, "gw"),
+      T3CODE_HOME: path.join(tmp, "t3"),
+      T3GW_SNAPSHOTS_DIR: path.join(tmp, "snapshots"),
+      T3GW_PROVIDERS_DIR: path.join(tmp, "providers"),
+      T3_WORKSPACE: path.join(tmp, "workspace"),
+      CODER_HOME: path.join(tmp, "coder"),
+    });
+    const configStore = new ConfigStore(gatewayEnv);
+    await configStore.init();
+    const supervisor = new T3ProcessSupervisor(gatewayEnv, configStore);
+    const snapshotService = new SnapshotService(gatewayEnv, configStore, supervisor);
+
+    const userdata = path.join(gatewayEnv.T3CODE_HOME, "userdata");
+    const agyAcp = path.join(userdata, "providers", "antigravity", "hash1", "antigravity-acp");
+    const agySysGen = path.join(agyAcp, "brain", "conv-1", ".system_generated", "logs");
+    const agyConvs = path.join(agyAcp, "conversations");
+    const codexShadow = path.join(userdata, "providers", "codex", "c2", "shadow");
+    const browserProfile = path.join(userdata, "server-browser", "profiles", "default", "Cache");
+    const customDir = path.join(userdata, "custom-plugin");
+    for (const d of [agySysGen, agyConvs, codexShadow, browserProfile, customDir]) {
+      await fs.mkdir(d, { recursive: true });
+    }
+
+    await fs.writeFile(path.join(userdata, "settings.json"), '{"theme":"before-restore"}\n');
+    await fs.writeFile(path.join(agyAcp, "acp_token.json"), '{"token":"keep-me"}\n');
+    await fs.writeFile(path.join(codexShadow, "auth.json"), '{"apiKey":"keep-codex"}\n');
+    await fs.writeFile(path.join(customDir, "plugin.json"), '{"enabled":true}\n');
+
+    // Seed multi-MB bloat (incompressible random data so archive size proves exclusion!)
+    const bigChunk = crypto.randomBytes(CONFIG_SNAPSHOT_MAX_FILE_BYTES + 256 * 1024);
+    await fs.writeFile(path.join(browserProfile, "data_0"), bigChunk);
+    await fs.writeFile(path.join(agySysGen, "transcript_full.jsonl"), bigChunk);
+    await fs.writeFile(path.join(agyConvs, "c1.pb"), bigChunk);
+    await fs.writeFile(path.join(customDir, "unexpected-large-model.dat"), bigChunk);
+
+    const progressLogs: string[] = [];
+    const slimSnap = await snapshotService.createSnapshot(
+      { scope: "config", note: "slim-check" },
+      { onProgress: (_phase, line) => { if (line) progressLogs.push(line); } },
+    );
+
+    // Archive MUST be tiny (< 64 KiB despite ~9 MiB of random bloat in userdata!)
+    expect(slimSnap.sizeBytes).toBeLessThan(64 * 1024);
+    expect(progressLogs.some((l) => l.includes("Skipped 1 oversized non-config file"))).toBe(true);
+
+    const archivedEntries: string[] = [];
+    await tar.t({
+      file: path.join(gatewayEnv.T3GW_SNAPSHOTS_DIR, slimSnap.filename),
+      onReadEntry: (e) => archivedEntries.push(e.path),
+    });
+    expect(archivedEntries.some((p) => p.endsWith("userdata/settings.json"))).toBe(true);
+    expect(archivedEntries.some((p) => p.endsWith("antigravity-acp/acp_token.json"))).toBe(true);
+    expect(archivedEntries.some((p) => p.endsWith("shadow/auth.json"))).toBe(true);
+    expect(archivedEntries.some((p) => p.endsWith("custom-plugin/plugin.json"))).toBe(true);
+    expect(archivedEntries.some((p) => p.includes("server-browser/profiles"))).toBe(false);
+    expect(archivedEntries.some((p) => p.includes("transcript_full.jsonl"))).toBe(false);
+    expect(archivedEntries.some((p) => p.includes("conversations/c1.pb"))).toBe(false);
+    expect(archivedEntries.some((p) => p.includes("unexpected-large-model.dat"))).toBe(false);
+
+    // Mutate config and restore -> restores settings & plugin.json while preserving live bloat/oversized files untouched!
+    await fs.writeFile(path.join(userdata, "settings.json"), '{"theme":"mutated"}\n');
+    await fs.writeFile(path.join(customDir, "plugin.json"), '{"enabled":false}\n');
+    await snapshotService.restoreSnapshot(slimSnap.id, "config");
+
+    expect(await fs.readFile(path.join(userdata, "settings.json"), "utf8")).toBe('{"theme":"before-restore"}\n');
+    expect(await fs.readFile(path.join(customDir, "plugin.json"), "utf8")).toBe('{"enabled":true}\n');
+    expect((await fs.stat(path.join(customDir, "unexpected-large-model.dat"))).size).toBe(bigChunk.length);
+    expect((await fs.stat(path.join(browserProfile, "data_0"))).size).toBe(bigChunk.length);
+    expect((await fs.stat(path.join(agyConvs, "c1.pb"))).size).toBe(bigChunk.length);
   });
 });
