@@ -67,7 +67,11 @@ const ALWAYS_EXCLUDED_TOP_LEVEL_USERDATA = new Set([
 const ALWAYS_EXCLUDED_TOP_LEVEL_FILES = new Set([
   "server-runtime.json",
   "storage-cleanup-leftovers.json",
+  "usage-muse-home-cache-v1.json",
+  "usage-cursor-accounts-v1.json",
 ]);
+
+const ALWAYS_EXCLUDED_TOP_LEVEL_USAGE_CACHE_RE = /^usage-[a-z0-9_-]+-cache(?:-v\d+)?\.json$/i;
 
 const ALWAYS_EXCLUDED_PROVIDER_SEGMENTS = new Set([
   ".staging",
@@ -184,7 +188,10 @@ export function shouldExcludeUserdataEntry(relPath: string, scope: SnapshotScope
     return true;
   }
 
-  if (segments.length === 1 && ALWAYS_EXCLUDED_TOP_LEVEL_FILES.has(top)) {
+  if (
+    segments.length === 1 &&
+    (ALWAYS_EXCLUDED_TOP_LEVEL_FILES.has(top) || ALWAYS_EXCLUDED_TOP_LEVEL_USAGE_CACHE_RE.test(top))
+  ) {
     return true;
   }
 

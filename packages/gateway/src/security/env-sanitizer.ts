@@ -143,11 +143,13 @@ export function buildCleanWorkerEnv(input: {
   }
 
   if (input.workerEnv.disableT3Telemetry !== false) {
+    result.T3CODE_TELEMETRY_TIER = "off";
     result.T3CODE_TELEMETRY_ENABLED = "false";
     result.T3CODE_OTEL_SDK_DISABLED = "true";
     result.DO_NOT_TRACK = "1";
   } else {
-    result.T3CODE_TELEMETRY_ENABLED = "true";
+    delete result.T3CODE_TELEMETRY_TIER;
+    delete result.T3CODE_TELEMETRY_ENABLED;
     delete result.T3CODE_OTEL_SDK_DISABLED;
     delete result.DO_NOT_TRACK;
   }

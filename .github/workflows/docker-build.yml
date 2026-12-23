@@ -106,7 +106,7 @@ jobs:
           target: ${{ matrix.variant }}
           platforms: ${{ matrix.platform }}
           build-args: |
-            SUITE_VERSION=0.2.9
+            SUITE_VERSION=0.2.10
             T3_VERSION=${{ steps.t3_release.outputs.version }}
           provenance: false
           sbom: false
@@ -123,7 +123,7 @@ jobs:
           target: ${{ matrix.variant }}
           platforms: ${{ matrix.platform }}
           build-args: |
-            SUITE_VERSION=0.2.9
+            SUITE_VERSION=0.2.10
             T3_VERSION=${{ steps.t3_release.outputs.version }}
           provenance: false
           sbom: false

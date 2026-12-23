@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.9";
+export const SUITE_VERSION = "0.2.10";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;

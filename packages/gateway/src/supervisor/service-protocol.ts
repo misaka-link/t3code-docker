@@ -40,6 +40,7 @@ export interface ServiceLauncherContext {
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
   readonly update?: ServiceUpdateRecord;
+  readonly waitsForMigrations?: boolean;
 }
 
 export type ServiceLauncherChildMessage =
@@ -242,6 +243,7 @@ export function decodeServiceLauncherContext(raw: string): ServiceLauncherContex
       protocol: parsed.protocol,
       childVersion: parsed.childVersion,
       ...(update === undefined ? {} : { update }),
+      ...(parsed.waitsForMigrations === true ? { waitsForMigrations: true } : {}),
     };
   } catch {
     return undefined;
@@ -276,24 +278,38 @@ const RESTORE_MARKER = ".restore-pending";
 const ONLINE_BACKUP_WAL_HEADROOM_BYTES = 2 * 128 * 1024 * 1024;
 const GIB = 1024 ** 3;
 
+interface MinimalDatabaseSyncOptions {
+  readonly readOnly?: boolean;
+}
+
 interface MinimalDatabaseSync {
   exec(sql: string): void;
   prepare(sql: string): { get(): Record<string, unknown> | undefined };
   close(): void;
 }
 
+type MinimalDatabaseSyncCtor = new (
+  location: string,
+  options?: MinimalDatabaseSyncOptions,
+) => MinimalDatabaseSync;
+
 interface MinimalNodeSqliteModule {
-  readonly DatabaseSync?: new (location: string) => MinimalDatabaseSync;
+  readonly DatabaseSync?: MinimalDatabaseSyncCtor;
 }
 
-async function loadNodeSqlite(): Promise<
-  (new (location: string) => MinimalDatabaseSync) | undefined
-> {
+async function loadNodeSqlite(): Promise<MinimalDatabaseSyncCtor | undefined> {
   const specifier: string = "node:sqlite";
   const mod = (await import(specifier).catch(() => undefined)) as
     | MinimalNodeSqliteModule
     | undefined;
   return typeof mod?.DatabaseSync === "function" ? mod.DatabaseSync : undefined;
+}
+
+function minimalHelperEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
+  };
 }
 
 function isSqliteBusyError(err: unknown): boolean {
@@ -386,6 +402,7 @@ if (!fs.existsSync(dbPath)) { process.stdout.write("NONE\\n"); process.exit(0); 
       [coderUser, process.execPath, "-e", script, dbPath, String(waitMs)],
       { stdio: ["pipe", "pipe", "ignore"] },
     );
+    child.stdin?.on("error", () => undefined);
     let settled = false;
     let buf = "";
     const timer = setTimeout(() => {
@@ -571,9 +588,16 @@ export async function chownPathToCoderIfRoot(
 }
 
 async function syncFile(filePath: string): Promise<void> {
-  const flags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+  const flags =
+    fsSync.constants.O_RDONLY |
+    (fsSync.constants.O_NOFOLLOW ?? 0) |
+    (fsSync.constants.O_NONBLOCK ?? 0);
   const handle = await fs.open(filePath, flags);
   try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new Error(`Refusing to sync non-regular file: ${filePath}`);
+    }
     await handle.sync();
   } finally {
     await handle.close();
@@ -907,6 +931,7 @@ export async function checkDatabaseBackupSpace(
 async function assertOpenFdInsideDirectory(
   handle: fs.FileHandle,
   rootReal: string,
+  options?: { readonly verifyCoderOwner?: string | undefined },
 ): Promise<void> {
   const st = await handle.stat();
   if (!st.isFile()) {
@@ -914,11 +939,23 @@ async function assertOpenFdInsideDirectory(
   }
   if (process.platform === "linux") {
     const fdPath = await fs.readlink(`/proc/self/fd/${handle.fd}`).catch(() => null);
-    if (fdPath) {
-      const cleanPath = fdPath.replace(/ \(deleted\)$/, "");
-      if (!isStrictlyInsideDirectory(rootReal, cleanPath)) {
-        throw new Error(`Opened database descriptor escaped userdata boundary: ${cleanPath}`);
-      }
+    if (!fdPath) {
+      throw new Error("Unable to verify opened database descriptor path via /proc/self/fd.");
+    }
+    const cleanPath = fdPath.replace(/ \(deleted\)$/, "");
+    if (!isStrictlyInsideDirectory(rootReal, cleanPath)) {
+      throw new Error(`Opened database descriptor escaped userdata boundary: ${cleanPath}`);
+    }
+  }
+  if (shouldDropToCoder(options?.verifyCoderOwner)) {
+    const coderIds = await resolveCoderIds(options.verifyCoderOwner);
+    if (!coderIds) {
+      throw new Error(`Could not resolve UID for coder user "${options.verifyCoderOwner}".`);
+    }
+    if (st.uid !== coderIds.uid) {
+      throw new Error(
+        `Opened database descriptor owner UID ${st.uid} does not match expected coder UID ${coderIds.uid}.`,
+      );
     }
   }
 }
@@ -926,14 +963,17 @@ async function assertOpenFdInsideDirectory(
 async function copyBetweenFileHandles(
   srcHandle: fs.FileHandle,
   dstHandle: fs.FileHandle,
+  signal?: AbortSignal,
 ): Promise<void> {
   const buf = Buffer.allocUnsafe(256 * 1024);
   let position = 0;
   for (;;) {
+    signal?.throwIfAborted();
     const { bytesRead } = await srcHandle.read(buf, 0, buf.length, position);
     if (bytesRead <= 0) break;
     let offset = 0;
     while (offset < bytesRead) {
+      signal?.throwIfAborted();
       const { bytesWritten } = await dstHandle.write(buf, offset, bytesRead - offset);
       offset += bytesWritten;
     }
@@ -945,18 +985,664 @@ async function copyUserdataSourceNoFollow(
   sourcePath: string,
   destBackupPath: string,
   userdataReal: string,
+  signal?: AbortSignal,
+  coderUser?: string,
 ): Promise<void> {
-  const readFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+  signal?.throwIfAborted();
+  const readFlags =
+    fsSync.constants.O_RDONLY |
+    (fsSync.constants.O_NOFOLLOW ?? 0) |
+    (fsSync.constants.O_NONBLOCK ?? 0);
   const srcHandle = await fs.open(sourcePath, readFlags);
   let dstHandle: fs.FileHandle | undefined;
+  let createdDest = false;
   try {
-    await assertOpenFdInsideDirectory(srcHandle, userdataReal);
+    await assertOpenFdInsideDirectory(srcHandle, userdataReal, {
+      verifyCoderOwner: coderUser,
+    });
+    signal?.throwIfAborted();
     dstHandle = await fs.open(destBackupPath, "wx", 0o600);
-    await copyBetweenFileHandles(srcHandle, dstHandle);
+    createdDest = true;
+    await copyBetweenFileHandles(srcHandle, dstHandle, signal);
+    signal?.throwIfAborted();
     await dstHandle.sync();
+  } catch (err) {
+    await dstHandle?.close().catch(() => undefined);
+    dstHandle = undefined;
+    if (createdDest) {
+      await fs.rm(destBackupPath, { force: true }).catch(() => undefined);
+    }
+    throw err;
   } finally {
     await dstHandle?.close().catch(() => undefined);
     await srcHandle.close().catch(() => undefined);
+  }
+}
+
+export interface StartOnlineDatabaseBackupOptions {
+  readonly t3HomeDir: string;
+  readonly pending: PendingServiceUpdate;
+  readonly signal: AbortSignal;
+  readonly coderUser?: string | undefined;
+  readonly gatewayDataDir?: string | undefined;
+  readonly log?: ((line: string) => void) | undefined;
+}
+
+export interface OnlineDatabaseBackupHandle {
+  finalize(): Promise<boolean>;
+  abort(): Promise<void>;
+}
+
+interface OnlineSnapshotHolder {
+  readonly pagesBytes: number;
+  isAlive(): boolean;
+  release(): Promise<void>;
+}
+
+interface SqliteHeadFingerprint {
+  readonly pageCount: number;
+  readonly freelistCount: number;
+  readonly schemaVersion: number;
+  readonly schemaCount: number;
+  readonly hasEvents: boolean;
+  readonly maxSeq: string | null;
+}
+
+async function acquireOnlineWalSnapshotAsCoder(
+  dbPath: string,
+  coderUser: string,
+  signal: AbortSignal,
+): Promise<OnlineSnapshotHolder | undefined> {
+  if (signal.aborted) return undefined;
+  const script = `
+const dbPath = process.argv[1];
+(async () => {
+  const mod = await import("node:sqlite").catch(() => null);
+  if (!mod || typeof mod.DatabaseSync !== "function") {
+    process.stdout.write("UNAVAILABLE\\n");
+    process.exit(0);
+  }
+  let db;
+  try {
+    db = new mod.DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+    const jm = db.prepare("PRAGMA journal_mode").get();
+    if (String((jm && jm.journal_mode) || "").toLowerCase() !== "wal") {
+      db.close();
+      process.stdout.write("NOT_WAL\\n");
+      process.exit(0);
+    }
+    db.exec("BEGIN");
+    db.prepare("SELECT count(*) FROM sqlite_schema").get();
+    const pcRow = db.prepare("SELECT page_count FROM pragma_page_count").get();
+    const psRow = db.prepare("SELECT page_size FROM pragma_page_size").get();
+    const pc = Number(pcRow && pcRow.page_count);
+    const ps = Number(psRow && psRow.page_size);
+    if (!Number.isFinite(pc) || pc <= 0 || !Number.isFinite(ps) || ps <= 0) {
+      db.close();
+      process.stdout.write("INVALID\\n");
+      process.exit(1);
+    }
+    process.stdout.write("READY " + String(pc * ps) + "\\n");
+    let cleaned = false;
+    const clean = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try { db.exec("ROLLBACK"); } catch {}
+      try { db.close(); } catch {}
+      process.exit(0);
+    };
+    const safetyTimer = setTimeout(clean, 30 * 60_000);
+    if (safetyTimer.unref) safetyTimer.unref();
+    process.stdin.resume();
+    process.stdin.once("end", clean);
+    process.stdin.once("close", clean);
+    process.once("SIGTERM", clean);
+    process.once("SIGINT", clean);
+  } catch {
+    try { if (db) db.close(); } catch {}
+    process.stdout.write("ERR\\n");
+    process.exit(1);
+  }
+})().catch(() => process.exit(1));
+`;
+
+  return new Promise((resolve) => {
+    const child = spawn(
+      "gosu",
+      [coderUser, process.execPath, "-e", script, dbPath],
+      {
+        stdio: ["pipe", "pipe", "ignore"],
+        env: minimalHelperEnv(),
+      },
+    );
+    child.stdin?.on("error", () => undefined);
+    let settled = false;
+    let buf = "";
+    let releasing = false;
+    let releasePromise: Promise<void> | undefined;
+
+    const killImmediate = () => {
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    };
+
+    const onStartupAbort = () => {
+      if (settled) return;
+      killImmediate();
+      finish(undefined);
+    };
+
+    const startupTimer = setTimeout(() => {
+      if (settled) return;
+      killImmediate();
+      finish(undefined);
+    }, 10_000);
+
+    const finish = (outcome: OnlineSnapshotHolder | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(startupTimer);
+      signal.removeEventListener("abort", onStartupAbort);
+      resolve(outcome);
+    };
+
+    signal.addEventListener("abort", onStartupAbort, { once: true });
+
+    const release = (): Promise<void> => {
+      releasing = true;
+      if (releasePromise) return releasePromise;
+      releasePromise = new Promise<void>((res) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          res();
+          return;
+        }
+        let done = false;
+        let termTimer: NodeJS.Timeout | undefined;
+        let killTimer: NodeJS.Timeout | undefined;
+        const doneFn = () => {
+          if (done) return;
+          done = true;
+          if (termTimer) clearTimeout(termTimer);
+          if (killTimer) clearTimeout(killTimer);
+          res();
+        };
+        child.once("close", doneFn);
+        child.once("error", doneFn);
+        try {
+          child.stdin?.end();
+        } catch {
+          // ignore
+        }
+        termTimer = setTimeout(() => {
+          if (!done && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+        }, 2_000);
+        killTimer = setTimeout(() => {
+          if (!done && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 5_000);
+      });
+      return releasePromise;
+    };
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (settled) return;
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const line = buf.slice(0, nl).trim();
+      if (line.startsWith("READY ")) {
+        const pagesBytes = Number(line.slice("READY ".length).trim());
+        if (Number.isFinite(pagesBytes) && pagesBytes > 0) {
+          finish({
+            pagesBytes,
+            isAlive: () => !releasing && child.exitCode === null && child.signalCode === null,
+            release,
+          });
+          return;
+        }
+      }
+      void release();
+      finish(undefined);
+    });
+    child.once("error", () => finish(undefined));
+    child.once("close", () => finish(undefined));
+  });
+}
+
+async function acquireOnlineWalSnapshotInProcess(
+  dbPath: string,
+  signal: AbortSignal,
+): Promise<OnlineSnapshotHolder | undefined> {
+  if (signal.aborted) return undefined;
+  const DatabaseSync = await loadNodeSqlite();
+  if (!DatabaseSync) return undefined;
+
+  let db: MinimalDatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+    const jmRow = db.prepare("PRAGMA journal_mode").get();
+    if (String(jmRow?.journal_mode ?? "").toLowerCase() !== "wal") {
+      db.close();
+      return undefined;
+    }
+    db.exec("BEGIN");
+    db.prepare("SELECT count(*) FROM sqlite_schema").get();
+    const pcRow = db.prepare("SELECT page_count FROM pragma_page_count").get();
+    const psRow = db.prepare("SELECT page_size FROM pragma_page_size").get();
+    const pageCount = Number(pcRow?.page_count);
+    const pageSize = Number(psRow?.page_size);
+    if (!Number.isFinite(pageCount) || pageCount <= 0 || !Number.isFinite(pageSize) || pageSize <= 0) {
+      db.close();
+      return undefined;
+    }
+    const lockedDb = db;
+    db = undefined;
+    let closed = false;
+    return {
+      pagesBytes: pageCount * pageSize,
+      isAlive: () => !closed,
+      release: async () => {
+        if (closed) return;
+        closed = true;
+        try {
+          lockedDb.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+        try {
+          lockedDb.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  } catch {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+    return undefined;
+  }
+}
+
+async function acquireOnlineWalSnapshot(
+  dbPath: string,
+  coderUser: string | undefined,
+  signal: AbortSignal,
+): Promise<OnlineSnapshotHolder | undefined> {
+  if (shouldDropToCoder(coderUser)) {
+    return acquireOnlineWalSnapshotAsCoder(dbPath, coderUser, signal);
+  }
+  return acquireOnlineWalSnapshotInProcess(dbPath, signal);
+}
+
+/**
+ * Probes SQLite head metadata in an isolated short-lived subprocess with `trusted_schema = OFF`,
+ * `query_only = ON`, `busy_timeout = 3000`, virtual-table exclusion, and a hard 15s timeout so
+ * untrusted or multi-GB WAL recovery can never block the gateway event loop.
+ */
+async function probeSqliteHeadSubprocess(
+  dbPath: string,
+  coderUser: string | undefined,
+  signal: AbortSignal,
+): Promise<SqliteHeadFingerprint | undefined> {
+  if (signal.aborted) return undefined;
+  const script = `
+const dbPath = process.argv[1];
+(async () => {
+  const mod = await import("node:sqlite").catch(() => null);
+  if (!mod || typeof mod.DatabaseSync !== "function") process.exit(1);
+  let db;
+  try {
+    db = new mod.DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+    const pageCount = Number(db.prepare("SELECT page_count FROM pragma_page_count").get()?.page_count);
+    const freelistCount = Number(db.prepare("SELECT freelist_count FROM pragma_freelist_count").get()?.freelist_count);
+    const schemaVersion = Number(db.prepare("PRAGMA schema_version").get()?.schema_version);
+    const schemaCount = Number(db.prepare("SELECT count(*) AS count FROM sqlite_schema").get()?.count);
+    const hasEvents = Boolean(
+      db.prepare(
+        "SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = 'orchestration_events' AND (sql IS NULL OR lower(sql) NOT LIKE 'create virtual table%')"
+      ).get()
+    );
+    let maxSeq = null;
+    if (hasEvents) {
+      const cols = db.prepare("PRAGMA table_info('orchestration_events')").all();
+      const hasSeqCol = Array.isArray(cols) && cols.some((col) => col && col.name === "sequence");
+      if (hasSeqCol) {
+        const row = db.prepare("SELECT MAX(sequence) AS max_seq FROM orchestration_events").get();
+        maxSeq = row && row.max_seq !== null && row.max_seq !== undefined ? String(row.max_seq) : null;
+      }
+    }
+    db.close();
+    db = undefined;
+    if (
+      !Number.isFinite(pageCount) ||
+      !Number.isFinite(freelistCount) ||
+      !Number.isFinite(schemaVersion) ||
+      !Number.isFinite(schemaCount)
+    ) {
+      process.exit(1);
+    }
+    process.stdout.write(
+      JSON.stringify({ pageCount, freelistCount, schemaVersion, schemaCount, hasEvents, maxSeq }) + "\\n"
+    );
+  } catch {
+    try { if (db) db.close(); } catch {}
+    process.exit(1);
+  }
+})().catch(() => process.exit(1));
+`;
+
+  const dropToCoder = shouldDropToCoder(coderUser);
+  const cmd = dropToCoder ? "gosu" : process.execPath;
+  const args = dropToCoder
+    ? [coderUser, process.execPath, "-e", script, dbPath]
+    : ["-e", script, dbPath];
+
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: minimalHelperEnv(),
+    });
+    let settled = false;
+    let stdout = "";
+
+    const finish = (res: SqliteHeadFingerprint | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(res);
+    };
+
+    const onAbort = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish(undefined);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish(undefined);
+    }, 15_000);
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < 4096) stdout += chunk;
+    });
+    child.once("error", () => finish(undefined));
+    child.once("close", (code) => {
+      if (code !== 0) {
+        finish(undefined);
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(stdout.trim());
+        if (
+          isRecord(parsed) &&
+          typeof parsed.pageCount === "number" &&
+          Number.isFinite(parsed.pageCount) &&
+          typeof parsed.freelistCount === "number" &&
+          Number.isFinite(parsed.freelistCount) &&
+          typeof parsed.schemaVersion === "number" &&
+          Number.isFinite(parsed.schemaVersion) &&
+          typeof parsed.schemaCount === "number" &&
+          Number.isFinite(parsed.schemaCount) &&
+          typeof parsed.hasEvents === "boolean" &&
+          (parsed.maxSeq === null || typeof parsed.maxSeq === "string")
+        ) {
+          finish({
+            pageCount: parsed.pageCount,
+            freelistCount: parsed.freelistCount,
+            schemaVersion: parsed.schemaVersion,
+            schemaCount: parsed.schemaCount,
+            hasEvents: parsed.hasEvents,
+            maxSeq: parsed.maxSeq,
+          });
+          return;
+        }
+      } catch {
+        // ignore
+      }
+      finish(undefined);
+    });
+  });
+}
+
+/**
+ * Performs a two-phase zero-downtime online SQLite WAL pre-backup while the old server stays online:
+ * - Phase 1 (`startOnlineDatabaseBackup`): pins a WAL read snapshot (via `gosu coder` when root)
+ *   and streams the main DB file into a `0700` staging directory with `O_NOFOLLOW` + fd validation.
+ * - Phase 2 (`handle.finalize()`): after the old server exits, copies `-wal`, releases the read
+ *   snapshot, verifies size and head consistency (`page_count`, `schema_count`, `orchestration_events`
+ *   `MAX(sequence)`), removes stray `-shm`, and atomically commits `stagingDir -> backupDir`.
+ *
+ * Returns `undefined` if online backup is skipped/failed in Phase 1 (caller falls back to offline
+ * `backupDatabaseForTrial`). `finalize()` returns `true` if committed, or `false` on safe fallback.
+ */
+export async function startOnlineDatabaseBackup(
+  options: StartOnlineDatabaseBackupOptions,
+): Promise<OnlineDatabaseBackupHandle | undefined> {
+  const { t3HomeDir, pending, signal, coderUser, gatewayDataDir, log } = options;
+  if (signal.aborted) return undefined;
+
+  let stagingDir: string | undefined;
+  let holder: OnlineSnapshotHolder | undefined;
+
+  try {
+    const { resolvedTarget, userdataReal } = await validateSafeCoderDatabasePath(
+      t3HomeDir,
+      pending.dbPath,
+    );
+    const backupDir = resolveSafeBackupDir(t3HomeDir, pending.id, gatewayDataDir);
+    if (await fileExists(backupDir)) {
+      return undefined;
+    }
+
+    await fs.mkdir(path.dirname(backupDir), { recursive: true, mode: 0o700 });
+    stagingDir = `${backupDir}.staging.${crypto.randomBytes(6).toString("hex")}`;
+    await fs.mkdir(stagingDir, { mode: 0o700 });
+
+    holder = await acquireOnlineWalSnapshot(resolvedTarget, coderUser, signal);
+    if (!holder) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      return undefined;
+    }
+
+    const liveStat = await fs.lstat(resolvedTarget);
+    if (liveStat.isSymbolicLink() || !liveStat.isFile()) {
+      throw new Error(`Primary database ${resolvedTarget} is not a regular file.`);
+    }
+    const snapshotSize = Math.min(liveStat.size, holder.pagesBytes);
+
+    log?.("[supervisor] Backing up database online while server keeps running...");
+    const copyStartedAt = Date.now();
+    const mainCopy = databaseBackupFile(stagingDir, "");
+    await copyUserdataSourceNoFollow(resolvedTarget, mainCopy, userdataReal, signal, coderUser);
+
+    if (!holder.isAlive()) {
+      throw new Error("WAL snapshot holder exited before online copy completed.");
+    }
+
+    const elapsedSec = ((Date.now() - copyStartedAt) / 1000).toFixed(1);
+    log?.(
+      `[supervisor] Online database copy finished in ${elapsedSec}s; stopping server to finalize update.`,
+    );
+
+    const activeHolder = holder;
+    const activeStagingDir = stagingDir;
+    holder = undefined;
+    stagingDir = undefined;
+
+    let state: "holding" | "finalizing" | "done" = "holding";
+    let abortPromise: Promise<void> | undefined;
+    let finalizePromise: Promise<boolean> | undefined;
+
+    const abort = async (): Promise<void> => {
+      if (abortPromise) return abortPromise;
+      if (state === "finalizing" && finalizePromise) {
+        await finalizePromise.catch(() => undefined);
+        return;
+      }
+      if (state === "done") return;
+      state = "done";
+      signal.removeEventListener("abort", onSignalAbort);
+      abortPromise = (async () => {
+        await activeHolder.release().catch(() => undefined);
+        await fs.rm(activeStagingDir, { recursive: true, force: true }).catch(() => undefined);
+      })();
+      await abortPromise;
+    };
+
+    const onSignalAbort = () => {
+      if (state === "holding") {
+        void abort();
+      }
+    };
+
+    if (signal.aborted) {
+      await abort();
+      return undefined;
+    }
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+
+    const finalize = async (): Promise<boolean> => {
+      if (finalizePromise) return finalizePromise;
+      if (signal.aborted || state !== "holding") {
+        await abort();
+        return false;
+      }
+      state = "finalizing";
+      signal.removeEventListener("abort", onSignalAbort);
+
+      finalizePromise = (async (): Promise<boolean> => {
+        try {
+          if (!activeHolder.isAlive()) {
+            throw new Error("WAL snapshot holder exited before finalization.");
+          }
+          signal.throwIfAborted();
+
+          const walSource = `${resolvedTarget}-wal`;
+          const walCopy = databaseBackupFile(activeStagingDir, "-wal");
+          try {
+            await copyUserdataSourceNoFollow(walSource, walCopy, userdataReal, signal, coderUser);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+              await fs.rm(walCopy, { force: true }).catch(() => undefined);
+            } else {
+              throw err;
+            }
+          }
+
+          if (!activeHolder.isAlive()) {
+            throw new Error("WAL snapshot holder exited while copying WAL.");
+          }
+          await activeHolder.release();
+
+          signal.throwIfAborted();
+          const mainCopyStat = await fs.stat(mainCopy);
+          if (mainCopyStat.size < snapshotSize) {
+            throw new Error(
+              `Online database backup size mismatch (${mainCopyStat.size} < ${snapshotSize}).`,
+            );
+          }
+
+          const [liveHead, copyHead] = await Promise.all([
+            probeSqliteHeadSubprocess(resolvedTarget, coderUser, signal),
+            probeSqliteHeadSubprocess(mainCopy, undefined, signal),
+          ]);
+          signal.throwIfAborted();
+
+          if (
+            !liveHead ||
+            !copyHead ||
+            liveHead.pageCount !== copyHead.pageCount ||
+            liveHead.freelistCount !== copyHead.freelistCount ||
+            liveHead.schemaVersion !== copyHead.schemaVersion ||
+            liveHead.schemaCount !== copyHead.schemaCount ||
+            liveHead.hasEvents !== copyHead.hasEvents ||
+            liveHead.maxSeq !== copyHead.maxSeq
+          ) {
+            throw new Error(
+              `Online database backup head consistency mismatch (live=${JSON.stringify(liveHead)}, copy=${JSON.stringify(copyHead)}).`,
+            );
+          }
+
+          await fs.rm(databaseBackupFile(activeStagingDir, "-shm"), { force: true });
+          await syncDirectory(activeStagingDir);
+
+          signal.throwIfAborted();
+          if (await fileExists(backupDir)) {
+            throw new Error("Target backup directory already exists.");
+          }
+          await fs.rename(activeStagingDir, backupDir);
+          await syncDirectory(path.dirname(backupDir));
+          state = "done";
+          return true;
+        } catch (err) {
+          await activeHolder.release().catch(() => undefined);
+          await fs.rm(activeStagingDir, { recursive: true, force: true }).catch(() => undefined);
+          state = "done";
+          if (!signal.aborted) {
+            const msg = err instanceof Error ? err.message : String(err);
+            log?.(
+              `[supervisor] Online database backup finalization failed (${msg}); falling back to offline backup.`,
+            );
+          }
+          return false;
+        }
+      })();
+      return finalizePromise;
+    };
+
+    return { finalize, abort };
+  } catch (err) {
+    if (holder) {
+      await holder.release().catch(() => undefined);
+    }
+    if (stagingDir) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    if (!signal.aborted) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log?.(
+        `[supervisor] Online database pre-backup failed (${msg}); falling back to offline backup.`,
+      );
+    }
+    return undefined;
   }
 }
 
@@ -1025,7 +1711,10 @@ export async function backupDatabaseForTrial(
   t3HomeDir: string,
   pending: PendingServiceUpdate,
   gatewayDataDir?: string,
+  coderUser?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   const { resolvedTarget, userdataReal } = await validateSafeCoderDatabasePath(
     t3HomeDir,
     pending.dbPath,
@@ -1039,6 +1728,7 @@ export async function backupDatabaseForTrial(
 
   try {
     for (const suffix of BACKUP_DB_SUFFIXES) {
+      signal?.throwIfAborted();
       const source = suffix === "" ? resolvedTarget : `${resolvedTarget}${suffix}`;
       if (suffix === "") {
         const st = await fs.lstat(source);
@@ -1057,7 +1747,7 @@ export async function backupDatabaseForTrial(
       }
       const dest = databaseBackupFile(stagingDir, suffix);
       try {
-        await copyUserdataSourceNoFollow(source, dest, userdataReal);
+        await copyUserdataSourceNoFollow(source, dest, userdataReal, signal, coderUser);
       } catch (err) {
         if (suffix !== "" && (err as NodeJS.ErrnoException).code === "ENOENT") {
           await fs.rm(dest, { force: true }).catch(() => undefined);
@@ -1066,6 +1756,7 @@ export async function backupDatabaseForTrial(
         throw err;
       }
     }
+    signal?.throwIfAborted();
     await fs.rename(stagingDir, backupDir);
     await syncDirectory(path.dirname(backupDir));
   } catch (err) {

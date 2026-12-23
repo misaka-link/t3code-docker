@@ -1029,6 +1029,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     await this.onVersionSwitched?.(pending.targetVersion).catch(() => undefined);
   }
 
+  public onLinkedUpdateLog(line: string): void {
+    this.remoteTaskBridge?.ctx.log("system", line);
+  }
+
   public onTrialMigrating(pending: PendingServiceUpdate): void {
     this.updateProgress(pending.targetVersion, "migrating", { percent: null });
     if (this.remoteTaskBridge) {

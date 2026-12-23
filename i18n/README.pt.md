@@ -7,7 +7,7 @@
 Suíte Docker pronta para produção para o [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) oficial<br>
 Gateway Web Admin no estilo T3 · Atualizações a quente sem patches · Controle T3 Connect · Desktop VNC sob demanda em um comando.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.9-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.10-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -26,7 +26,7 @@ Gateway Web Admin no estilo T3 · Atualizações a quente sem patches · Control
 |---|---|
 | **Web Admin estilo T3** | Porta única (`:3080`) para WebUI (`/`), console (`/admin`) e VNC (`/vnc`), rotas editáveis a quente, UI bilíngue e temas claro/escuro |
 | **Gateway seguro & pareamento idempotente** | Assistente inicial (`scrypt` + limite de taxa por IP); `T3AuthBridge` reutiliza `t3_session_*` sem acumular sessões duplicadas |
-| **Atualizações a quente & vinculadas (Protocol 4)** | Suporte completo ao **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, com heartbeats `migrating` para migrações SQLite >30 min) para **Update everything** a partir do cliente (pré-staging `.deb` em segundo plano via `stageLatest()` + sincronização VNC na `:latest`, backup SQLite seguro para concorrência via bloqueio exclusivo `node:sqlite`/dobramento WAL com descarte pós-commit `#54316` e rollback atômico preservando `.retained`), logs de tarefas SSE ao vivo (`TaskDrawer`) para downloads, trocas e autoatualizações do Version Hub, e troca rápida em `/admin` |
+| **Atualizações a quente & vinculadas (Protocol 4)** | Suporte completo ao **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, compatibilidade `waitsForMigrations: true` no preflight de bancos grandes `#59972` e heartbeats `migrating` para migrações SQLite >30 min) para **Update everything** a partir do cliente (pré-staging `.deb` em segundo plano via `stageLatest()` + sincronização VNC na `:latest`, pré-backup SQLite online sem downtime antes de parar o servidor `#60023`/`#63498`/`#63687` via bloqueio exclusivo `node:sqlite`/dobramento WAL com descarte pós-commit `#54316` e rollback atômico preservando `.retained`), logs de tarefas SSE ao vivo (`TaskDrawer`) para downloads, trocas e autoatualizações do Version Hub, e troca rápida em `/admin` |
 | **Controle visual do T3 Connect** | Solicitação de host por e-mail sem login local (`t3 connect --for <email>`) e Device-Code, painel `/admin` de MCP remoto OAuth 2.1 (`t3 mcp url`) para agentes externos (`/connect-agent` protegido pelo gateway), alternância sem refazer login, diagnóstico `QUIC`/`HTTP2`, Live Activities e aprovação de dispositivos |
 | **Desktop VNC sob demanda** | `:latest` hiberna em **0 MB de RAM**; ao despertar executa T3 Desktop conectado ao servidor ativo e Chromium para OAuth em `localhost` |
 | **Base completa & modo Root opcional** | Toolchain completo (`build-essential`, `git`/`gh`, `Node 22`, `Python3+uv`, `mise`, `op`, fontes CJK e Emoji) com cache-busting dinâmico de `T3_VERSION` upstream no CI (atualiza o seed T3 mantendo 100% do cache da camada `base-dev`); isolamento dual-UID padrão e [orquestração Root](#orquestração-com-permissões-root) opcional |
@@ -104,7 +104,7 @@ services:
 | `ALLOW_PUBLIC_WEBHOOKS` | *(vazio, desativado)* | Vazio = gerenciado no Admin UI; `1` libera `/api/hooks/:hookId/:token` |
 | `ALLOW_GUEST_SHARING` | *(vazio, desativado)* | Vazio = gerenciado no Admin UI; `1` libera `/api/guest/*`, `/guest/*` e `/share/*` |
 | `ALLOW_EXTERNAL_MCP` | *(vazio, desativado)* | Vazio = gerenciado no Admin UI; `1` libera `/mcp`, `/.well-known/oauth-*` e `/oauth/mcp/*` para agentes MCP OAuth 2.1 externos (aprovação `/connect-agent` permanece protegida pelo gateway) |
-| `DISABLE_TELEMETRY` | `true` *(telemetria desativada)* | Desativada por padrão para T3 e Antigravity; `0` reativa, `1` força desativada |
+| `DISABLE_TELEMETRY` | `true` *(telemetria desativada)* | Desativada por padrão via `T3CODE_TELEMETRY_TIER=off` para T3 e Antigravity; `0` (ou via Admin UI) desbloqueia a telemetria nativa em 3 níveis (`Off` / `Minimal` / `Full`), `1` força desativada |
 
 Modelo completo em [`.env.example`](../.env.example).
 

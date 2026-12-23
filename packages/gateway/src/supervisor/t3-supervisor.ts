@@ -34,9 +34,11 @@ import {
   readPersistedServiceState,
   restoreDatabaseFromTrialBackup,
   retainDatabaseTrialBackup,
+  startOnlineDatabaseBackup,
   validateSafeCoderDatabasePath,
   writePersistedServiceState,
   writeServiceStopMarker,
+  type OnlineDatabaseBackupHandle,
   type PendingServiceUpdate,
   type ServiceLauncherChildMessage,
   type ServiceLauncherContext,
@@ -55,6 +57,7 @@ export interface RemoteSelfUpdateCoordinator {
   releaseRemoteUpdateReservation(): void;
   getExtraRequiredFreeBytes(targetVersion: string): Promise<number>;
   onUpdateAccepted(pending: PendingServiceUpdate): void;
+  onLinkedUpdateLog?(line: string): void;
   prepareVariantSlot(pending: PendingServiceUpdate, signal: AbortSignal): Promise<void>;
   beforeTrialActivate(pending: PendingServiceUpdate): Promise<void>;
   onTrialMigrating?(pending: PendingServiceUpdate): void;
@@ -83,6 +86,7 @@ interface ManagedChildHandle {
   role: "active" | "trial";
   readonly managedProtocol: boolean;
   recentStderr: string;
+  exitHandledByCommit?: boolean;
 }
 
 export function supportsServiceLauncherProtocol4(version: string | null): boolean {
@@ -183,6 +187,8 @@ export class T3ProcessSupervisor {
   private activeVersion: string | null = null;
   private pendingUpdate: PendingServiceUpdate | null = null;
   private handoffAbort: AbortController | null = null;
+  private activeOnlineBackupStart: Promise<OnlineDatabaseBackupHandle | undefined> | null = null;
+  private activeOnlineBackup: OnlineDatabaseBackupHandle | null = null;
   private coordinator: RemoteSelfUpdateCoordinator | null = null;
   private readonly protocolUnsupportedVersions = new Set<string>();
   private restartTimer: NodeJS.Timeout | null = null;
@@ -317,10 +323,13 @@ export class T3ProcessSupervisor {
         this.gatewayEnv.CODER_USER,
       ).catch(() => undefined);
       await this.terminateChild();
+      await this.abortActiveHandoffBackup();
       if (this.pendingUpdate) {
         this.pendingUpdate = null;
         this.handoffAbort = null;
         await this.coordinator?.onRemoteUpdatePausedByStop();
+      } else {
+        this.handoffAbort = null;
       }
       this.state = "stopped";
       this.logs.push("system", "[supervisor] T3 Code server stopped.");
@@ -619,6 +628,7 @@ export class T3ProcessSupervisor {
           this.gatewayEnv.T3CODE_HOME,
           pending,
           this.gatewayEnv.T3GW_DATA_DIR,
+          this.gatewayEnv.CODER_USER || undefined,
         );
         await this.coordinator?.beforeTrialActivate(pending);
         await this.spawnProcessInternal({
@@ -756,6 +766,7 @@ export class T3ProcessSupervisor {
         ? {
             protocol: SERVICE_LAUNCHER_PROTOCOL,
             childVersion: version,
+            waitsForMigrations: true,
             ...(validUpdateRecord ? { update: validUpdateRecord } : {}),
           }
         : undefined;
@@ -848,16 +859,24 @@ export class T3ProcessSupervisor {
       this.logs.push("system", `[supervisor] Process spawn error: ${err.message}`);
     });
 
-    child.on("exit", (code, signal) => {
-      if (this.child === child) {
-        this.child = null;
-        this.managedChild = null;
-        this.startedAtMs = null;
+    let exited = false;
+    let ipcDisconnected = !handle.managedProtocol;
+    let terminationHandled = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let ipcDrainTimer: NodeJS.Timeout | null = null;
+
+    const handleProcessTerminated = () => {
+      if (terminationHandled || !exited || !ipcDisconnected) return;
+      terminationHandled = true;
+      if (ipcDrainTimer) {
+        clearTimeout(ipcDrainTimer);
+        ipcDrainTimer = null;
       }
-      this.logs.push(
-        "system",
-        `[supervisor] Process exited (role=${handle.role}, code=${code ?? "null"}, signal=${signal ?? "null"})`,
-      );
+
+      if (handle.exitHandledByCommit) {
+        return;
+      }
 
       // Automatic fallback if an older custom runtime rejected T3_SERVICE_LAUNCHER_CONTEXT
       if (
@@ -884,12 +903,13 @@ export class T3ProcessSupervisor {
 
       // Exit code 78 (STATE_DIR_OWNED): another T3 instance holds userdata/server-owner.sqlite.
       // Never overwrite the live database over another active owner!
-      if (code === STATE_DIR_OWNED_EXIT_CODE && this.desiredRunning) {
+      if (exitCode === STATE_DIR_OWNED_EXIT_CODE && this.desiredRunning) {
         this.enqueueExclusive(async () => {
           if (!this.desiredRunning || this.child) return;
           if (this.pendingUpdate) {
             const pending = this.pendingUpdate;
             this.clearTimers();
+            await this.abortActiveHandoffBackup();
             await discardDatabaseTrialBackup(
               this.gatewayEnv.T3CODE_HOME,
               pending.id,
@@ -929,9 +949,15 @@ export class T3ProcessSupervisor {
 
       if (this.desiredRunning && handle.role === "trial" && this.pendingUpdate) {
         const pending = this.pendingUpdate;
-        const exitReason = `candidate-exited:${String(code ?? signal ?? "unknown")}`;
+        const exitReason = `candidate-exited:${String(exitCode ?? exitSignal ?? "unknown")}`;
         this.enqueueExclusive(async () => {
-          if (!this.desiredRunning || this.pendingUpdate?.id !== pending.id) return;
+          if (
+            handle.exitHandledByCommit ||
+            !this.desiredRunning ||
+            this.pendingUpdate?.id !== pending.id
+          ) {
+            return;
+          }
           await this.revertUpdateAndRespawnPrevious(pending, "rolled-back", exitReason);
         });
         return;
@@ -945,9 +971,44 @@ export class T3ProcessSupervisor {
       ) {
         this.consecutiveCrashes += 1;
         this.state = "degraded";
-        this.lastError = `Process exited unexpectedly (code=${code ?? "null"})`;
+        this.lastError = `Process exited unexpectedly (code=${exitCode ?? "null"})`;
         const delayMs = Math.min(10_000, 1000 * 2 ** Math.min(4, this.consecutiveCrashes - 1));
         this.scheduleAutoRestart(delayMs);
+      }
+    };
+
+    if (useProtocol4) {
+      child.on("disconnect", () => {
+        ipcDisconnected = true;
+        handleProcessTerminated();
+      });
+    }
+
+    child.on("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      if (this.child === child) {
+        this.child = null;
+        this.managedChild = null;
+        this.startedAtMs = null;
+      }
+      this.logs.push(
+        "system",
+        `[supervisor] Process exited (role=${handle.role}, code=${code ?? "null"}, signal=${signal ?? "null"})`,
+      );
+
+      // For Protocol 4 children, wait for the IPC channel to drain (`disconnect`) before deciding
+      // whether a trial crashed, so a final `prepared` IPC frame sent right before exit is never lost.
+      if (!handle.managedProtocol || ipcDisconnected || !child.connected) {
+        ipcDisconnected = true;
+        handleProcessTerminated();
+      } else {
+        ipcDrainTimer = setTimeout(() => {
+          ipcDisconnected = true;
+          handleProcessTerminated();
+        }, 2_000);
+        ipcDrainTimer.unref?.();
       }
     });
 
@@ -996,19 +1057,73 @@ export class T3ProcessSupervisor {
     });
   }
 
+  private async abortActiveHandoffBackup(): Promise<void> {
+    this.handoffAbort?.abort();
+    if (this.activeOnlineBackupStart) {
+      const started = await this.activeOnlineBackupStart.catch(() => undefined);
+      if (started) {
+        await started.abort().catch(() => undefined);
+      }
+    }
+    if (this.activeOnlineBackup) {
+      const backup = this.activeOnlineBackup;
+      this.activeOnlineBackup = null;
+      await backup.abort().catch(() => undefined);
+    }
+  }
+
   private async sendIpcMessage(
     proc: ChildProcess,
     message: ServiceLauncherParentMessage,
+    timeoutMs = 5_000,
   ): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      if (!proc.connected || typeof proc.send !== "function") {
+      if (
+        !proc.connected ||
+        proc.exitCode !== null ||
+        proc.signalCode !== null ||
+        typeof proc.send !== "function"
+      ) {
         reject(new Error("Child IPC channel is disconnected."));
         return;
       }
-      proc.send(message, (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
+      let settled = false;
+      const timer = setTimeout(() => {
+        finishReject(
+          new Error(`Timed out delivering IPC message (${message.type}) after ${timeoutMs}ms.`),
+        );
+      }, timeoutMs);
+      timer.unref?.();
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.off("disconnect", onDisconnect);
+        proc.off("exit", onDisconnect);
+      };
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onDisconnect = () => {
+        finishReject(new Error("Child IPC channel disconnected while sending message."));
+      };
+      proc.once("disconnect", onDisconnect);
+      proc.once("exit", onDisconnect);
+      try {
+        proc.send(message, (err) => {
+          if (err) finishReject(err);
+          else finishResolve();
+        });
+      } catch (err) {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -1016,7 +1131,16 @@ export class T3ProcessSupervisor {
     handle: ManagedChildHandle,
     message: ServiceLauncherChildMessage,
   ): Promise<void> {
-    if (this.managedChild !== handle || !this.desiredRunning) {
+    if (!this.desiredRunning) {
+      return;
+    }
+    const isExitedTrialPrepared =
+      message.type === "prepared" &&
+      this.managedChild === null &&
+      handle.role === "trial" &&
+      this.pendingUpdate?.id === message.updateId &&
+      this.pendingUpdate.targetVersion === handle.version;
+    if (this.managedChild !== handle && !isExitedTrialPrepared) {
       return;
     }
     if (message.type === "request-update") {
@@ -1060,7 +1184,12 @@ export class T3ProcessSupervisor {
       }
       this.logs.push("system", `[supervisor] Rejected linked update request: ${reason}`);
       await this.sendIpcMessage(handle.process, { type: "update-rejected", reason }).catch(
-        () => undefined,
+        (err: unknown) => {
+          this.logs.push(
+            "system",
+            `[supervisor] Warning delivering update-rejected IPC ack: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        },
       );
     };
 
@@ -1184,7 +1313,11 @@ export class T3ProcessSupervisor {
         type: "update-accepted",
         updateId: pending.id,
       });
-    } catch {
+    } catch (err) {
+      this.logs.push(
+        "system",
+        `[supervisor] Warning delivering update-accepted IPC ack (${err instanceof Error ? err.message : String(err)}); reverting pending update.`,
+      );
       await this.revertUpdateAndRespawnPrevious(
         pending,
         "failed",
@@ -1237,50 +1370,137 @@ export class T3ProcessSupervisor {
       return;
     }
 
-    await this.withExclusiveLock(async () => {
-      if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
-        return;
-      }
+    if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+      return;
+    }
 
-      this.clearProbeAndRestartTimers();
-      this.state = "updating";
-      this.logs.push(
-        "system",
-        `[supervisor] Stopping v${pending.fromVersion} and starting trial v${pending.targetVersion}...`,
-      );
+    const emitLinkedLog = (line: string) => {
+      this.logs.push("system", line);
+      this.coordinator?.onLinkedUpdateLog?.(line);
+    };
 
-      await this.terminateChild();
-
-      try {
-        await backupDatabaseForTrial(
-          this.gatewayEnv.T3CODE_HOME,
-          pending,
-          this.gatewayEnv.T3GW_DATA_DIR,
-        );
-      } catch (err) {
+    // Perform Phase 1 zero-downtime SQLite WAL pre-backup while old server stays online
+    const startBackupPromise = startOnlineDatabaseBackup({
+      t3HomeDir: this.gatewayEnv.T3CODE_HOME,
+      pending,
+      signal,
+      coderUser: this.gatewayEnv.CODER_USER || undefined,
+      gatewayDataDir: this.gatewayEnv.T3GW_DATA_DIR,
+      log: emitLinkedLog,
+    }).catch((err: unknown) => {
+      if (!signal.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.logs.push("system", `[supervisor] Database backup before trial failed: ${msg}`);
-        await this.revertUpdateAndRespawnPrevious(pending, "failed", "db-backup-failed");
-        return;
-      }
-
-      try {
-        await this.coordinator?.beforeTrialActivate(pending);
-        await this.spawnProcessInternal({
-          role: "trial",
-          explicitVersion: pending.targetVersion,
-          updateRecord: pending,
-        });
-        this.armPreparedTimeout(pending.id);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await this.revertUpdateAndRespawnPrevious(
-          pending,
-          "failed",
-          `candidate-start-failed:${msg}`,
+        emitLinkedLog(
+          `[supervisor] Online database pre-backup skipped (${msg}); will back up after stopping server.`,
         );
       }
+      return undefined;
     });
+    this.activeOnlineBackupStart = startBackupPromise;
+    let onlineBackup: OnlineDatabaseBackupHandle | undefined;
+    try {
+      onlineBackup = await startBackupPromise;
+    } finally {
+      if (this.activeOnlineBackupStart === startBackupPromise) {
+        this.activeOnlineBackupStart = null;
+      }
+    }
+
+    if (onlineBackup) {
+      this.activeOnlineBackup = onlineBackup;
+    }
+
+    let onlineBackupSettled = false;
+    const abortOnlineBackup = async () => {
+      if (!onlineBackup || onlineBackupSettled) return;
+      onlineBackupSettled = true;
+      if (this.activeOnlineBackup === onlineBackup) {
+        this.activeOnlineBackup = null;
+      }
+      await onlineBackup.abort().catch(() => undefined);
+    };
+
+    if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+      await abortOnlineBackup();
+      return;
+    }
+
+    try {
+      await this.withExclusiveLock(async () => {
+        if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+          await abortOnlineBackup();
+          return;
+        }
+
+        this.clearProbeAndRestartTimers();
+        this.state = "updating";
+        this.logs.push(
+          "system",
+          `[supervisor] Stopping v${pending.fromVersion} and starting trial v${pending.targetVersion}...`,
+        );
+
+        await this.terminateChild();
+
+        if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+          await abortOnlineBackup();
+          return;
+        }
+
+        let committedOnline = false;
+        if (onlineBackup) {
+          onlineBackupSettled = true;
+          if (this.activeOnlineBackup === onlineBackup) {
+            this.activeOnlineBackup = null;
+          }
+          committedOnline = await onlineBackup.finalize().catch(() => false);
+          if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+            return;
+          }
+        }
+
+        if (!committedOnline) {
+          try {
+            await backupDatabaseForTrial(
+              this.gatewayEnv.T3CODE_HOME,
+              pending,
+              this.gatewayEnv.T3GW_DATA_DIR,
+              this.gatewayEnv.CODER_USER || undefined,
+              signal,
+            );
+          } catch (err) {
+            if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+              return;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logs.push("system", `[supervisor] Database backup before trial failed: ${msg}`);
+            await this.revertUpdateAndRespawnPrevious(pending, "failed", "db-backup-failed");
+            return;
+          }
+          if (signal.aborted || !this.desiredRunning || this.pendingUpdate?.id !== pending.id) {
+            return;
+          }
+        }
+
+        try {
+          await this.coordinator?.beforeTrialActivate(pending);
+          await this.spawnProcessInternal({
+            role: "trial",
+            explicitVersion: pending.targetVersion,
+            updateRecord: pending,
+          });
+          this.armPreparedTimeout(pending.id);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.revertUpdateAndRespawnPrevious(
+            pending,
+            "failed",
+            `candidate-start-failed:${msg}`,
+          );
+        }
+      });
+    } finally {
+      await abortOnlineBackup();
+    }
   }
 
   private armPreparedTimeout(updateId: string): void {
@@ -1399,7 +1619,15 @@ export class T3ProcessSupervisor {
       "system",
       `[supervisor] Linked self-update committed: v${committed.fromVersion} -> v${committed.targetVersion}.`,
     );
-    await this.probeOnce(handle);
+    if (this.child === handle.process) {
+      await this.probeOnce(handle);
+    } else if (!this.child && this.desiredRunning) {
+      handle.exitHandledByCommit = true;
+      this.state = "degraded";
+      if (!this.restartTimer) {
+        this.scheduleAutoRestart(1_000);
+      }
+    }
     if (shouldResumeDesktop) {
       this.scheduleDesktopResumeWhenHealthy();
     }
@@ -1412,6 +1640,7 @@ export class T3ProcessSupervisor {
     childToStop?: ChildProcess,
   ): Promise<void> {
     this.clearTimers();
+    await this.abortActiveHandoffBackup();
     this.state = this.desiredRunning ? "restarting" : "stopped";
     this.logs.push(
       "system",

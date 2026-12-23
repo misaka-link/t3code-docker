@@ -213,7 +213,7 @@ describe("v0.2.8 Adaptations: migrating Heartbeat, Concurrent node:sqlite Rollba
   });
 
   it("1. decodes migrating child IPC heartbeats, renews preparedTimeout past 2x deadline, and streams linked-update logs", async () => {
-    expect(SUITE_VERSION).toBe("0.2.9");
+    expect(SUITE_VERSION).toBe("0.2.10");
     expect(decodeServiceLauncherChildMessage({ type: "migrating", updateId: "u-123" })).toEqual({
       type: "migrating",
       updateId: "u-123",

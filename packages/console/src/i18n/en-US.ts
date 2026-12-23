@@ -370,7 +370,7 @@ export const enUS: TranslationDict = {
     title: "Coding Agents, Telemetry Privacy, Browser MCP & Toolchains",
     subtitle: "Control T3 Code and Antigravity telemetry opt-outs, dual-track Browser MCP, and persistent runtimes.",
     telemetryTitle: "Privacy & Telemetry Controls (Disabled by Default)",
-    disableT3TelemetryLabel: "Disable T3 Code product telemetry & relay OTel tracing (enforces /etc/t3code/policy.json & DO_NOT_TRACK across Server, Desktop & WebUI)",
+    disableT3TelemetryLabel: "Lock T3 Code telemetry to Off (when ON, enforces /etc/t3code/policy.json, T3CODE_TELEMETRY_TIER=off & DO_NOT_TRACK=1 across Server, Desktop & WebUI; turn OFF to unlock T3's native Off / Minimal / Full selector in T3 Settings)",
     disableAgyTelemetryLabel: "Disable Antigravity local telemetry, OpenTelemetry export & feedback surveys",
     agyAccountTelemetryHint: "Note: Antigravity's account-level 'Enable Telemetry' toggle is saved on your Google Account rather than local files; run 'agy' -> '/config' or toggle Settings -> Account once after sign-in to disable permanently.",
     browserMcpTitle: "AI Browser Engine Mode",

@@ -144,7 +144,7 @@ sequenceDiagram
 
 ### 4.1 `T3ProcessSupervisor`（核心进程守护与 Protocol 4 联动状态机）
 - **明确状态机**：`stopped` → `starting` → `healthy` → `restarting` | `updating` | `maintenance`（供快照还原与 `t3 doctor` 独占停服锁使用）→ `degraded`（异常崩溃指数退避自愈重启：`1s -> 2s -> 4s -> 10s`）。
-- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级），并支持 `migrating` 长耗时数据库迁移心跳续租（保障 >30 分钟大库 SQLite 升级不被启动超时误杀）。权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离（基于 `node:sqlite` 独占锁与 WAL 折叠实现并发安全快照及原子回滚还原），同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed` 并立即原子销毁试运行 SQLite 临时备份（对齐上游 PR `#54316` 空间释放语义），若在提交前超时或崩溃则自动回滚数据库（同时将故障库转存为 `.retained` 保留副本防丢数据）与版本软链。
+- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级），显式声明 `waitsForMigrations: true` 适配上游大库迁移预检（PR `#59972`），并支持 `migrating` 长耗时数据库迁移心跳续租（保障 >30 分钟大库 SQLite 升级不被启动超时误杀）。停服切换前先在旧服在线运行期间完成零停机在线 SQLite 试运行预备份（对齐 PR `#60023` / `#63498` / `#63687`，缩短切服停机窗口），权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离（基于 `node:sqlite` 独占锁与 WAL 折叠实现并发安全快照及原子回滚还原），同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed` 并立即原子销毁试运行 SQLite 临时备份（对齐上游 PR `#54316` 空间释放语义），若在提交前超时或崩溃则自动回滚数据库（同时将故障库转存为 `.retained` 保留副本防丢数据）与版本软链。
 - **就绪与健康探针**：轮询 `GET http://127.0.0.1:3773/.well-known/t3/environment`，同步提取 `environmentId` 与精确的 `sessionCookieName`。
 - **可观测性**：内置固定容量环形日志缓冲（RingBuffer 2000 行）+ `/_t3gw/api/supervisor/logs/stream` SSE 实时流推送；集成一键运行 `t3 doctor --fix` 数据库空间回收。
 
@@ -204,7 +204,7 @@ sequenceDiagram
   - 提供独立危险操作「彻底退出并清除账号授权（`t3 connect logout`）」。
 
 ### 4.6 `ProviderToolchainService`（Agent 生态与 `mise` 工具链）
-- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、**`ACP Registry`**（Kimi / Copilot / Devin 等）、`Pi`、`Kiro`、`Muse`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK、`ACP Registry`（统计 `$T3CODE_HOME/caches/acp-registry/package-installs` 与 `$T3CODE_HOME/tools/<agentId>` 下已安装的 `npx`/`uvx`/二进制受管 Agent）以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
+- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、**`ACP Registry`**（Kimi / Copilot / Devin 等）、`Pi`、`Kiro`、`Muse Code`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK、`ACP Registry`（统计 `$T3CODE_HOME/caches/acp-registry/package-installs` 与 `$T3CODE_HOME/tools/<agentId>` 下已安装的 `npx`/`uvx`/二进制受管 Agent）以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
 - **工作平面出站代理隔离注入**：统一管理出站代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`），仅向 `coder` 工作平面注入并与网关凭据严格物理隔离。
 - **`mise` 多语言工具链面板**：基于底座内置的 `mise` 与 `uv`，在控制台提供 `Go`、`Rust`、`Bun`、`Deno`、`glab` (GitLab)、`fj` (Forgejo)、`gt` (Gitea)、`1password-cli` (`op`) 的状态查看与按需一键持久化安装。
 
@@ -255,8 +255,8 @@ flowchart LR
 ```
 
 - **GitHub Actions 自动编译与 GHCR 发布地址**（[查看 GitHub Container Registry 镜像主页](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)）：
-  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.9` / `:v0.2.9`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
-  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.9-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.10` / `:v0.2.10`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.10-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
   - **动态上游种子缓存击穿（Dynamic `T3_VERSION` Cache-Busting）**：CI 在构建前动态查询 `pingdotgg/t3code` 最新稳定版标签并作为 `T3_VERSION` 构建参数仅注入 `headless` 与 `full` 末级阶段，既保证上游发版时自动刷新内置 T3 Code 种子层，又使共享 `base-dev` 满血底座层缓存 100% 无损复用。
 
 ### 6.2 标准持久化数据卷规划

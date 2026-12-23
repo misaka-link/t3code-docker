@@ -368,7 +368,7 @@ export const zhCN = {
     title: "编码 Agent、隐私遥测、MCP 浏览器与工具链",
     subtitle: "管理 T3 Code 与 Antigravity 遥测开关、双轨浏览器 MCP 以及持久化 CLI 工具链。",
     telemetryTitle: "隐私与遥测防护（默认已为您关闭遥测上报）",
-    disableT3TelemetryLabel: "禁用 T3 Code 自身遥测与链路追踪（下发 /etc/t3code/policy.json 与 DO_NOT_TRACK，同时拦截服务端、桌面端与网页端遥测）",
+    disableT3TelemetryLabel: "强制锁定 T3 Code 遥测为关闭（开启时通过 /etc/t3code/policy.json、T3CODE_TELEMETRY_TIER=off 与 DO_NOT_TRACK=1 全面禁用服务端、桌面端与网页端遥测；关闭后将在 T3 设置中解锁原生 Off / Minimal / Full 三档选择）",
     disableAgyTelemetryLabel: "禁用反重力 (Antigravity) 本地遥测、OpenTelemetry 导出与任务完成反馈调研",
     agyAccountTelemetryHint: "说明：Google Antigravity 个人账号的云端 Enable Telemetry 偏好按官方机制保存在 Google 账号侧（不在本地配置文件），首次登录账号后可在终端运行 agy 输入 /config 或在客户端 Settings → Account 关闭一次即可全端永久生效。",
     browserMcpTitle: "AI 浏览器引擎模式切换",
