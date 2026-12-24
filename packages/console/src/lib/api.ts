@@ -4,6 +4,7 @@ import {
   type BackgroundTaskSummary,
   type BootstrapResponse,
   type BrowserEngineMode,
+  type ClientNetworkDiagnostics,
   type ClientSyncPushRequest,
   type ClientSyncState,
   type ConnectReachability,
@@ -12,9 +13,12 @@ import {
   type DesktopStatus,
   type GatewayPersistedConfig,
   type ProvidersOverview,
+  type PruneVersionsResponse,
+  type RevokeSessionsResult,
   type SnapshotItem,
   type SnapshotScope,
   type SupervisorStatus,
+  type T3ClientSession,
   type TaskLogEntry,
   type UpdateGatewaySettingsRequest,
   type VersionsOverview,
@@ -170,6 +174,11 @@ export const gatewayApi = {
       method: "DELETE",
     }),
 
+  pruneInactiveVersions: () =>
+    requestJson<PruneVersionsResponse>("/versions/prune", {
+      method: "POST",
+    }),
+
   getConnectStatus: () => requestJson<ConnectStatus>("/connect/status"),
 
   checkConnectReachability: () =>
@@ -213,9 +222,11 @@ export const gatewayApi = {
 
   getAccessSessions: () =>
     requestJson<{
-      sessions: Array<{ id: string; label?: string; createdAt?: string; expiresAt?: string }>;
+      sessions: T3ClientSession[];
       pairings: Array<{ id: string; label?: string; expiresAt?: string }>;
       settings: GatewayPersistedConfig;
+      clientNetwork?: ClientNetworkDiagnostics;
+      serverTimeMs?: number;
     }>("/access/sessions"),
 
   createPairingLink: (regenerate = false) =>
@@ -229,6 +240,18 @@ export const gatewayApi = {
       method: "DELETE",
     }),
 
+  revokeSessionsBatch: (sessionIds: string[]) =>
+    requestJson<RevokeSessionsResult>("/access/sessions/revoke-batch", {
+      method: "POST",
+      body: JSON.stringify({ sessionIds }),
+    }),
+
+  pruneIdleSessions: (idleDays: number, includeCloudConnect = false) =>
+    requestJson<RevokeSessionsResult>("/access/sessions/prune-idle", {
+      method: "POST",
+      body: JSON.stringify({ idleDays, includeCloudConnect }),
+    }),
+
   getSyncState: () => requestJson<ClientSyncState>("/sync/state"),
 
   pushSyncState: (input: ClientSyncPushRequest) =>
@@ -238,7 +261,17 @@ export const gatewayApi = {
     }),
 
   updateGatewaySettings: (input: UpdateGatewaySettingsRequest) =>
-    requestJson<{ ok: boolean; config: GatewayPersistedConfig }>("/settings", {
+    requestJson<{
+      ok: boolean;
+      config: GatewayPersistedConfig;
+      clientNetwork?: ClientNetworkDiagnostics;
+      serverTimeMs?: number;
+      immediateSessionPrune?: {
+        revokedCount: number;
+        failedCount: number;
+        remainingAsync: boolean;
+      };
+    }>("/settings", {
       method: "PUT",
       body: JSON.stringify(input),
     }),

@@ -1,6 +1,5 @@
 import * as fs from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
-import * as net from "node:net";
 import type { Duplex } from "node:stream";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,13 +12,26 @@ import { ZodError } from "zod";
 import {
   GATEWAY_ASSETS_PREFIX,
   GATEWAY_INTERNAL_PREFIX,
+  isLoopbackIp,
+  isLoopbackOrPrivateBridgeIp,
+  isTailnetOrCgnatIp,
+  normalizeIpAddress,
+  type ClientIpHeaderMode,
   type GatewayPersistedConfig,
 } from "@t3-docker/shared";
 import {
   GATEWAY_SESSION_COOKIE,
+  filterGuestOnlyCookies,
   stripGatewaySessionCookie,
+  verifyNativeClientWebSocketOrigin,
   verifyWebSocketOrigin,
 } from "./security/auth-service.js";
+import {
+  evaluateIpAccessControl,
+  firstHeaderValue,
+  joinedHeaderValue,
+  resolveRealClientIp,
+} from "./security/client-ip.js";
 import { registerGatewayApiRoutes, type GatewayServices } from "./routes/api-routes.js";
 import { fileExists } from "./utils/atomic-fs.js";
 
@@ -116,10 +128,52 @@ function hasUnsafePathTraversal(rawPathname: string): boolean {
   return segments.some((seg) => seg === ".." || seg === ".");
 }
 
+const NATIVE_CLIENT_WS_PATHS = new Set([
+  "/ws",
+  "/ws/voice",
+  "/api/preview/tunnel",
+  "/api/preview-stream/ws",
+]);
+
+const LOOPBACK_ACL_EXEMPT_PATHS = new Set([
+  "/_t3gw/healthz",
+  "/_t3gw/internal/desktop-wake",
+  "/_t3gw/internal/desktop-launch",
+]);
+
+function isGuestSharingPath(pathname: string, method = "GET"): boolean {
+  if (hasUnsafePathTraversal(pathname)) {
+    return false;
+  }
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  const upperMethod = method.toUpperCase();
+  const isGuestSubpath =
+    (decoded.startsWith("/api/guest/") && decoded.length > "/api/guest/".length) ||
+    (decoded.startsWith("/guest/") && decoded.length > "/guest/".length) ||
+    (decoded.startsWith("/share/") && decoded.length > "/share/".length);
+  if (isGuestSubpath) {
+    return true;
+  }
+  // Allow read-only static Vite SPA bundles needed to render guest pages
+  if (
+    (upperMethod === "GET" || upperMethod === "HEAD") &&
+    decoded.startsWith("/assets/") &&
+    decoded.length > "/assets/".length
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Determines whether a request pathname may bypass the gateway cookie gate when
  * the administrator has explicitly enabled public webhooks, guest thread sharing,
- * or external agent MCP OAuth 2.1 / Streamable HTTP passthrough.
+ * external agent MCP OAuth 2.1 / Streamable HTTP passthrough, or native T3 client passthrough.
  * Always rejects path traversal, fragments (`#`), encoded slashes (`%2f`), double-encoding
  * (`%25*`), repeated slashes (`//`), and never matches gateway/admin/VNC routes.
  */
@@ -127,6 +181,9 @@ export function isPublicPassthroughPath(
   pathname: string,
   cfg: Pick<GatewayPersistedConfig, "allowPublicWebhooks" | "allowGuestSharing"> & {
     readonly allowExternalMcp?: GatewayPersistedConfig["allowExternalMcp"] | undefined;
+    readonly allowNativeClientPassthrough?:
+      | GatewayPersistedConfig["allowNativeClientPassthrough"]
+      | undefined;
   },
   method = "GET",
 ): boolean {
@@ -153,22 +210,8 @@ export function isPublicPassthroughPath(
     }
   }
 
-  if (cfg.allowGuestSharing) {
-    const isGuestSubpath =
-      (decoded.startsWith("/api/guest/") && decoded.length > "/api/guest/".length) ||
-      (decoded.startsWith("/guest/") && decoded.length > "/guest/".length) ||
-      (decoded.startsWith("/share/") && decoded.length > "/share/".length);
-    if (isGuestSubpath) {
-      return true;
-    }
-    // Allow read-only static Vite SPA bundles needed to render guest pages
-    if (
-      (upperMethod === "GET" || upperMethod === "HEAD") &&
-      decoded.startsWith("/assets/") &&
-      decoded.length > "/assets/".length
-    ) {
-      return true;
-    }
+  if (cfg.allowGuestSharing && isGuestSharingPath(pathname, method)) {
+    return true;
   }
 
   if (cfg.allowExternalMcp) {
@@ -203,60 +246,72 @@ export function isPublicPassthroughPath(
     }
   }
 
+  if (cfg.allowNativeClientPassthrough) {
+    if (
+      ["GET", "HEAD", "OPTIONS"].includes(upperMethod) &&
+      (decoded === "/.well-known/t3/environment" ||
+        decoded === "/.well-known/oauth-protected-resource" ||
+        decoded === "/.well-known/oauth-protected-resource/mcp" ||
+        decoded === "/.well-known/oauth-authorization-server" ||
+        decoded === "/oauth/mcp/authorize")
+    ) {
+      return true;
+    }
+
+    if (
+      ["POST", "OPTIONS"].includes(upperMethod) &&
+      (decoded === "/oauth/token" ||
+        decoded === "/oauth/mcp/register" ||
+        decoded === "/oauth/mcp/approval" ||
+        decoded === "/oauth/mcp/decision" ||
+        decoded === "/oauth/mcp/token" ||
+        decoded === "/oauth/mcp/revoke")
+    ) {
+      return true;
+    }
+
+    if (
+      ["GET", "POST", "DELETE", "HEAD", "OPTIONS"].includes(upperMethod) &&
+      (decoded === "/mcp" ||
+        (decoded.startsWith("/mcp/up/") && decoded.length > "/mcp/up/".length))
+    ) {
+      return true;
+    }
+
+    const lowerDecoded = decoded.toLowerCase();
+    if (
+      ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].includes(upperMethod) &&
+      decoded.startsWith("/api/") &&
+      decoded.length > "/api/".length &&
+      lowerDecoded !== "/api/hooks" &&
+      !lowerDecoded.startsWith("/api/hooks/") &&
+      lowerDecoded !== "/api/guest" &&
+      !lowerDecoded.startsWith("/api/guest/")
+    ) {
+      return true;
+    }
+  }
+
   return false;
 }
 
-function firstHeaderValue(value: string | string[] | undefined): string | undefined {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value) && value.length > 0) return value[0];
-  return undefined;
+export function isNativeClientWebSocketPath(pathname: string): boolean {
+  if (hasUnsafePathTraversal(pathname)) {
+    return false;
+  }
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  return NATIVE_CLIENT_WS_PATHS.has(decoded);
 }
 
 function isValidPortSuffix(portStr: string): boolean {
   if (!/^\d{1,5}$/.test(portStr)) return false;
   const port = Number.parseInt(portStr, 10);
   return port >= 1 && port <= 65535;
-}
-
-function normalizeIpLiteral(raw: string | undefined): string | null {
-  if (!raw) return null;
-  let candidate = raw.trim();
-  if (!candidate) return null;
-
-  // Support `[IPv6]` and `[IPv6]:port` emitted by Envoy / Azure App Gateway / IIS ARR
-  if (candidate.startsWith("[")) {
-    const closeIdx = candidate.indexOf("]");
-    if (closeIdx <= 1) return null;
-    const suffix = candidate.slice(closeIdx + 1);
-    if (suffix !== "") {
-      if (!suffix.startsWith(":") || !isValidPortSuffix(suffix.slice(1))) {
-        return null;
-      }
-    }
-    candidate = candidate.slice(1, closeIdx).trim();
-  } else {
-    // Support single-colon `IPv4:port` without touching unbracketed multi-colon IPv6
-    const firstColon = candidate.indexOf(":");
-    if (firstColon > 0 && firstColon === candidate.lastIndexOf(":")) {
-      const hostPart = candidate.slice(0, firstColon);
-      const portPart = candidate.slice(firstColon + 1);
-      if (net.isIPv4(hostPart) && isValidPortSuffix(portPart)) {
-        candidate = hostPart;
-      }
-    }
-  }
-
-  const zoneIdx = candidate.indexOf("%");
-  if (zoneIdx > 0) {
-    candidate = candidate.slice(0, zoneIdx);
-  }
-  if (/^::ffff:/i.test(candidate)) {
-    const v4Candidate = candidate.slice(7);
-    if (net.isIPv4(v4Candidate)) {
-      return v4Candidate;
-    }
-  }
-  return net.isIP(candidate) !== 0 ? candidate : null;
 }
 
 function extractHostnameFromHostHeader(hostHeader: string | undefined): string {
@@ -286,51 +341,15 @@ function extractHostnameFromHostHeader(hostHeader: string | undefined): string {
 function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
   const hostname = extractHostnameFromHostHeader(hostHeader);
   if (!hostname) return false;
-  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "::1") {
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) {
     return true;
   }
-  return net.isIPv4(hostname) && hostname.startsWith("127.");
+  return isLoopbackIp(hostname);
 }
 
-function isPureLoopbackIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    return ip.startsWith("127.");
-  }
-  if (net.isIPv6(ip)) {
-    const lower = ip.toLowerCase();
-    return lower === "::1" || lower === "0:0:0:0:0:0:0:1";
-  }
-  return false;
-}
-
-function isTailnetIpv6(ipLower: string): boolean {
-  return ipLower.startsWith("fd7a:115c:a1e0:");
-}
-
-function isLoopbackOrPrivateBridgeIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
-    const a = parts[0] ?? -1;
-    const b = parts[1] ?? -1;
-    return (
-      a === 127 ||
-      a === 10 ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    );
-  }
-  if (net.isIPv6(ip)) {
-    const lower = ip.toLowerCase();
-    if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return true;
-    if (isTailnetIpv6(lower)) return false;
-    if (lower.startsWith(":")) return false;
-    const firstChunk = lower.split(":")[0] ?? "";
-    const firstHextet = Number.parseInt(firstChunk, 16);
-    if (!Number.isFinite(firstHextet)) return false;
-    // RFC 4193 Unique Local (`fc00::/7`, e.g. Docker IPv6 bridge) or Link-Local (`fe80::/10`)
-    return (firstHextet & 0xfe00) === 0xfc00 || (firstHextet & 0xffc0) === 0xfe80;
-  }
-  return false;
+function isDockerBridgeOrLoopback(ip: string): boolean {
+  // Tailscale IPv6 (`fd7a:115c:a1e0::/48`) lies inside `fc00::/7` but is a remote Tailnet IP, not a Docker bridge.
+  return isLoopbackOrPrivateBridgeIp(ip) && !isTailnetOrCgnatIp(ip);
 }
 
 export interface UpstreamT3ForwardedHeaders {
@@ -355,8 +374,17 @@ export function computeUpstreamT3ForwardedHeaders(input: {
   readonly headers: IncomingMessage["headers"];
   readonly trustProxy: boolean;
   readonly publicUrl?: string | undefined;
+  readonly clientIpHeader?: ClientIpHeaderMode | undefined;
+  readonly trustedProxies?: readonly string[] | undefined;
 }): UpstreamT3ForwardedHeaders {
-  const peerIp = normalizeIpLiteral(input.remoteAddress) ?? "127.0.0.1";
+  const realClient = resolveRealClientIp({
+    remoteAddress: input.remoteAddress,
+    headers: input.headers,
+    trustProxy: input.trustProxy,
+    clientIpHeader: input.clientIpHeader,
+    trustedProxies: input.trustedProxies,
+  });
+  const peerIp = realClient.peerIp;
   const hostHeader = firstHeaderValue(input.headers.host)?.trim() || undefined;
   let httpsPublicUrlHost: string | null = null;
   if (input.publicUrl) {
@@ -369,25 +397,41 @@ export function computeUpstreamT3ForwardedHeaders(input: {
       httpsPublicUrlHost = null;
     }
   }
-  const cfConnectingIp = normalizeIpLiteral(firstHeaderValue(input.headers["cf-connecting-ip"]));
+  const rawCfConnectingIp = joinedHeaderValue(input.headers["cf-connecting-ip"]);
+  const cfConnectingIp = rawCfConnectingIp
+    ? normalizeIpAddress(
+        rawCfConnectingIp
+          .split(",")
+          .map((token) => token.trim())
+          .filter((token) => token.length > 0)
+          .at(-1),
+      )
+    : null;
   const hasCloudflareTunnel =
     input.headers["cf-ray"] !== undefined || input.headers["cf-connecting-ip"] !== undefined;
 
   const nonDirectFallbackForPeer = (ip: string): string => {
-    if (hasCloudflareTunnel && cfConnectingIp !== null && !isPureLoopbackIp(cfConnectingIp)) {
+    if (
+      hasCloudflareTunnel &&
+      cfConnectingIp !== null &&
+      !isLoopbackIp(cfConnectingIp) &&
+      !isTailnetOrCgnatIp(cfConnectingIp)
+    ) {
       return cfConnectingIp;
     }
     // Under `--network=host`, a local reverse proxy / tunnel connecting from `127.0.0.1` with a
     // non-loopback `Host` (e.g. `t3.example.com`) must not emit `X-Forwarded-For: 127.0.0.1`,
     // which upstream `isDirectRouteRequest` (host-agnostic) would misclassify as direct loopback.
-    return isPureLoopbackIp(ip) ? "0.0.0.0" : ip;
+    // Also fail-closed to `0.0.0.0` when `ip` is empty (missing/unparseable peer socket).
+    return !ip || isLoopbackIp(ip) ? "0.0.0.0" : ip;
   };
 
-  if (!input.trustProxy) {
+  // When trustProxy is off OR the TCP peer is not a trusted proxy, ignore all forwarded headers.
+  if (!input.trustProxy || !realClient.trustedPeer) {
     const isDockerHostLoopback =
       !hasCloudflareTunnel &&
       isLoopbackHostHeader(hostHeader) &&
-      isLoopbackOrPrivateBridgeIp(peerIp);
+      isDockerBridgeOrLoopback(peerIp);
     const effectiveHost = (hostHeader ?? "").toLowerCase().replace(/:443$/, "");
     const xForwardedProto: "http" | "https" =
       httpsPublicUrlHost !== null && httpsPublicUrlHost === effectiveHost ? "https" : "http";
@@ -398,60 +442,47 @@ export function computeUpstreamT3ForwardedHeaders(input: {
     };
   }
 
-  const rawProto = firstHeaderValue(input.headers["x-forwarded-proto"])
-    ?.split(",")[0]
-    ?.trim()
-    .toLowerCase();
-  const rawForwardedHost = firstHeaderValue(input.headers["x-forwarded-host"])
-    ?.split(",")[0]
-    ?.trim();
+  const rawForwardedHost = realClient.xForwardedHost;
   const forwardedHost = rawForwardedHost || hostHeader || null;
   const effectiveHost = (forwardedHost ?? hostHeader ?? "").toLowerCase().replace(/:443$/, "");
   const xForwardedProto: "http" | "https" =
-    rawProto === "https" ||
-    rawProto === "wss" ||
+    realClient.xForwardedProto === "https" ||
     (httpsPublicUrlHost !== null && httpsPublicUrlHost === effectiveHost)
       ? "https"
       : "http";
-
-  const rawXff = Array.isArray(input.headers["x-forwarded-for"])
-    ? input.headers["x-forwarded-for"].join(",")
-    : input.headers["x-forwarded-for"];
-
-  let candidateChain: string[] = [];
-  let hadMalformedXff = false;
-  if (typeof rawXff === "string" && rawXff.trim()) {
-    const parts = rawXff.split(",").map((p) => p.trim()).filter(Boolean);
-    const rightmostValid = parts.length > 0 ? normalizeIpLiteral(parts[parts.length - 1]) : null;
-    // Never accept an X-Forwarded-For header whose rightmost token is malformed: otherwise stripping
-    // trailing garbage could promote an attacker-controlled leftmost token, and falling through to
-    // client-supplied X-Real-IP / X-Forwarded-Host could spoof direct-route classification.
-    if (rightmostValid !== null) {
-      candidateChain = parts
-        .map((p) => normalizeIpLiteral(p))
-        .filter((ip): ip is string => ip !== null);
-    } else {
-      hadMalformedXff = true;
-    }
-  }
-
-  if (candidateChain.length === 0 && !hadMalformedXff) {
-    const realIp = normalizeIpLiteral(firstHeaderValue(input.headers["x-real-ip"]));
-    if (realIp !== null) {
-      candidateChain = [realIp];
-    }
-  }
 
   const hasConsistentLoopbackHost =
     isLoopbackHostHeader(hostHeader) &&
     (!rawForwardedHost || isLoopbackHostHeader(rawForwardedHost));
 
+  const mode: ClientIpHeaderMode = input.clientIpHeader ?? "auto";
+  const hasExplicitTrustedProxies =
+    input.trustedProxies !== undefined && input.trustedProxies.length > 0;
+  const isExplicitSingleIpMode =
+    mode === "cf-connecting-ip" || mode === "true-client-ip" || mode === "x-real-ip";
+
+  let candidateChain: string[] = [];
+  if (
+    isExplicitSingleIpMode &&
+    (realClient.source === "cf-connecting-ip" ||
+      realClient.source === "true-client-ip" ||
+      realClient.source === "x-real-ip")
+  ) {
+    candidateChain = [realClient.ip];
+  } else if (hasExplicitTrustedProxies && realClient.source !== "socket") {
+    candidateChain = [realClient.ip];
+  } else if (realClient.xffChain.length > 0) {
+    candidateChain = [...realClient.xffChain];
+  } else if (realClient.source === "x-real-ip") {
+    candidateChain = [realClient.ip];
+  }
+
   if (candidateChain.length > 0) {
     const isLocalLoopbackChain =
       !hasCloudflareTunnel &&
-      !hadMalformedXff &&
+      !realClient.malformedHeader &&
       hasConsistentLoopbackHost &&
-      candidateChain.every((ip) => isLoopbackOrPrivateBridgeIp(ip));
+      candidateChain.every((ip) => isDockerBridgeOrLoopback(ip));
     if (isLocalLoopbackChain) {
       return {
         xForwardedFor: null,
@@ -461,7 +492,7 @@ export function computeUpstreamT3ForwardedHeaders(input: {
     }
     const lastIdx = candidateChain.length - 1;
     const rightmost = candidateChain[lastIdx]!;
-    if (isPureLoopbackIp(rightmost) && (!hasConsistentLoopbackHost || hasCloudflareTunnel)) {
+    if (isLoopbackIp(rightmost) && (!hasConsistentLoopbackHost || hasCloudflareTunnel)) {
       candidateChain[lastIdx] = nonDirectFallbackForPeer(rightmost);
     }
     return {
@@ -473,9 +504,9 @@ export function computeUpstreamT3ForwardedHeaders(input: {
 
   const isDirectFallbackLoopback =
     !hasCloudflareTunnel &&
-    !hadMalformedXff &&
+    !realClient.malformedHeader &&
     hasConsistentLoopbackHost &&
-    isLoopbackOrPrivateBridgeIp(peerIp);
+    isDockerBridgeOrLoopback(peerIp);
 
   return {
     xForwardedFor: isDirectFallbackLoopback ? null : nonDirectFallbackForPeer(peerIp),
@@ -550,6 +581,151 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
 
   const { sseTracker, taskManager } = registerGatewayApiRoutes(app, services);
 
+  type ProxyCookieMode = "strip-all" | "guest-only" | "strip-gateway-only";
+  interface PrecomputedProxyHeaders {
+    readonly cookie: string | undefined;
+    readonly removeXRealIp: boolean;
+    readonly xForwardedFor: string | null;
+    readonly xForwardedProto: "http" | "https";
+    readonly xForwardedHost: string | null;
+  }
+
+  const authenticatedGatewayRequests = new WeakSet<IncomingMessage>();
+  const precomputedProxyHeaders = new WeakMap<IncomingMessage, PrecomputedProxyHeaders>();
+
+  // Bounded per-IP ACL rejection log rate limiter (max 1024 entries, 30s window)
+  // so scanner bursts cannot flood the 2000-line supervisor log ring buffer.
+  const ACL_LOG_WINDOW_MS = 30_000;
+  const ACL_LOG_MAX_ENTRIES = 1024;
+  const aclLogBuckets = new Map<string, { lastLoggedAt: number; suppressed: number }>();
+  const logAclBlock = (ipKey: string, message: string): void => {
+    const now = Date.now();
+    const existing = aclLogBuckets.get(ipKey);
+    if (existing) {
+      if (now - existing.lastLoggedAt < ACL_LOG_WINDOW_MS) {
+        existing.suppressed += 1;
+        return;
+      }
+      const suppressedCount = existing.suppressed;
+      existing.lastLoggedAt = now;
+      existing.suppressed = 0;
+      aclLogBuckets.delete(ipKey);
+      aclLogBuckets.set(ipKey, existing);
+      const suffix = suppressedCount > 0 ? ` (suppressed ${suppressedCount} repeats)` : "";
+      services.supervisor.logs.push("system", `${message}${suffix}`);
+      return;
+    }
+
+    if (aclLogBuckets.size >= ACL_LOG_MAX_ENTRIES) {
+      for (const [k, v] of aclLogBuckets) {
+        if (now - v.lastLoggedAt >= ACL_LOG_WINDOW_MS) {
+          aclLogBuckets.delete(k);
+        }
+        if (aclLogBuckets.size < ACL_LOG_MAX_ENTRIES) break;
+      }
+      if (aclLogBuckets.size >= ACL_LOG_MAX_ENTRIES) {
+        const oldestKey = aclLogBuckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          aclLogBuckets.delete(oldestKey);
+        }
+      }
+    }
+
+    aclLogBuckets.set(ipKey, { lastLoggedAt: now, suppressed: 0 });
+    services.supervisor.logs.push("system", message);
+  };
+
+  /**
+   * Synchronously sanitizes `Cookie`, `Forwarded`, `X-Real-IP`, and `X-Forwarded-*`
+   * directly on `rawReq.headers` BEFORE `http-proxy` builds `outgoing.headers`.
+   *
+   * Critical defense against `http-proxy@1.18.1` skipping the `proxyReq` event when
+   * `Expect: 100-continue` is present, and against `rawReq.socket?.remoteAddress`
+   * turning `undefined` after async socket teardown.
+   */
+  const sanitizeProxyHeadersInPlace = (
+    rawReq: IncomingMessage,
+    mode: "t3" | "vnc",
+    options: {
+      readonly cfg: GatewayPersistedConfig;
+      readonly capturedRemoteAddress: string | undefined;
+      readonly cookieMode: ProxyCookieMode;
+    },
+  ): void => {
+    const rawCookieHeader = rawReq.headers.cookie;
+    const rawCookieStr = Array.isArray(rawCookieHeader)
+      ? rawCookieHeader.join("; ")
+      : rawCookieHeader;
+
+    let nextCookie: string | undefined;
+    if (mode === "vnc" || options.cookieMode === "strip-all") {
+      nextCookie = undefined;
+    } else if (options.cookieMode === "guest-only") {
+      nextCookie = filterGuestOnlyCookies(rawCookieStr);
+    } else {
+      nextCookie = stripGatewaySessionCookie(rawCookieStr);
+    }
+
+    const realClient = resolveRealClientIp({
+      remoteAddress: options.capturedRemoteAddress,
+      headers: rawReq.headers,
+      trustProxy: options.cfg.trustProxy,
+      clientIpHeader: options.cfg.clientIpHeader,
+      trustedProxies: options.cfg.trustedProxies,
+    });
+
+    let precomputed: PrecomputedProxyHeaders;
+    if (mode === "t3") {
+      const fwd = computeUpstreamT3ForwardedHeaders({
+        remoteAddress: options.capturedRemoteAddress,
+        headers: rawReq.headers,
+        trustProxy: options.cfg.trustProxy,
+        publicUrl: options.cfg.publicUrl,
+        clientIpHeader: options.cfg.clientIpHeader,
+        trustedProxies: options.cfg.trustedProxies,
+      });
+      precomputed = {
+        cookie: nextCookie,
+        removeXRealIp: !options.cfg.trustProxy || !realClient.trustedPeer || realClient.malformedHeader,
+        xForwardedFor: fwd.xForwardedFor,
+        xForwardedProto: fwd.xForwardedProto,
+        xForwardedHost: fwd.xForwardedHost,
+      };
+    } else {
+      precomputed = {
+        cookie: undefined,
+        removeXRealIp: true,
+        xForwardedFor: realClient.ip || null,
+        xForwardedProto: realClient.xForwardedProto ?? "http",
+        xForwardedHost:
+          realClient.xForwardedHost ?? firstHeaderValue(rawReq.headers.host)?.trim() ?? null,
+      };
+    }
+
+    precomputedProxyHeaders.set(rawReq, precomputed);
+
+    if (precomputed.cookie) {
+      rawReq.headers.cookie = precomputed.cookie;
+    } else {
+      delete rawReq.headers.cookie;
+    }
+    delete rawReq.headers.forwarded;
+    if (precomputed.removeXRealIp) {
+      delete rawReq.headers["x-real-ip"];
+    }
+    if (precomputed.xForwardedFor !== null) {
+      rawReq.headers["x-forwarded-for"] = precomputed.xForwardedFor;
+    } else {
+      delete rawReq.headers["x-forwarded-for"];
+    }
+    rawReq.headers["x-forwarded-proto"] = precomputed.xForwardedProto;
+    if (precomputed.xForwardedHost !== null) {
+      rawReq.headers["x-forwarded-host"] = precomputed.xForwardedHost;
+    } else {
+      delete rawReq.headers["x-forwarded-host"];
+    }
+  };
+
   const t3Proxy = httpProxy.createProxyServer({
     target: services.supervisor.upstreamUrl,
     ws: true,
@@ -559,11 +735,12 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
   const vncProxy = httpProxy.createProxyServer({
     target: services.desktopSupervisor.novncUpstreamUrl,
     ws: true,
-    xfwd: true,
+    xfwd: false,
   });
 
-  // Never leak `t3gw_session` to unprivileged workers, and set explicit verified X-Forwarded-* headers
-  const prepareT3ProxyReq = (
+  // Secondary belt-and-suspenders enforcement using the precomputed WeakMap snapshot
+  // (never re-reads mutated `rawReq.headers`, remains 100% idempotent).
+  const applyPrecomputedProxyHeaders = (
     proxyReq: {
       getHeader: (name: string) => unknown;
       setHeader: (name: string, value: string) => void;
@@ -571,6 +748,31 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     },
     rawReq: IncomingMessage,
   ) => {
+    const precomputed = precomputedProxyHeaders.get(rawReq);
+    if (precomputed) {
+      if (precomputed.cookie) {
+        proxyReq.setHeader("cookie", precomputed.cookie);
+      } else {
+        proxyReq.removeHeader("cookie");
+      }
+      proxyReq.removeHeader("forwarded");
+      if (precomputed.removeXRealIp) {
+        proxyReq.removeHeader("x-real-ip");
+      }
+      if (precomputed.xForwardedFor !== null) {
+        proxyReq.setHeader("x-forwarded-for", precomputed.xForwardedFor);
+      } else {
+        proxyReq.removeHeader("x-forwarded-for");
+      }
+      proxyReq.setHeader("x-forwarded-proto", precomputed.xForwardedProto);
+      if (precomputed.xForwardedHost !== null) {
+        proxyReq.setHeader("x-forwarded-host", precomputed.xForwardedHost);
+      } else {
+        proxyReq.removeHeader("x-forwarded-host");
+      }
+      return;
+    }
+
     const rawCookie = proxyReq.getHeader("cookie");
     const cookieStr = Array.isArray(rawCookie)
       ? rawCookie.join("; ")
@@ -583,38 +785,11 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     } else {
       proxyReq.removeHeader("cookie");
     }
-
-    const cfg = services.configStore.get();
-    const fwd = computeUpstreamT3ForwardedHeaders({
-      remoteAddress: rawReq.socket?.remoteAddress,
-      headers: rawReq.headers,
-      trustProxy: cfg.trustProxy,
-      publicUrl: cfg.publicUrl,
-    });
-    proxyReq.removeHeader("forwarded");
-    if (!cfg.trustProxy) {
-      proxyReq.removeHeader("x-real-ip");
-    }
-    if (fwd.xForwardedFor !== null) {
-      proxyReq.setHeader("x-forwarded-for", fwd.xForwardedFor);
-    } else {
-      proxyReq.removeHeader("x-forwarded-for");
-    }
-    proxyReq.setHeader("x-forwarded-proto", fwd.xForwardedProto);
-    if (fwd.xForwardedHost !== null) {
-      proxyReq.setHeader("x-forwarded-host", fwd.xForwardedHost);
-    } else {
-      proxyReq.removeHeader("x-forwarded-host");
-    }
   };
-  t3Proxy.on("proxyReq", prepareT3ProxyReq);
-  t3Proxy.on("proxyReqWs", prepareT3ProxyReq);
-
-  const dropCookiesOnVncProxyReq = (proxyReq: { removeHeader: (name: string) => void }) => {
-    proxyReq.removeHeader("cookie");
-  };
-  vncProxy.on("proxyReq", dropCookiesOnVncProxyReq);
-  vncProxy.on("proxyReqWs", dropCookiesOnVncProxyReq);
+  t3Proxy.on("proxyReq", applyPrecomputedProxyHeaders);
+  t3Proxy.on("proxyReqWs", applyPrecomputedProxyHeaders);
+  vncProxy.on("proxyReq", applyPrecomputedProxyHeaders);
+  vncProxy.on("proxyReqWs", applyPrecomputedProxyHeaders);
 
   t3Proxy.on("error", (_err, req, res) => {
     if (res && "writeHead" in res && !res.headersSent) {
@@ -625,9 +800,7 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
         return;
       }
       const cfg = services.configStore.get();
-      const cookies = parseCookiesFromHeader(req?.headers?.cookie);
-      const hasGwSession =
-        services.authService.verifySessionToken(cookies[GATEWAY_SESSION_COOKIE]) !== null;
+      const hasGwSession = req ? authenticatedGatewayRequests.has(req) : false;
       const html = buildUpstreamStartingHtml(cfg.locale, cfg.adminPath, hasGwSession);
       res.writeHead(502, { "Content-Type": "text/html; charset=utf-8" });
       res.end(html);
@@ -662,36 +835,115 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
   // Dispatch adminPath, vncPath, and T3 Code upstream in `onRequest` BEFORE Fastify parses `req.raw`
   // so POST/PUT bodies (`/api/auth/*`, `/oauth/token`, `/mcp`, uploads) stream intact to `t3Proxy`.
   app.addHook("onRequest", async (req, reply) => {
+    const capturedRemoteAddress = req.raw.socket?.remoteAddress;
     const rawUrl = req.raw.url ?? "/";
     const pathname = rawUrl.split("?")[0] ?? "/";
+    const cfg = services.configStore.get();
+
+    const realClient = resolveRealClientIp({
+      remoteAddress: capturedRemoteAddress,
+      headers: req.headers,
+      trustProxy: cfg.trustProxy,
+      clientIpHeader: cfg.clientIpHeader,
+      trustedProxies: cfg.trustedProxies,
+    });
+    const gwSession = services.authService.verifySessionToken(req.cookies[GATEWAY_SESSION_COOKIE]);
+    const setupRequired = services.authService.isSetupRequired();
+
+    const isGatewayInternal =
+      pathname === GATEWAY_INTERNAL_PREFIX || pathname.startsWith(`${GATEWAY_INTERNAL_PREFIX}/`);
+    const isAdminRoute =
+      pathname === cfg.adminPath || pathname.startsWith(`${cfg.adminPath}/`);
+    const allowPassthrough =
+      !isGatewayInternal &&
+      !isAdminRoute &&
+      !setupRequired &&
+      isPublicPassthroughPath(pathname, cfg, req.method);
+
+    // 0. Gateway IP Access Control (genuine direct loopback healthz & internal desktop hooks are exempt)
+    const isLoopbackExempt =
+      LOOPBACK_ACL_EXEMPT_PATHS.has(pathname) &&
+      isLoopbackIp(realClient.peerIp) &&
+      isLoopbackIp(realClient.ip) &&
+      !realClient.hasProxyHeaders &&
+      !realClient.malformedHeader;
+    if (!isLoopbackExempt) {
+      const acl = evaluateIpAccessControl({
+        resolvedIp: realClient.ip,
+        peerIp: realClient.peerIp,
+        source: realClient.source,
+        hasProxyHeaders: realClient.hasProxyHeaders,
+        malformedHeader: realClient.malformedHeader,
+        config: cfg.ipAccessControl,
+        isAuthenticatedGatewaySession: gwSession !== null,
+        isPassthroughRoute: allowPassthrough,
+      });
+      if (!acl.allowed) {
+        const displayIp = realClient.ip || "unknown";
+        const displayPeer = realClient.peerIp || "unknown";
+        logAclBlock(
+          displayIp,
+          `[security] Blocked HTTP ${req.method} ${pathname} from ${displayIp} (peer=${displayPeer}, reason=${acl.reason})`,
+        );
+        return reply.code(403).send({
+          ok: false,
+          code: "IP_ACCESS_DENIED",
+          error: "Access denied by gateway IP policy.",
+        });
+      }
+    }
 
     // 1. Let Fastify handle internal `/_t3gw/*` routes & static assets normally
-    if (pathname === GATEWAY_INTERNAL_PREFIX || pathname.startsWith(`${GATEWAY_INTERNAL_PREFIX}/`)) {
+    if (isGatewayInternal) {
       return;
     }
 
-    const cfg = services.configStore.get();
-
     // 2. Dynamic Admin Console SPA (`adminPath` & subroutes)
-    if (pathname === cfg.adminPath || pathname.startsWith(`${cfg.adminPath}/`)) {
+    if (isAdminRoute) {
       return serveConsoleIndexHtml(reply);
     }
 
     // 3. Enforce Gateway Setup / Authentication Gate before VNC or T3 WebUI
     // Optional opt-in passthrough for upstream self-authenticated public routes
     // (Scheduled Task Webhooks `/api/hooks/:hookId/:token`, Guest Sharing `/api/guest/*`,
-    // and External Agent MCP OAuth 2.1 / Streamable HTTP `/mcp`, `/oauth/mcp/*`),
+    // External Agent MCP OAuth 2.1 `/mcp`, `/oauth/mcp/*`, and Native T3 Client Passthrough),
     // only active after initial gateway setup is completed.
-    const gwSession = services.authService.verifySessionToken(req.cookies[GATEWAY_SESSION_COOKIE]);
     const acceptsHtml = (req.headers.accept ?? "").includes("text/html");
-    const setupRequired = services.authService.isSetupRequired();
-    const allowPassthrough = !setupRequired && isPublicPassthroughPath(pathname, cfg, req.method);
 
     if (setupRequired || (!gwSession && !allowPassthrough)) {
       if (req.method === "GET" && acceptsHtml) {
         return reply.redirect(`${cfg.adminPath}?next=${encodeURIComponent(rawUrl)}`);
       }
       return reply.code(401).send({ ok: false, code: "UNAUTHORIZED", error: "Gateway authentication required." });
+    }
+
+    if (gwSession) {
+      authenticatedGatewayRequests.add(req.raw);
+    }
+
+    // Determine cookie sanitization mode before proxying:
+    // - Authenticated gateway session: strip only `t3gw_session`, preserve upstream T3 cookies.
+    // - Unauthenticated same-origin guest-sharing route: allow ONLY `t3_guest_*` cookies.
+    // - ALL other unauthenticated passthrough routes: strip ALL cookies unconditionally
+    //   (prevents stale/ambient `t3_session_*` cookies from bypassing gateway auth!).
+    let cookieMode: ProxyCookieMode = "strip-gateway-only";
+    if (!gwSession && allowPassthrough) {
+      const secFetchSite = firstHeaderValue(req.headers["sec-fetch-site"])?.trim().toLowerCase();
+      const isCrossOrSameSite = secFetchSite === "cross-site" || secFetchSite === "same-site";
+      const originMatchesSameOrigin =
+        !req.headers.origin ||
+        verifyWebSocketOrigin({
+          originHeader: req.headers.origin,
+          hostHeader: req.headers.host,
+          ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+          forwardedHost: realClient.xForwardedHost,
+        });
+      const isSameOriginGuestRoute =
+        cfg.allowGuestSharing &&
+        isGuestSharingPath(pathname, req.method) &&
+        !isCrossOrSameSite &&
+        originMatchesSameOrigin;
+      cookieMode = isSameOriginGuestRoute ? "guest-only" : "strip-all";
     }
 
     // 4. Dynamic On-Demand VNC Desktop (`vncPath`) — never bypassed by passthrough
@@ -722,6 +974,11 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
 
       reply.hijack();
       req.raw.url = rawUrl.slice(cfg.vncPath.length) || "/";
+      sanitizeProxyHeadersInPlace(req.raw, "vnc", {
+        cfg,
+        capturedRemoteAddress,
+        cookieMode: "strip-all",
+      });
       vncProxy.web(req.raw, reply.raw);
       return;
     }
@@ -744,11 +1001,11 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
         services.supervisor.getSessionCookieName(),
       )
     ) {
-      const proto =
-        cfg.trustProxy && typeof req.headers["x-forwarded-proto"] === "string"
-          ? req.headers["x-forwarded-proto"].split(",")[0]!.trim()
-          : "http";
-      const host = req.headers.host ?? `localhost:${services.gatewayEnv.PROXY_PORT}`;
+      const proto = realClient.xForwardedProto ?? "http";
+      const host =
+        realClient.xForwardedHost ??
+        firstHeaderValue(req.headers.host)?.trim() ??
+        `localhost:${services.gatewayEnv.PROXY_PORT}`;
       const publicOrigin = cfg.publicUrl ? cfg.publicUrl.replace(/\/$/, "") : `${proto}://${host}`;
 
       const bridgeRes = await services.authBridge
@@ -760,6 +1017,11 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
     }
 
     reply.hijack();
+    sanitizeProxyHeadersInPlace(req.raw, "t3", {
+      cfg,
+      capturedRemoteAddress,
+      cookieMode,
+    });
     t3Proxy.web(req.raw, reply.raw);
   });
 
@@ -769,30 +1031,94 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
 
   // Raw HTTP Server Upgrade handler for both VNC Websockify & T3 Code WebUI WebSockets
   const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const capturedRemoteAddress = req.socket?.remoteAddress;
     const cfg = services.configStore.get();
-    const originOk = verifyWebSocketOrigin({
-      originHeader: req.headers.origin,
-      hostHeader: req.headers.host,
-      ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+    const rawUrl = req.url ?? "/";
+    const pathname = rawUrl.split("?")[0] ?? "/";
+
+    const realClient = resolveRealClientIp({
+      remoteAddress: capturedRemoteAddress,
+      headers: req.headers,
+      trustProxy: cfg.trustProxy,
+      clientIpHeader: cfg.clientIpHeader,
+      trustedProxies: cfg.trustedProxies,
     });
-    if (!originOk) {
+
+    const cookies = parseCookiesFromHeader(req.headers.cookie);
+    const gwSession = services.authService.verifySessionToken(cookies[GATEWAY_SESSION_COOKIE]);
+    const setupRequired = services.authService.isSetupRequired();
+    const isVncRoute = pathname === cfg.vncPath || pathname.startsWith(`${cfg.vncPath}/`);
+    const allowNativeWs =
+      !setupRequired &&
+      !isVncRoute &&
+      cfg.allowNativeClientPassthrough &&
+      isNativeClientWebSocketPath(pathname);
+
+    // 1. Evaluate Gateway IP Access Control FIRST before auth / upgrade
+    const acl = evaluateIpAccessControl({
+      resolvedIp: realClient.ip,
+      peerIp: realClient.peerIp,
+      source: realClient.source,
+      hasProxyHeaders: realClient.hasProxyHeaders,
+      malformedHeader: realClient.malformedHeader,
+      config: cfg.ipAccessControl,
+      isAuthenticatedGatewaySession: gwSession !== null,
+      isPassthroughRoute: allowNativeWs,
+    });
+    if (!acl.allowed) {
+      const displayIp = realClient.ip || "unknown";
+      const displayPeer = realClient.peerIp || "unknown";
+      logAclBlock(
+        displayIp,
+        `[security] Blocked WS ${pathname} from ${displayIp} (peer=${displayPeer}, reason=${acl.reason})`,
+      );
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
       socket.destroy();
       return;
     }
 
-    const cookies = parseCookiesFromHeader(req.headers.cookie);
-    const gwSession = services.authService.verifySessionToken(cookies[GATEWAY_SESSION_COOKIE]);
-    if (services.authService.isSetupRequired() || !gwSession) {
+    // 2. Enforce Gateway Auth (or opt-in native client WebSocket passthrough)
+    if (setupRequired || (!gwSession && !allowNativeWs)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
     }
 
-    const rawUrl = req.url ?? "/";
-    const pathname = rawUrl.split("?")[0] ?? "/";
+    if (gwSession) {
+      authenticatedGatewayRequests.add(req);
+    }
 
-    if (pathname === cfg.vncPath || pathname.startsWith(`${cfg.vncPath}/`)) {
+    // 3. Enforce Origin checks (strict same-origin for gwSession & VNC; CSWSH-safe check for native WS)
+    let wsCookieMode: ProxyCookieMode = "strip-gateway-only";
+    if (gwSession || isVncRoute) {
+      const originOk = verifyWebSocketOrigin({
+        originHeader: req.headers.origin,
+        hostHeader: req.headers.host,
+        ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+        forwardedHost: realClient.xForwardedHost,
+      });
+      if (!originOk) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    } else {
+      const nativeOrigin = verifyNativeClientWebSocketOrigin({
+        originHeader: req.headers.origin,
+        hostHeader: req.headers.host,
+        ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+        forwardedHost: realClient.xForwardedHost,
+      });
+      if (!nativeOrigin.allowed) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      // Unauthenticated WS passthrough ALWAYS strips all cookies unconditionally
+      wsCookieMode = "strip-all";
+    }
+
+    if (isVncRoute) {
       if (!services.desktopSupervisor.supported || services.desktopSupervisor.getState() !== "running") {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
@@ -803,10 +1129,20 @@ export async function buildGatewayApp(services: GatewayServices): Promise<Fastif
       socket.once("close", () => {
         services.desktopSupervisor.onVncConnectionClosed();
       });
+      sanitizeProxyHeadersInPlace(req, "vnc", {
+        cfg,
+        capturedRemoteAddress,
+        cookieMode: "strip-all",
+      });
       vncProxy.ws(req, socket, head);
       return;
     }
 
+    sanitizeProxyHeadersInPlace(req, "t3", {
+      cfg,
+      capturedRemoteAddress,
+      cookieMode: wsCookieMode,
+    });
     t3Proxy.ws(req, socket, head);
   };
 

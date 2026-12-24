@@ -1,9 +1,11 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
+import type { ClientIpHeaderMode } from "@t3-docker/shared";
 import {
   GATEWAY_SESSION_COOKIE,
   verifyWebSocketOrigin,
   type GatewayAuthService,
 } from "../security/auth-service.js";
+import { resolveRealClientIp } from "../security/client-ip.js";
 
 const MAX_CONCURRENT_SSE_CONNECTIONS = 24;
 const MAX_BACKPRESSURE_BYTES = 512 * 1024;
@@ -93,8 +95,20 @@ export function openSseStream(opts: {
   readonly tracker: SseConnectionTracker;
   readonly authService: GatewayAuthService;
   readonly publicUrl?: string;
+  readonly trustProxy?: boolean;
+  readonly clientIpHeader?: ClientIpHeaderMode;
+  readonly trustedProxies?: readonly string[];
 }): SseStreamHandle | null {
-  const { req, reply, tracker, authService, publicUrl } = opts;
+  const {
+    req,
+    reply,
+    tracker,
+    authService,
+    publicUrl,
+    trustProxy = false,
+    clientIpHeader,
+    trustedProxies,
+  } = opts;
 
   const secFetchSite = req.headers["sec-fetch-site"];
   if (typeof secFetchSite === "string" && secFetchSite.toLowerCase() === "cross-site") {
@@ -107,10 +121,18 @@ export function openSseStream(opts: {
   }
 
   if (req.headers.origin) {
+    const realClient = resolveRealClientIp({
+      remoteAddress: req.socket?.remoteAddress,
+      headers: req.headers,
+      trustProxy,
+      clientIpHeader,
+      trustedProxies,
+    });
     const originOk = verifyWebSocketOrigin({
       originHeader: req.headers.origin,
       hostHeader: req.headers.host,
       ...(publicUrl ? { publicUrl } : {}),
+      forwardedHost: realClient.xForwardedHost,
     });
     if (!originOk) {
       void reply.code(403).send({

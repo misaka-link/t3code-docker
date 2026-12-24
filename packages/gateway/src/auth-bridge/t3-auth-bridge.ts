@@ -1,5 +1,11 @@
 import * as path from "node:path";
-import type { GatewayEnv } from "@t3-docker/shared";
+import {
+  SESSION_VNC_DESKTOP_LABEL,
+  getSessionLastActivityMs,
+  selectIdleSessionsToPrune,
+  type GatewayEnv,
+  type RevokeSessionsResult,
+} from "@t3-docker/shared";
 import type { ConfigStore } from "../config/config-store.js";
 import { fileExists } from "../utils/atomic-fs.js";
 import {
@@ -7,6 +13,16 @@ import {
   resolveT3Binary,
   runWorkerCommand,
 } from "../utils/cli-runner.js";
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * Validates T3 session and pairing identifiers before passing them to CLI arguments.
+ * Explicitly rejects leading `-` (CLI flag injection), whitespace, slashes, and overly long inputs.
+ */
+export function isSafeSessionId(id: string): boolean {
+  return typeof id === "string" && SAFE_SESSION_ID_RE.test(id);
+}
 
 export interface T3PairingRecord {
   readonly id: string;
@@ -20,9 +36,18 @@ export interface T3SessionRecord {
   readonly id: string;
   readonly label?: string;
   readonly subject?: string;
+  readonly method?: string;
   readonly scopes?: readonly string[];
+  readonly connected?: boolean;
   readonly createdAt?: string;
+  readonly lastConnectedAt?: string | null;
   readonly expiresAt?: string;
+  readonly client?: {
+    readonly ipAddress?: string;
+    readonly deviceType?: string;
+    readonly os?: string;
+    readonly browser?: string;
+  };
 }
 
 export const ALL_ADMIN_PAIRING_SCOPES = [
@@ -63,8 +88,39 @@ export interface CommandExecutor {
 const WEB_PAIRING_TTL_MS = 110_000; // Slightly under 2m CLI TTL
 const MANUAL_PAIRING_TTL_MS = 14 * 60_000; // Slightly under 15m CLI TTL
 const REDIRECT_COOLDOWN_MS = 45_000;
-export const VNC_DESKTOP_SESSION_LABEL = "gw-vnc-desktop";
+const AUTO_PRUNE_INITIAL_DELAY_MS = 90_000;
+const AUTO_PRUNE_INTERVAL_MS = 6 * 60 * 60_000;
+const DEFAULT_API_PRUNE_MAX_BATCH = 50;
+const DEFAULT_API_PRUNE_TIME_BUDGET_MS = 20_000;
+const AUTO_PRUNE_MAX_BATCH = 200;
+const AUTO_PRUNE_TIME_BUDGET_MS = 60_000;
+const AUTO_PRUNE_MAX_CHAINED_PASSES = 10;
+const REVOKE_MAX_CONCURRENCY = 4;
+export const VNC_DESKTOP_SESSION_LABEL = SESSION_VNC_DESKTOP_LABEL;
 export const MANUAL_PAIRING_LABEL = "gw-manual-qr";
+
+function createUpstreamUnavailableError(
+  message: string,
+): Error & { statusCode: number; code: string } {
+  const err = new Error(message) as Error & { statusCode: number; code: string };
+  err.statusCode = 503;
+  err.code = "UPSTREAM_UNAVAILABLE";
+  return err;
+}
+
+function createRevocationInProgressError(): Error & { statusCode: number; code: string } {
+  const err = new Error(
+    "Session revocation occurred while minting pairing credential; please retry.",
+  ) as Error & { statusCode: number; code: string };
+  err.statusCode = 503;
+  err.code = "SESSION_REVOCATION_IN_PROGRESS";
+  return err;
+}
+
+interface AutoPruneRunnerOptions {
+  readonly shouldRun?: () => boolean;
+  readonly log?: (line: string) => void;
+}
 
 /**
  * Central authority for T3 Code native pairing & session issuance.
@@ -80,12 +136,38 @@ export class T3AuthBridge {
   private readonly lastRedirectAt = new Map<string, number>();
   private cachedManualPairing: CachedPairingGrant | null = null;
   private inflightManualMint: Promise<CachedPairingGrant> | null = null;
+  private mutationQueue: Promise<void> = Promise.resolve();
+  private revocationEpoch = 0;
+  private revokingAllInProgress = false;
+  private pruningIdleSessions = false;
+  private autoPruneInitialTimer: NodeJS.Timeout | null = null;
+  private autoPruneIntervalTimer: NodeJS.Timeout | null = null;
+  private autoPruneAbort: AbortController | null = null;
+  private autoPruneRunning = false;
+  private autoPruneReschedule = false;
+  private autoPruneLoopStopped = false;
+  private autoPruneOptions: AutoPruneRunnerOptions = {};
+  private pendingAutoPruneTriggerOptions: AutoPruneRunnerOptions | null = null;
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
     private readonly configStore: ConfigStore,
     private readonly customExecutor?: CommandExecutor,
   ) {}
+
+  private async withMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.mutationQueue;
+    let release!: () => void;
+    this.mutationQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   /**
    * Checks whether the browser request already carries a T3 native session cookie.
@@ -120,6 +202,10 @@ export class T3AuthBridge {
     gwSessionId: string,
     publicOrigin: string,
   ): Promise<{ redirectUrl: string } | { circuitBroken: true }> {
+    if (this.revokingAllInProgress) {
+      throw createRevocationInProgressError();
+    }
+
     const now = Date.now();
     const existing = this.pendingWebTokens.get(gwSessionId);
     if (existing && existing.expiresAtMs > now) {
@@ -143,11 +229,18 @@ export class T3AuthBridge {
     }
 
     const mintPromise = (async () => {
+      const epoch = this.revocationEpoch;
       const created = await this.createPairingCredential({
         label: `gw-web:${gwSessionId.slice(0, 8)}`,
         ttl: "2m",
         baseUrl: publicOrigin,
       });
+      if (this.revocationEpoch !== epoch || this.revokingAllInProgress) {
+        if (created.id) {
+          void this.execRevokePairing(created.id).catch(() => undefined);
+        }
+        throw createRevocationInProgressError();
+      }
       const grant: CachedPairingGrant = {
         ...(created.id ? { id: created.id } : {}),
         pairingPathOrUrl: created.redirectPath,
@@ -163,7 +256,9 @@ export class T3AuthBridge {
       const redirectUrl = await mintPromise;
       return { redirectUrl };
     } finally {
-      this.inflightWebMints.delete(gwSessionId);
+      if (this.inflightWebMints.get(gwSessionId) === mintPromise) {
+        this.inflightWebMints.delete(gwSessionId);
+      }
     }
   }
 
@@ -175,46 +270,49 @@ export class T3AuthBridge {
   public async ensureVncDesktopPairingAppLink(
     loopbackUpstreamUrl: string,
   ): Promise<string | null> {
-    const catalogPath = path.join(
-      this.gatewayEnv.T3CODE_HOME,
-      "userdata",
-      "connection-catalog.json",
-    );
-    const savedEnvPath = path.join(
-      this.gatewayEnv.T3CODE_HOME,
-      "userdata",
-      "saved-environments.json",
-    );
-    const hasSavedFile = (await fileExists(catalogPath)) || (await fileExists(savedEnvPath));
-    const sessions = await this.listSessions();
-    const activeDesktopSessions = sessions.filter((s) => s.label === VNC_DESKTOP_SESSION_LABEL);
+    return this.withMutationLock(async () => {
+      const catalogPath = path.join(
+        this.gatewayEnv.T3CODE_HOME,
+        "userdata",
+        "connection-catalog.json",
+      );
+      const savedEnvPath = path.join(
+        this.gatewayEnv.T3CODE_HOME,
+        "userdata",
+        "saved-environments.json",
+      );
+      const hasSavedFile = (await fileExists(catalogPath)) || (await fileExists(savedEnvPath));
+      const sessions = await this.listSessions();
+      const activeDesktopSessions = sessions.filter((s) => s.label === VNC_DESKTOP_SESSION_LABEL);
 
-    if (
-      hasSavedFile &&
-      activeDesktopSessions.length === 1 &&
-      hasFullRelayConfigureScope(activeDesktopSessions[0]!)
-    ) {
-      return null;
-    }
-
-    // Deduplicate if multiple stale sessions exist or saved file was wiped
-    for (const stale of activeDesktopSessions) {
-      await this.revokeSession(stale.id).catch(() => undefined);
-    }
-    const pairings = await this.listPairings();
-    for (const p of pairings) {
-      if (p.label === VNC_DESKTOP_SESSION_LABEL) {
-        await this.revokePairing(p.id).catch(() => undefined);
+      if (
+        hasSavedFile &&
+        activeDesktopSessions.length === 1 &&
+        hasFullRelayConfigureScope(activeDesktopSessions[0]!)
+      ) {
+        return null;
       }
-    }
 
-    const created = await this.createPairingCredential({
-      label: VNC_DESKTOP_SESSION_LABEL,
-      ttl: "10m",
-      baseUrl: loopbackUpstreamUrl,
+      // Deduplicate if multiple stale sessions exist or saved file was wiped
+      for (const stale of activeDesktopSessions) {
+        await this.execRevokeSession(stale.id).catch(() => undefined);
+      }
+      const pairings = await this.listPairings();
+      for (const p of pairings) {
+        if (p.label === VNC_DESKTOP_SESSION_LABEL) {
+          await this.execRevokePairing(p.id).catch(() => undefined);
+        }
+      }
+
+      const created = await this.createPairingCredential({
+        label: VNC_DESKTOP_SESSION_LABEL,
+        ttl: "10m",
+        baseUrl: loopbackUpstreamUrl,
+      });
+      const fullUrl =
+        created.fullUrl ?? `${loopbackUpstreamUrl.replace(/\/$/, "")}${created.redirectPath}`;
+      return `t3code://pair?pairingUrl=${encodeURIComponent(fullUrl)}`;
     });
-    const fullUrl = created.fullUrl ?? `${loopbackUpstreamUrl.replace(/\/$/, "")}${created.redirectPath}`;
-    return `t3code://pair?pairingUrl=${encodeURIComponent(fullUrl)}`;
   }
 
   /**
@@ -235,95 +333,97 @@ export class T3AuthBridge {
         readonly bearerToken: string;
       }
   > {
-    const catalogPath = path.join(
-      this.gatewayEnv.T3CODE_HOME,
-      "userdata",
-      "connection-catalog.json",
-    );
-    const savedEnvPath = path.join(
-      this.gatewayEnv.T3CODE_HOME,
-      "userdata",
-      "saved-environments.json",
-    );
-    const hasSavedFile = (await fileExists(catalogPath)) || (await fileExists(savedEnvPath));
-    const sessions = await this.listSessions();
-    const activeDesktopSessions = sessions.filter((s) => s.label === VNC_DESKTOP_SESSION_LABEL);
+    return this.withMutationLock(async () => {
+      const catalogPath = path.join(
+        this.gatewayEnv.T3CODE_HOME,
+        "userdata",
+        "connection-catalog.json",
+      );
+      const savedEnvPath = path.join(
+        this.gatewayEnv.T3CODE_HOME,
+        "userdata",
+        "saved-environments.json",
+      );
+      const hasSavedFile = (await fileExists(catalogPath)) || (await fileExists(savedEnvPath));
+      const sessions = await this.listSessions();
+      const activeDesktopSessions = sessions.filter((s) => s.label === VNC_DESKTOP_SESSION_LABEL);
 
-    if (
-      hasSavedFile &&
-      activeDesktopSessions.length === 1 &&
-      hasFullRelayConfigureScope(activeDesktopSessions[0]!)
-    ) {
-      return { status: "reused" };
-    }
-
-    for (const stale of activeDesktopSessions) {
-      await this.revokeSession(stale.id).catch(() => undefined);
-    }
-    const pairings = await this.listPairings();
-    for (const p of pairings) {
-      if (p.label === VNC_DESKTOP_SESSION_LABEL) {
-        await this.revokePairing(p.id).catch(() => undefined);
+      if (
+        hasSavedFile &&
+        activeDesktopSessions.length === 1 &&
+        hasFullRelayConfigureScope(activeDesktopSessions[0]!)
+      ) {
+        return { status: "reused" };
       }
-    }
 
-    const cleanHttpBase = loopbackUpstreamUrl.replace(/\/$/, "");
-    const created = await this.createPairingCredential({
-      label: VNC_DESKTOP_SESSION_LABEL,
-      ttl: "10m",
-      baseUrl: cleanHttpBase,
+      for (const stale of activeDesktopSessions) {
+        await this.execRevokeSession(stale.id).catch(() => undefined);
+      }
+      const pairings = await this.listPairings();
+      for (const p of pairings) {
+        if (p.label === VNC_DESKTOP_SESSION_LABEL) {
+          await this.execRevokePairing(p.id).catch(() => undefined);
+        }
+      }
+
+      const cleanHttpBase = loopbackUpstreamUrl.replace(/\/$/, "");
+      const created = await this.createPairingCredential({
+        label: VNC_DESKTOP_SESSION_LABEL,
+        ttl: "10m",
+        baseUrl: cleanHttpBase,
+      });
+      if (!created.rawToken) {
+        throw new Error("Missing raw bootstrap token from `t3 auth pairing create`");
+      }
+
+      const descRes = await fetch(`${cleanHttpBase}/.well-known/t3/environment`, {
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!descRes.ok) {
+        throw new Error(`Descriptor probe failed with HTTP ${descRes.status}`);
+      }
+      const desc = (await descRes.json()) as { environmentId?: string; label?: string };
+      if (!desc.environmentId) {
+        throw new Error("Descriptor missing environmentId");
+      }
+
+      const tokenForm = new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: created.rawToken,
+        subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
+        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        client_label: VNC_DESKTOP_SESSION_LABEL,
+        client_device_type: "desktop",
+        client_os: "linux",
+      });
+
+      const tokenRes = await fetch(`${cleanHttpBase}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: tokenForm.toString(),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!tokenRes.ok) {
+        throw new Error(`OAuth token exchange failed with HTTP ${tokenRes.status}`);
+      }
+      const tokenPayload = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenPayload.access_token) {
+        throw new Error("OAuth token exchange response missing access_token");
+      }
+
+      const parsedBase = new URL(cleanHttpBase);
+      const wsProtocol = parsedBase.protocol === "https:" ? "wss:" : "ws:";
+      const wsBaseUrl = `${wsProtocol}//${parsedBase.host}${parsedBase.pathname === "/" ? "" : parsedBase.pathname}`;
+
+      return {
+        status: "minted",
+        environmentId: desc.environmentId,
+        label: desc.label || "Local Workspace",
+        httpBaseUrl: cleanHttpBase,
+        wsBaseUrl,
+        bearerToken: tokenPayload.access_token,
+      };
     });
-    if (!created.rawToken) {
-      throw new Error("Missing raw bootstrap token from `t3 auth pairing create`");
-    }
-
-    const descRes = await fetch(`${cleanHttpBase}/.well-known/t3/environment`, {
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (!descRes.ok) {
-      throw new Error(`Descriptor probe failed with HTTP ${descRes.status}`);
-    }
-    const desc = (await descRes.json()) as { environmentId?: string; label?: string };
-    if (!desc.environmentId) {
-      throw new Error("Descriptor missing environmentId");
-    }
-
-    const tokenForm = new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-      subject_token: created.rawToken,
-      subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
-      requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-      client_label: VNC_DESKTOP_SESSION_LABEL,
-      client_device_type: "desktop",
-      client_os: "linux",
-    });
-
-    const tokenRes = await fetch(`${cleanHttpBase}/oauth/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: tokenForm.toString(),
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (!tokenRes.ok) {
-      throw new Error(`OAuth token exchange failed with HTTP ${tokenRes.status}`);
-    }
-    const tokenPayload = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenPayload.access_token) {
-      throw new Error("OAuth token exchange response missing access_token");
-    }
-
-    const parsedBase = new URL(cleanHttpBase);
-    const wsProtocol = parsedBase.protocol === "https:" ? "wss:" : "ws:";
-    const wsBaseUrl = `${wsProtocol}//${parsedBase.host}${parsedBase.pathname === "/" ? "" : parsedBase.pathname}`;
-
-    return {
-      status: "minted",
-      environmentId: desc.environmentId,
-      label: desc.label || "Local Workspace",
-      httpBaseUrl: cleanHttpBase,
-      wsBaseUrl,
-      bearerToken: tokenPayload.access_token,
-    };
   }
 
   /**
@@ -334,6 +434,10 @@ export class T3AuthBridge {
     publicOrigin: string,
     forceRegenerate = false,
   ): Promise<{ url: string; expiresAtMs: number }> {
+    if (this.revokingAllInProgress) {
+      throw createRevocationInProgressError();
+    }
+
     const now = Date.now();
     if (!forceRegenerate && this.cachedManualPairing && this.cachedManualPairing.expiresAtMs > now) {
       return {
@@ -348,11 +452,15 @@ export class T3AuthBridge {
     }
 
     const task = (async () => {
+      const epoch = this.revocationEpoch;
       const activePairings = await this.listPairings();
       for (const p of activePairings) {
         if (p.label === MANUAL_PAIRING_LABEL) {
-          await this.revokePairing(p.id).catch(() => undefined);
+          await this.execRevokePairing(p.id).catch(() => undefined);
         }
+      }
+      if (this.revocationEpoch !== epoch || this.revokingAllInProgress) {
+        throw createRevocationInProgressError();
       }
 
       const created = await this.createPairingCredential({
@@ -360,6 +468,12 @@ export class T3AuthBridge {
         ttl: "15m",
         baseUrl: publicOrigin,
       });
+      if (this.revocationEpoch !== epoch || this.revokingAllInProgress) {
+        if (created.id) {
+          void this.execRevokePairing(created.id).catch(() => undefined);
+        }
+        throw createRevocationInProgressError();
+      }
       const fullUrl =
         created.fullUrl ?? `${publicOrigin.replace(/\/$/, "")}${created.redirectPath}`;
       const grant: CachedPairingGrant = {
@@ -376,39 +490,118 @@ export class T3AuthBridge {
       const grant = await task;
       return { url: grant.pairingPathOrUrl, expiresAtMs: grant.expiresAtMs };
     } finally {
-      this.inflightManualMint = null;
+      if (this.inflightManualMint === task) {
+        this.inflightManualMint = null;
+      }
     }
   }
 
-  public async listSessions(): Promise<T3SessionRecord[]> {
-    const res = await this.execAuth(["session", "list", "--base-dir", this.gatewayEnv.T3CODE_HOME, "--json"]);
-    if (res.code !== 0) return [];
+  public async listSessionsStrict(): Promise<T3SessionRecord[]> {
+    let res: { code: number; stdout: string; stderr: string };
+    try {
+      res = await this.execAuth([
+        "session",
+        "list",
+        "--base-dir",
+        this.gatewayEnv.T3CODE_HOME,
+        "--json",
+      ]);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
+      throw createUpstreamUnavailableError(
+        detail ? `Failed to list T3 sessions: ${detail}` : "Failed to list T3 sessions",
+      );
+    }
+
+    if (res.code !== 0) {
+      const detail = res.stderr.trim() || res.stdout.trim();
+      throw createUpstreamUnavailableError(
+        detail ? `Failed to list T3 sessions: ${detail}` : "Failed to list T3 sessions",
+      );
+    }
+
     const parsed = parseJsonFromCliStdout<unknown>(res.stdout);
     const items = Array.isArray(parsed)
       ? parsed
-      : parsed && typeof parsed === "object" && Array.isArray((parsed as { sessions?: unknown }).sessions)
+      : parsed &&
+          typeof parsed === "object" &&
+          Array.isArray((parsed as { sessions?: unknown }).sessions)
         ? (parsed as { sessions: unknown[] }).sessions
-        : [];
-    return items
-      .map((item) => normalizeSessionRecord(item))
-      .filter((item): item is T3SessionRecord => item !== null);
+        : null;
+    if (items === null) {
+      throw createUpstreamUnavailableError(
+        "Failed to parse JSON output from `t3 auth session list`.",
+      );
+    }
+
+    const deduped: T3SessionRecord[] = [];
+    const seenIds = new Set<string>();
+    for (const item of items) {
+      const normalized = normalizeSessionRecord(item);
+      if (!normalized || seenIds.has(normalized.id)) continue;
+      seenIds.add(normalized.id);
+      deduped.push(normalized);
+    }
+
+    return deduped.sort((a, b) => {
+      const aOnline = a.connected === true ? 1 : 0;
+      const bOnline = b.connected === true ? 1 : 0;
+      if (aOnline !== bOnline) {
+        return bOnline - aOnline;
+      }
+      const aMs = getSessionLastActivityMs(a);
+      const bMs = getSessionLastActivityMs(b);
+      if (aMs !== bMs) {
+        if (aMs === null) return 1;
+        if (bMs === null) return -1;
+        return bMs - aMs;
+      }
+      if (a.id < b.id) return -1;
+      if (a.id > b.id) return 1;
+      return 0;
+    });
+  }
+
+  public async listSessions(): Promise<T3SessionRecord[]> {
+    return this.listSessionsStrict().catch(() => []);
   }
 
   public async listPairings(): Promise<T3PairingRecord[]> {
-    const res = await this.execAuth(["pairing", "list", "--base-dir", this.gatewayEnv.T3CODE_HOME, "--json"]);
-    if (res.code !== 0) return [];
-    const parsed = parseJsonFromCliStdout<unknown>(res.stdout);
-    const items = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === "object" && Array.isArray((parsed as { pairings?: unknown }).pairings)
-        ? (parsed as { pairings: unknown[] }).pairings
-        : [];
-    return items
-      .map((item) => normalizePairingRecord(item))
-      .filter((item): item is T3PairingRecord => item !== null);
+    try {
+      const res = await this.execAuth([
+        "pairing",
+        "list",
+        "--base-dir",
+        this.gatewayEnv.T3CODE_HOME,
+        "--json",
+      ]);
+      if (res.code !== 0) return [];
+      const parsed = parseJsonFromCliStdout<unknown>(res.stdout);
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === "object" &&
+            Array.isArray((parsed as { pairings?: unknown }).pairings)
+          ? (parsed as { pairings: unknown[] }).pairings
+          : [];
+      const deduped: T3PairingRecord[] = [];
+      const seenIds = new Set<string>();
+      for (const item of items) {
+        const normalized = normalizePairingRecord(item);
+        if (!normalized || seenIds.has(normalized.id)) continue;
+        seenIds.add(normalized.id);
+        deduped.push(normalized);
+      }
+      return deduped;
+    } catch {
+      return [];
+    }
   }
 
-  public async revokeSession(sessionId: string): Promise<boolean> {
+  private async execRevokeSession(sessionId: string): Promise<boolean> {
+    if (!isSafeSessionId(sessionId)) {
+      return false;
+    }
     const res = await this.execAuth([
       "session",
       "revoke",
@@ -419,7 +612,10 @@ export class T3AuthBridge {
     return res.code === 0;
   }
 
-  public async revokePairing(pairingId: string): Promise<boolean> {
+  private async execRevokePairing(pairingId: string): Promise<boolean> {
+    if (!isSafeSessionId(pairingId)) {
+      return false;
+    }
     const res = await this.execAuth([
       "pairing",
       "revoke",
@@ -430,16 +626,435 @@ export class T3AuthBridge {
     return res.code === 0;
   }
 
-  public async revokeAllTokensAndSessions(): Promise<void> {
+  public async revokeSession(sessionId: string): Promise<boolean> {
+    if (!isSafeSessionId(sessionId)) {
+      return false;
+    }
+    return this.withMutationLock(() => this.execRevokeSession(sessionId));
+  }
+
+  public async revokePairing(pairingId: string): Promise<boolean> {
+    if (!isSafeSessionId(pairingId)) {
+      return false;
+    }
+    return this.withMutationLock(() => this.execRevokePairing(pairingId));
+  }
+
+  public async revokeSessionsBatch(
+    sessionIds: readonly string[],
+  ): Promise<RevokeSessionsResult> {
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of sessionIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+
+    return this.withMutationLock(async () => {
+      const { revokedIds, failedIds } = await this.revokeIdsWithBoundedConcurrency(
+        uniqueIds,
+        REVOKE_MAX_CONCURRENCY,
+      );
+      const sessions = await this.listSessionsStrict();
+      return {
+        ok: failedIds.length === 0,
+        revokedIds,
+        failedIds,
+        skippedCount: 0,
+        remainingCount: 0,
+        serverTimeMs: Date.now(),
+        sessions,
+      };
+    });
+  }
+
+  public async pruneIdleSessions(options: {
+    readonly idleDays: number;
+    readonly includeCloudConnect?: boolean;
+    readonly protectVncDesktop?: boolean;
+    readonly maxBatch?: number;
+    readonly timeBudgetMs?: number;
+    readonly signal?: AbortSignal;
+    readonly shouldContinue?: () => boolean;
+    readonly strict?: boolean;
+    readonly log?: (line: string) => void;
+  }): Promise<RevokeSessionsResult> {
+    if (this.pruningIdleSessions) {
+      const err = new Error(
+        "Another session cleanup operation is already in progress.",
+      ) as Error & { statusCode: number; code: string };
+      err.statusCode = 409;
+      err.code = "SESSION_PRUNE_IN_PROGRESS";
+      throw err;
+    }
+
+    const maxBatch = Math.max(1, Math.floor(options.maxBatch ?? DEFAULT_API_PRUNE_MAX_BATCH));
+    const timeBudgetMs = options.timeBudgetMs ?? DEFAULT_API_PRUNE_TIME_BUDGET_MS;
+    const strict = options.strict === true;
+
+    this.pruningIdleSessions = true;
+    try {
+      return await this.withMutationLock(async () => {
+        try {
+          if (options.signal?.aborted || (options.shouldContinue && !options.shouldContinue())) {
+            return {
+              ok: true,
+              revokedIds: [],
+              failedIds: [],
+              skippedCount: 0,
+              remainingCount: 0,
+              serverTimeMs: Date.now(),
+              sessions: [],
+            };
+          }
+
+          const sessions = strict ? await this.listSessionsStrict() : await this.listSessions();
+          const { candidates, skippedOnlineCount, skippedProtectedCount } =
+            selectIdleSessionsToPrune({
+              sessions,
+              idleDays: options.idleDays,
+              nowMs: Date.now(),
+              includeCloudConnect: options.includeCloudConnect ?? false,
+              protectVncDesktop: options.protectVncDesktop ?? false,
+            });
+          const skippedCount = skippedOnlineCount + skippedProtectedCount;
+          if (candidates.length === 0) {
+            return {
+              ok: true,
+              revokedIds: [],
+              failedIds: [],
+              skippedCount,
+              remainingCount: 0,
+              serverTimeMs: Date.now(),
+              sessions,
+            };
+          }
+
+          const batchCandidates = candidates.slice(0, maxBatch);
+          const deferredByBatchCount = Math.max(0, candidates.length - batchCandidates.length);
+
+          const { revokedIds, failedIds, unattemptedCount } =
+            await this.revokeIdsWithBoundedConcurrency(
+              batchCandidates.map((c) => c.id),
+              REVOKE_MAX_CONCURRENCY,
+              {
+                ...(timeBudgetMs > 0 ? { timeBudgetMs } : {}),
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.shouldContinue ? { shouldContinue: options.shouldContinue } : {}),
+              },
+            );
+          const remainingCount = deferredByBatchCount + unattemptedCount;
+
+          if (revokedIds.length > 0) {
+            const remSuffix = remainingCount > 0 ? `, ${remainingCount} remaining` : "";
+            options.log?.(
+              `[auth-bridge] Pruned ${revokedIds.length} idle T3 session(s) inactive for >= ${options.idleDays}d (skipped ${skippedCount} online/protected${remSuffix}).`,
+            );
+          }
+
+          let refreshedSessions: T3SessionRecord[];
+          if (options.signal?.aborted) {
+            const revokedSet = new Set(revokedIds);
+            refreshedSessions = sessions.filter((s) => !revokedSet.has(s.id));
+          } else {
+            refreshedSessions = strict
+              ? await this.listSessionsStrict()
+              : await this.listSessions();
+          }
+
+          return {
+            ok: failedIds.length === 0,
+            revokedIds,
+            failedIds,
+            skippedCount,
+            remainingCount,
+            serverTimeMs: Date.now(),
+            sessions: refreshedSessions,
+          };
+        } finally {
+          this.pruningIdleSessions = false;
+        }
+      });
+    } finally {
+      this.pruningIdleSessions = false;
+    }
+  }
+
+  public startSessionAutoPruneLoop(options?: {
+    readonly initialDelayMs?: number;
+    readonly intervalMs?: number;
+    readonly shouldRun?: () => boolean;
+    readonly log?: (line: string) => void;
+  }): void {
+    this.stopSessionAutoPruneLoop();
+    this.autoPruneLoopStopped = false;
+    this.autoPruneOptions = {
+      ...(options?.shouldRun ? { shouldRun: options.shouldRun } : {}),
+      ...(options?.log ? { log: options.log } : {}),
+    };
+
+    const initialTimer = setTimeout(() => {
+      this.autoPruneInitialTimer = null;
+      void this.runBackgroundAutoPrunePass();
+    }, options?.initialDelayMs ?? AUTO_PRUNE_INITIAL_DELAY_MS);
+    initialTimer.unref?.();
+    this.autoPruneInitialTimer = initialTimer;
+
+    const intervalTimer = setInterval(() => {
+      if (!this.autoPruneIntervalTimer) return;
+      void this.runBackgroundAutoPrunePass();
+    }, options?.intervalMs ?? AUTO_PRUNE_INTERVAL_MS);
+    intervalTimer.unref?.();
+    this.autoPruneIntervalTimer = intervalTimer;
+  }
+
+  public stopSessionAutoPruneLoop(): void {
+    this.autoPruneLoopStopped = true;
+    this.autoPruneReschedule = false;
+    this.pendingAutoPruneTriggerOptions = null;
+    if (this.autoPruneInitialTimer) {
+      clearTimeout(this.autoPruneInitialTimer);
+      this.autoPruneInitialTimer = null;
+    }
+    if (this.autoPruneIntervalTimer) {
+      clearInterval(this.autoPruneIntervalTimer);
+      this.autoPruneIntervalTimer = null;
+    }
+    this.autoPruneAbort?.abort();
+  }
+
+  public triggerBackgroundAutoPrune(options?: AutoPruneRunnerOptions): void {
+    if (this.autoPruneLoopStopped) {
+      return;
+    }
+    const mergedOptions: AutoPruneRunnerOptions = {
+      ...(options?.shouldRun
+        ? { shouldRun: options.shouldRun }
+        : this.autoPruneOptions.shouldRun
+          ? { shouldRun: this.autoPruneOptions.shouldRun }
+          : {}),
+      ...(options?.log
+        ? { log: options.log }
+        : this.autoPruneOptions.log
+          ? { log: this.autoPruneOptions.log }
+          : {}),
+    };
+    if (this.autoPruneRunning) {
+      this.autoPruneReschedule = true;
+      this.pendingAutoPruneTriggerOptions = mergedOptions;
+      return;
+    }
+    void this.runBackgroundAutoPrunePass(mergedOptions);
+  }
+
+  private async runBackgroundAutoPrunePass(
+    overrideOptions?: AutoPruneRunnerOptions,
+  ): Promise<void> {
+    if (this.autoPruneRunning || this.autoPruneLoopStopped) {
+      return;
+    }
+    this.autoPruneRunning = true;
+    let activeOptions = overrideOptions ?? this.autoPruneOptions;
+
+    try {
+      let passCount = 0;
+      do {
+        this.autoPruneReschedule = false;
+        passCount += 1;
+
+        if (this.autoPruneLoopStopped) {
+          break;
+        }
+        const days = this.configStore.get().sessionAutoPruneDays;
+        if (days <= 0) {
+          break;
+        }
+        if (activeOptions.shouldRun && !activeOptions.shouldRun()) {
+          break;
+        }
+
+        if (this.pruningIdleSessions) {
+          // Wait for an active non-loop prune (e.g. manual /prune-idle) to drain cleanly
+          await this.mutationQueue.catch(() => undefined);
+          if (this.autoPruneLoopStopped) break;
+          if (this.configStore.get().sessionAutoPruneDays <= 0) break;
+          if (activeOptions.shouldRun && !activeOptions.shouldRun()) break;
+          if (this.pruningIdleSessions) break;
+        }
+
+        const effectiveDays = this.configStore.get().sessionAutoPruneDays;
+        if (effectiveDays <= 0) {
+          break;
+        }
+
+        const controller = new AbortController();
+        this.autoPruneAbort = controller;
+        let result: RevokeSessionsResult | null = null;
+        try {
+          result = await this.pruneIdleSessions({
+            idleDays: effectiveDays,
+            includeCloudConnect: false,
+            protectVncDesktop: true,
+            maxBatch: AUTO_PRUNE_MAX_BATCH,
+            timeBudgetMs: AUTO_PRUNE_TIME_BUDGET_MS,
+            signal: controller.signal,
+            shouldContinue: () =>
+              !controller.signal.aborted &&
+              !this.autoPruneLoopStopped &&
+              this.configStore.get().sessionAutoPruneDays > 0 &&
+              (!activeOptions.shouldRun || activeOptions.shouldRun()),
+            ...(activeOptions.log ? { log: activeOptions.log } : {}),
+          });
+        } catch {
+          result = null;
+        } finally {
+          if (this.autoPruneAbort === controller) {
+            this.autoPruneAbort = null;
+          }
+        }
+
+        if (this.autoPruneReschedule) {
+          if (this.pendingAutoPruneTriggerOptions) {
+            activeOptions = this.pendingAutoPruneTriggerOptions;
+            this.pendingAutoPruneTriggerOptions = null;
+          }
+          continue;
+        }
+
+        if (
+          result &&
+          (result.remainingCount ?? 0) > 0 &&
+          result.revokedIds.length > 0 &&
+          !controller.signal.aborted &&
+          !this.autoPruneLoopStopped &&
+          this.configStore.get().sessionAutoPruneDays > 0 &&
+          (!activeOptions.shouldRun || activeOptions.shouldRun())
+        ) {
+          this.autoPruneReschedule = true;
+        }
+      } while (this.autoPruneReschedule && passCount < AUTO_PRUNE_MAX_CHAINED_PASSES);
+    } finally {
+      this.autoPruneReschedule = false;
+      this.pendingAutoPruneTriggerOptions = null;
+      this.autoPruneRunning = false;
+    }
+  }
+
+  public async revokeAllTokensAndSessions(options?: {
+    readonly log?: (line: string) => void;
+  }): Promise<void> {
+    this.revocationEpoch += 1;
     this.pendingWebTokens.clear();
     this.lastRedirectAt.clear();
     this.cachedManualPairing = null;
+    this.autoPruneAbort?.abort();
 
-    const [pairings, sessions] = await Promise.all([this.listPairings(), this.listSessions()]);
-    await Promise.all([
-      ...pairings.map((p) => this.revokePairing(p.id).catch(() => false)),
-      ...sessions.map((s) => this.revokeSession(s.id).catch(() => false)),
-    ]);
+    return this.withMutationLock(async () => {
+      this.revokingAllInProgress = true;
+      this.revocationEpoch += 1;
+      this.pendingWebTokens.clear();
+      this.lastRedirectAt.clear();
+      this.cachedManualPairing = null;
+      try {
+        const [pairings, sessions] = await Promise.all([this.listPairings(), this.listSessions()]);
+        const pairingResult = await this.revokeIdsWithBoundedConcurrency(
+          pairings.map((p) => p.id),
+          REVOKE_MAX_CONCURRENCY,
+          { revokeFn: (id) => this.execRevokePairing(id) },
+        );
+        const sessionResult = await this.revokeIdsWithBoundedConcurrency(
+          sessions.map((s) => s.id),
+          REVOKE_MAX_CONCURRENCY,
+          { revokeFn: (id) => this.execRevokeSession(id) },
+        );
+        if (pairingResult.failedIds.length > 0 || sessionResult.failedIds.length > 0) {
+          const warnMsg = `[auth-bridge] Warning: revokeAllTokensAndSessions had partial failures (failedPairings=${pairingResult.failedIds.length}, failedSessions=${sessionResult.failedIds.length}).`;
+          if (options?.log) {
+            options.log(warnMsg);
+          } else {
+            console.warn(warnMsg);
+          }
+        }
+      } finally {
+        this.pendingWebTokens.clear();
+        this.lastRedirectAt.clear();
+        this.cachedManualPairing = null;
+        this.revokingAllInProgress = false;
+      }
+    });
+  }
+
+  private async revokeIdsWithBoundedConcurrency(
+    ids: readonly string[],
+    maxConcurrency: number,
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly timeBudgetMs?: number;
+      readonly shouldContinue?: () => boolean;
+      readonly revokeFn?: (id: string) => Promise<boolean>;
+    },
+  ): Promise<{
+    readonly revokedIds: string[];
+    readonly failedIds: string[];
+    readonly unattemptedCount: number;
+  }> {
+    if (ids.length === 0) {
+      return { revokedIds: [], failedIds: [], unattemptedCount: 0 };
+    }
+    const revokeFn = options?.revokeFn ?? ((id: string) => this.execRevokeSession(id));
+    const deadlineMs =
+      options?.timeBudgetMs !== undefined && options.timeBudgetMs > 0
+        ? Date.now() + options.timeBudgetMs
+        : null;
+    const shouldStop = (): boolean => {
+      if (options?.signal?.aborted) return true;
+      if (deadlineMs !== null && Date.now() >= deadlineMs) return true;
+      if (options?.shouldContinue && !options.shouldContinue()) return true;
+      return false;
+    };
+
+    const outcomes = new Array<"revoked" | "failed" | "skipped">(ids.length).fill("skipped");
+    let nextIndex = 0;
+    const workerCount = Math.min(Math.max(1, maxConcurrency), ids.length);
+
+    const runWorker = async (): Promise<void> => {
+      while (true) {
+        if (shouldStop()) return;
+        const idx = nextIndex;
+        if (idx >= ids.length) return;
+        nextIndex += 1;
+        const id = ids[idx]!;
+        if (!isSafeSessionId(id)) {
+          outcomes[idx] = "failed";
+          continue;
+        }
+        try {
+          outcomes[idx] = (await revokeFn(id)) ? "revoked" : "failed";
+        } catch {
+          outcomes[idx] = "failed";
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+    const revokedIds: string[] = [];
+    const failedIds: string[] = [];
+    let unattemptedCount = 0;
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i]!;
+      const outcome = outcomes[i];
+      if (outcome === "revoked") {
+        revokedIds.push(id);
+      } else if (outcome === "failed") {
+        failedIds.push(id);
+      } else {
+        unattemptedCount += 1;
+      }
+    }
+    return { revokedIds, failedIds, unattemptedCount };
   }
 
   private async createPairingCredential(input: {
@@ -537,38 +1152,66 @@ export class T3AuthBridge {
   }
 }
 
+function sanitizeOptionalString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 function normalizeSessionRecord(raw: unknown): T3SessionRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
-  const id =
-    (typeof obj.id === "string" && obj.id) ||
-    (typeof obj.sessionId === "string" && obj.sessionId) ||
-    "";
+  const id = sanitizeOptionalString(obj.id) ?? sanitizeOptionalString(obj.sessionId);
   if (!id) return null;
-  const client =
+  const rawClient =
     obj.client && typeof obj.client === "object"
       ? (obj.client as Record<string, unknown>)
       : undefined;
   const label =
-    (typeof obj.label === "string" && obj.label) ||
-    (typeof client?.label === "string" && client.label) ||
-    undefined;
-  const subject = typeof obj.subject === "string" ? obj.subject : undefined;
+    sanitizeOptionalString(obj.label) ?? sanitizeOptionalString(rawClient?.label);
+  const subject = sanitizeOptionalString(obj.subject);
+  const method = sanitizeOptionalString(obj.method);
   const scopes = Array.isArray(obj.scopes)
     ? obj.scopes.filter((s): s is string => typeof s === "string")
     : undefined;
+  const connected = typeof obj.connected === "boolean" ? obj.connected : undefined;
   const createdAt =
-    (typeof obj.createdAt === "string" && obj.createdAt) ||
-    (typeof obj.issuedAt === "string" && obj.issuedAt) ||
-    undefined;
-  const expiresAt = typeof obj.expiresAt === "string" ? obj.expiresAt : undefined;
+    sanitizeOptionalString(obj.createdAt) ?? sanitizeOptionalString(obj.issuedAt);
+  const lastConnectedAt =
+    typeof obj.lastConnectedAt === "string"
+      ? (sanitizeOptionalString(obj.lastConnectedAt) ?? null)
+      : obj.lastConnectedAt === null
+        ? null
+        : undefined;
+  const expiresAt = sanitizeOptionalString(obj.expiresAt);
+
+  let client: T3SessionRecord["client"];
+  if (rawClient) {
+    const ipAddress = sanitizeOptionalString(rawClient.ipAddress);
+    const deviceType = sanitizeOptionalString(rawClient.deviceType);
+    const os = sanitizeOptionalString(rawClient.os);
+    const browser = sanitizeOptionalString(rawClient.browser);
+    if (ipAddress || deviceType || os || browser) {
+      client = {
+        ...(ipAddress ? { ipAddress } : {}),
+        ...(deviceType ? { deviceType } : {}),
+        ...(os ? { os } : {}),
+        ...(browser ? { browser } : {}),
+      };
+    }
+  }
+
   return {
     id,
     ...(label ? { label } : {}),
     ...(subject ? { subject } : {}),
+    ...(method ? { method } : {}),
     ...(scopes ? { scopes } : {}),
+    ...(connected !== undefined ? { connected } : {}),
     ...(createdAt ? { createdAt } : {}),
+    ...(lastConnectedAt !== undefined ? { lastConnectedAt } : {}),
     ...(expiresAt ? { expiresAt } : {}),
+    ...(client ? { client } : {}),
   };
 }
 
@@ -576,29 +1219,23 @@ function normalizePairingRecord(raw: unknown): T3PairingRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   const id =
-    (typeof obj.id === "string" && obj.id) ||
-    (typeof obj.pairingId === "string" && obj.pairingId) ||
-    (typeof obj.credentialId === "string" && obj.credentialId) ||
-    "";
+    sanitizeOptionalString(obj.id) ??
+    sanitizeOptionalString(obj.pairingId) ??
+    sanitizeOptionalString(obj.credentialId);
   if (!id) return null;
   const client =
     obj.client && typeof obj.client === "object"
       ? (obj.client as Record<string, unknown>)
       : undefined;
   const label =
-    (typeof obj.label === "string" && obj.label) ||
-    (typeof client?.label === "string" && client.label) ||
-    undefined;
-  const expiresAt = typeof obj.expiresAt === "string" ? obj.expiresAt : undefined;
+    sanitizeOptionalString(obj.label) ?? sanitizeOptionalString(client?.label);
+  const expiresAt = sanitizeOptionalString(obj.expiresAt);
   const token =
-    (typeof obj.token === "string" && obj.token) ||
-    (typeof obj.credential === "string" && obj.credential) ||
-    undefined;
+    sanitizeOptionalString(obj.token) ?? sanitizeOptionalString(obj.credential);
   const url =
-    (typeof obj.url === "string" && obj.url) ||
-    (typeof obj.pairUrl === "string" && obj.pairUrl) ||
-    (typeof obj.pairingUrl === "string" && obj.pairingUrl) ||
-    undefined;
+    sanitizeOptionalString(obj.url) ??
+    sanitizeOptionalString(obj.pairUrl) ??
+    sanitizeOptionalString(obj.pairingUrl);
   return {
     id,
     ...(label ? { label } : {}),

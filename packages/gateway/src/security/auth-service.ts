@@ -1,8 +1,9 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
-import * as net from "node:net";
 import { z } from "zod";
+import { DEFAULT_TRUSTED_PROXY_CIDRS } from "@t3-docker/shared";
 import { readJsonWithSchema, writeFileAtomic } from "../utils/atomic-fs.js";
+import { resolveRealClientIp } from "./client-ip.js";
 
 export const GATEWAY_SESSION_COOKIE = "t3gw_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 3600; // 30 days
@@ -199,33 +200,128 @@ export function resolveClientIp(
   xffHeader: string | string[] | undefined,
   trustProxy: boolean,
 ): string {
-  const peer = (remoteAddress ?? "127.0.0.1").replace(/^::ffff:/, "");
-  if (!trustProxy || !xffHeader) return peer;
-  const rawXff = Array.isArray(xffHeader) ? xffHeader[0] : xffHeader;
-  const candidate = rawXff?.split(",")[0]?.trim().replace(/^::ffff:/, "");
-  return candidate && net.isIP(candidate) !== 0 ? candidate : peer;
+  const resolved = resolveRealClientIp({
+    remoteAddress,
+    headers: xffHeader !== undefined ? { "x-forwarded-for": xffHeader } : {},
+    trustProxy,
+    clientIpHeader: "x-forwarded-for",
+    trustedProxies: DEFAULT_TRUSTED_PROXY_CIDRS,
+  });
+  return resolved.ip || "unknown";
+}
+
+function normalizeHostForProtocol(rawHost: string, protocol: string): string {
+  const lower = rawHost.trim().toLowerCase();
+  if (protocol === "https:" && lower.endsWith(":443")) {
+    return lower.slice(0, -4);
+  }
+  if (protocol === "http:" && lower.endsWith(":80")) {
+    return lower.slice(0, -3);
+  }
+  return lower;
 }
 
 export function verifyWebSocketOrigin(input: {
   readonly originHeader: string | undefined;
   readonly hostHeader: string | undefined;
   readonly publicUrl?: string;
+  readonly forwardedHost?: string | null | undefined;
 }): boolean {
   if (!input.originHeader) return true;
   try {
     const originUrl = new URL(input.originHeader);
-    if (input.hostHeader && originUrl.host.toLowerCase() === input.hostHeader.toLowerCase()) {
+    if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+      return false;
+    }
+    const originHost = originUrl.host.toLowerCase();
+    if (
+      input.hostHeader &&
+      originHost === normalizeHostForProtocol(input.hostHeader, originUrl.protocol)
+    ) {
+      return true;
+    }
+    if (
+      input.forwardedHost &&
+      originHost === normalizeHostForProtocol(input.forwardedHost, originUrl.protocol)
+    ) {
       return true;
     }
     if (input.publicUrl) {
       const pub = new URL(input.publicUrl);
-      if (originUrl.host.toLowerCase() === pub.host.toLowerCase()) {
+      if (
+        (pub.protocol === "http:" || pub.protocol === "https:") &&
+        originUrl.origin.toLowerCase() === pub.origin.toLowerCase()
+      ) {
         return true;
       }
     }
     return false;
   } catch {
     return false;
+  }
+}
+
+export function verifyNativeClientWebSocketOrigin(params: {
+  readonly originHeader?: string | undefined;
+  readonly hostHeader?: string | undefined;
+  readonly publicUrl?: string | undefined;
+  readonly forwardedHost?: string | null | undefined;
+}): { readonly allowed: boolean; readonly stripCookies: boolean } {
+  // Unauthenticated WebSocket passthrough MUST ALWAYS strip cookies (even when Origin is
+  // absent or same-origin) so ambient `t3_session_*` cookies can never authenticate a WS
+  // session without a valid gateway cookie.
+  if (!params.originHeader) {
+    return { allowed: true, stripCookies: true };
+  }
+
+  if (
+    verifyWebSocketOrigin({
+      originHeader: params.originHeader,
+      hostHeader: params.hostHeader,
+      ...(params.publicUrl !== undefined ? { publicUrl: params.publicUrl } : {}),
+      ...(params.forwardedHost !== undefined ? { forwardedHost: params.forwardedHost } : {}),
+    })
+  ) {
+    return { allowed: true, stripCookies: true };
+  }
+
+  const trimmed = params.originHeader.trim();
+  if (trimmed === "null") {
+    return { allowed: true, stripCookies: true };
+  }
+
+  try {
+    const originUrl = new URL(trimmed);
+    const protocol = originUrl.protocol.toLowerCase();
+    const hostname = originUrl.hostname.toLowerCase();
+
+    // Official hosted T3 Web App
+    if (protocol === "https:" && hostname === "app.t3.codes" && originUrl.port === "") {
+      return { allowed: true, stripCookies: true };
+    }
+
+    // Electron / native app schemes (always strip cookies to block CSWSH)
+    if (protocol === "t3code:" || protocol === "app:" || protocol === "file:") {
+      return { allowed: true, stripCookies: true };
+    }
+    if (protocol === "capacitor:" && hostname === "localhost") {
+      return { allowed: true, stripCookies: true };
+    }
+
+    // Localhost dev / Capacitor HTTP origins (always strip cookies)
+    if (
+      protocol === "http:" &&
+      (hostname === "localhost" ||
+        hostname === "127.0.0.1" ||
+        hostname === "[::1]" ||
+        hostname === "::1")
+    ) {
+      return { allowed: true, stripCookies: true };
+    }
+
+    return { allowed: false, stripCookies: true };
+  } catch {
+    return { allowed: false, stripCookies: true };
   }
 }
 
@@ -247,6 +343,28 @@ export function stripGatewaySessionCookie(
     const name = trimmed.slice(0, eq).trim();
     if (name === GATEWAY_SESSION_COOKIE) continue;
     kept.push(trimmed);
+  }
+  return kept.length > 0 ? kept.join("; ") : undefined;
+}
+
+const GUEST_ONLY_COOKIE_RE = /^t3_guest_[A-Za-z0-9_-]+=/;
+
+/**
+ * Allowlist-only cookie extractor for unauthenticated same-origin guest-sharing HTTP requests
+ * (`allowGuestSharing`). Keeps ONLY cookies matching `t3_guest_*=` and strips `t3gw_session`,
+ * `t3_session*`, and all other ambient cookies.
+ */
+export function filterGuestOnlyCookies(
+  cookieHeader: string | undefined,
+): string | undefined {
+  if (!cookieHeader) return undefined;
+  const kept: string[] = [];
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (GUEST_ONLY_COOKIE_RE.test(trimmed)) {
+      kept.push(trimmed);
+    }
   }
   return kept.length > 0 ? kept.join("; ") : undefined;
 }

@@ -256,6 +256,12 @@ export class T3ProcessSupervisor {
     return this.activeVersion;
   }
 
+  public getUptimeSeconds(): number {
+    return this.startedAtMs && (this.state === "healthy" || this.state === "starting")
+      ? Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000))
+      : 0;
+  }
+
   public getSessionCookieName(): string | null {
     return this.sessionCookieName;
   }
@@ -274,10 +280,7 @@ export class T3ProcessSupervisor {
     return {
       state: this.state,
       pid: this.child?.pid ?? null,
-      uptimeSeconds:
-        this.startedAtMs && (this.state === "healthy" || this.state === "starting")
-          ? Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000))
-          : 0,
+      uptimeSeconds: this.getUptimeSeconds(),
       upstreamUrl: this.upstreamUrl,
       activeVersion: this.activeVersion,
       environmentId: this.environmentId,

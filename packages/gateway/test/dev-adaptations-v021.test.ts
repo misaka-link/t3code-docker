@@ -179,15 +179,18 @@ describe("Upstream T3 Code dev/nightly adaptations (v0.2.1)", () => {
         expect(await hookRes.json()).toEqual({ proxied: "/api/hooks/hook1/tok1" });
 
         const guestRes = await fetch(`${addr}/api/guest/session?share=abc`, {
-          headers: { cookie: `${GATEWAY_SESSION_COOKIE}=leaked-attempt; guest_tok=ok` },
+          headers: {
+            cookie: `${GATEWAY_SESSION_COOKIE}=leaked-attempt; t3_session_abc=leaked-admin; t3_guest_tok=ok`,
+          },
         });
         expect(guestRes.status).toBe(200);
         expect(await guestRes.json()).toEqual({ proxied: "/api/guest/session?share=abc" });
 
         expect(received[0]?.url).toBe("/api/hooks/hook1/tok1");
         expect(received[1]?.url).toBe("/api/guest/session?share=abc");
-        expect(received[1]?.cookie).toBe("guest_tok=ok");
+        expect(received[1]?.cookie).toBe("t3_guest_tok=ok");
         expect(received[1]?.cookie).not.toContain(GATEWAY_SESSION_COOKIE);
+        expect(received[1]?.cookie).not.toContain("t3_session_abc");
       } finally {
         await app.close();
       }

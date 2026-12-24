@@ -1,10 +1,32 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
   GatewayPersistedConfigSchema,
+  parseIpOrCidrListInput,
   type GatewayEnv,
   type GatewayPersistedConfig,
 } from "@t3-docker/shared";
 import { readJsonWithSchema, writeFileAtomic } from "../utils/atomic-fs.js";
+
+export type GatewayPersistedConfigPatch = Omit<
+  Partial<GatewayPersistedConfig>,
+  "desktop" | "workerEnv" | "ipAccessControl"
+> & {
+  readonly desktop?: Partial<GatewayPersistedConfig["desktop"]> | undefined;
+  readonly workerEnv?: Partial<GatewayPersistedConfig["workerEnv"]> | undefined;
+  readonly ipAccessControl?: Partial<GatewayPersistedConfig["ipAccessControl"]> | undefined;
+};
+
+function mergeDefined<T extends Record<string, unknown>>(base: T, patch?: Partial<T>): T {
+  if (!patch) return base;
+  const next = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      (next as Record<string, unknown>)[key] = value;
+    }
+  }
+  return next;
+}
 
 export type ConfigChangeListener = (
   next: GatewayPersistedConfig,
@@ -29,8 +51,24 @@ export class ConfigStore {
     let loaded: GatewayPersistedConfig | null = null;
     try {
       loaded = await readJsonWithSchema(this.configFilePath, GatewayPersistedConfigSchema);
-    } catch {
-      loaded = null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        loaded = null;
+      } else {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const backupPath = `${this.configFilePath}.corrupt.${stamp}`;
+        await fs
+          .copyFile(this.configFilePath, backupPath)
+          .then(() => fs.chmod(backupPath, 0o600).catch(() => undefined))
+          .catch(async () => {
+            await fs.rename(this.configFilePath, backupPath).catch(() => undefined);
+          });
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Refusing to start with corrupt persisted gateway config at ${this.configFilePath} (backed up to ${backupPath}): ${detail}`,
+          { cause: err },
+        );
+      }
     }
 
     const base = loaded ?? GatewayPersistedConfigSchema.parse({});
@@ -49,10 +87,40 @@ export class ConfigStore {
       ...(this.env.ALLOW_EXTERNAL_MCP !== undefined
         ? { allowExternalMcp: this.env.ALLOW_EXTERNAL_MCP }
         : {}),
+      ...(this.env.ALLOW_NATIVE_CLIENT_PASSTHROUGH !== undefined
+        ? { allowNativeClientPassthrough: this.env.ALLOW_NATIVE_CLIENT_PASSTHROUGH }
+        : {}),
+      ...(this.env.CLIENT_IP_HEADER !== undefined
+        ? { clientIpHeader: this.env.CLIENT_IP_HEADER }
+        : {}),
+      ...(this.env.TRUSTED_PROXIES !== undefined
+        ? { trustedProxies: parseIpOrCidrListInput(this.env.TRUSTED_PROXIES).valid }
+        : {}),
+      ipAccessControl: {
+        ...base.ipAccessControl,
+        ...(this.env.IP_ACCESS_ENABLED !== undefined
+          ? { enabled: this.env.IP_ACCESS_ENABLED }
+          : {}),
+        ...(this.env.IP_WHITELIST_SCOPE !== undefined
+          ? { whitelistScope: this.env.IP_WHITELIST_SCOPE }
+          : {}),
+        ...(this.env.IP_ALLOWLIST !== undefined
+          ? { allowlist: parseIpOrCidrListInput(this.env.IP_ALLOWLIST).valid }
+          : {}),
+        ...(this.env.IP_DENYLIST !== undefined
+          ? { denylist: parseIpOrCidrListInput(this.env.IP_DENYLIST).valid }
+          : {}),
+      },
       ...(!loaded && this.env.DEFAULT_LOCALE ? { locale: this.env.DEFAULT_LOCALE } : {}),
       ...(!loaded && this.env.RELEASE_CHANNEL ? { releaseChannel: this.env.RELEASE_CHANNEL } : {}),
       ...(!loaded && this.env.LINKED_UPDATE_SNAPSHOT_MODE
         ? { linkedUpdateSnapshotMode: this.env.LINKED_UPDATE_SNAPSHOT_MODE }
+        : {}),
+      ...(this.env.MAX_RETAINED_VERSIONS !== undefined
+        ? { maxRetainedVersions: this.env.MAX_RETAINED_VERSIONS }
+        : {}),
+      ...(this.env.SESSION_AUTO_PRUNE_DAYS !== undefined
+        ? { sessionAutoPruneDays: this.env.SESSION_AUTO_PRUNE_DAYS }
         : {}),
       ...(this.env.RELEASE_BASE_URL || this.env.T3CODE_RELEASE_BASE_URL
         ? { releaseBaseUrl: this.env.RELEASE_BASE_URL ?? this.env.T3CODE_RELEASE_BASE_URL ?? "" }
@@ -103,8 +171,13 @@ export class ConfigStore {
 
   public async update(
     updater:
-      | Partial<GatewayPersistedConfig>
-      | ((prev: GatewayPersistedConfig) => GatewayPersistedConfig | Partial<GatewayPersistedConfig>),
+      | GatewayPersistedConfigPatch
+      | ((
+          prev: GatewayPersistedConfig,
+        ) =>
+          | GatewayPersistedConfig
+          | GatewayPersistedConfigPatch
+          | Promise<GatewayPersistedConfig | GatewayPersistedConfigPatch>),
   ): Promise<GatewayPersistedConfig> {
     const prevQueue = this.writeQueue;
     let release!: () => void;
@@ -114,18 +187,16 @@ export class ConfigStore {
     await prevQueue;
     try {
       const prev = this.current;
-      const patch = typeof updater === "function" ? updater(prev) : updater;
+      const patch = typeof updater === "function" ? await updater(prev) : updater;
+      const topMerged = mergeDefined(
+        prev as unknown as Record<string, unknown>,
+        patch as unknown as Partial<Record<string, unknown>>,
+      ) as unknown as GatewayPersistedConfig;
       const candidate = {
-        ...prev,
-        ...patch,
-        desktop: {
-          ...prev.desktop,
-          ...(patch.desktop ?? {}),
-        },
-        workerEnv: {
-          ...prev.workerEnv,
-          ...(patch.workerEnv ?? {}),
-        },
+        ...topMerged,
+        desktop: mergeDefined(prev.desktop, patch.desktop),
+        workerEnv: mergeDefined(prev.workerEnv, patch.workerEnv),
+        ipAccessControl: mergeDefined(prev.ipAccessControl, patch.ipAccessControl),
       };
 
       const validated = GatewayPersistedConfigSchema.parse(candidate);

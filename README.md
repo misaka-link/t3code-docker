@@ -7,7 +7,7 @@
 专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的开箱即用容器化套件<br>
 1:1 同源 Web Admin 安全网关 · 官方原版零补丁热更新 · T3 Connect 管控 · 按需休眠 VNC 桌面，一条命令启动。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.10-111827?style=flat-square)](package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.11-111827?style=flat-square)](package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -27,8 +27,9 @@
 | | |
 |---|---|
 | **1:1 同源 Web Admin** | 复刻 T3 Code 官方视觉规范；单端口（默认 `:3080`）统一承载 WebUI（`/`）、管理控制台（`/admin`）与虚拟桌面（`/vnc`），支持 **2 GiB 大附件直连/Tailscale 上传透传**（自动净化 Docker 网桥 `X-Forwarded-For` 与 `95s` Keep-Alive）、免重启热修改路径、中英双语（默认 `zh-CN`）及深浅色主题 |
-| **安全门禁与零重复签发** | 首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 基于原生 `t3_session_*` 检测与 Singleflight 互斥锁，实现输一次网关口令直进 WebUI 且绝不堆积重复会话 |
-| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`，声明 `waitsForMigrations: true` 适配大库迁移预检 `#59972` 并支持 `migrating` 长迁移心跳保障 >30 分钟 SQLite 升级），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像响应上游 `stageLatest()` 后台零停机预解包 `.deb` 并同步重启 VNC 桌面；停服前先行完成零停机在线 SQLite 试运行预备份 `#60023` / `#63498` / `#63687`，附带 `node:sqlite` 独占锁 / WAL 折叠、`committed` 原子清理 `#54316` 与保留 `.retained` 现场备份的原子回滚还原），内置实时 SSE 任务日志抽屉（`TaskDrawer`）、切换前确认弹窗（默认不备份，可选不备份 / 仅配置 / 全量快照）与持久化的联动自更新快照策略（`LINKED_UPDATE_SNAPSHOT_MODE`，默认 `none`） |
+| **安全门禁与零重复签发** | 首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 基于原生 `t3_session_*` 检测与 Singleflight 互斥锁，实现输一次网关口令直进 WebUI 且绝不堆积重复会话；控制台支持 **活跃会话闲置时长与设备信息追踪**、**多选批量吊销**、**一键清理闲置会话** 及可配置 **长期闲置会话自动清理**（`SESSION_AUTO_PRUNE_DAYS`，默认关闭，每 6 小时巡检且始终保留在线会话、T3 Connect 设备与 VNC Desktop） |
+| **原生客户端直连与 IP 门禁** | 可选开启 **T3 原生客户端与联动环境直通**（`ALLOW_NATIVE_CLIENT_PASSTHROUGH`，默认关闭），支持 T3 Desktop（`Add route`）、T3 Mobile、`app.t3.codes` 与联动环境（`Peer Links`）经局域网、Tailscale 或受信任 HTTPS 反代直连 HTTP API 与 WebSocket（`/ws`、`/ws/voice`、`/api/preview/tunnel`、`/api/preview-stream/ws`），并内置跨源 Cookie 剥离（CSWSH 防御），同时始终将管理后台（`adminPath`）、`vncPath` 与 `/_t3gw/*` 锁死在网关口令之后；配套 **统一真实客户端 IP 解析**（`TRUST_PROXY` / `CLIENT_IP_HEADER` / `TRUSTED_PROXIES` 右向左逐跳剥离、可信代理防伪造与控制台实时 IP 诊断）与 **网关级 IP 黑白名单**（`IP_ACCESS_ENABLED` / `IP_WHITELIST_SCOPE` / `IP_ALLOWLIST` / `IP_DENYLIST`，全覆盖 HTTP & WebSocket、IPv4/IPv6/CIDR、黑名单优先、服务端防自锁 `SELF_LOCKOUT_PREVENTED`、回环保护与 `IP_ACCESS_ENABLED=false` 应急恢复） |
+| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`，声明 `waitsForMigrations: true` 适配大库迁移预检 `#59972` 并支持 `migrating` 长迁移心跳保障 >30 分钟 SQLite 升级），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像响应上游 `stageLatest()` 后台零停机预解包 `.deb` 并同步重启 VNC 桌面；停服前先行完成零停机在线 SQLite 试运行预备份 `#60023` / `#63498` / `#63687`，附带 `node:sqlite` 独占锁 / WAL 折叠、`committed` 原子清理 `#54316` 与保留 `.retained` 现场备份的原子回滚还原），内置实时 SSE 任务日志抽屉（`TaskDrawer`）、切换前确认弹窗（默认不备份，可选不备份 / 仅配置 / 全量快照）、持久化联动自更新快照策略（`LINKED_UPDATE_SNAPSHOT_MODE`，默认 `none`），以及可配置的 **本地历史版本保留上限**（`MAX_RETAINED_VERSIONS`，默认保留最新 `3` 个版本、`0` 表示不限制，自动清理最旧非激活槽位）与 **一键清理其他版本** |
 | **T3 Connect 可视化管控** | 同时支持 **免本机登录按邮箱发起接入请求 (`t3 connect --for <email>`)** 与无头设备码（Device-Code）绑定，内置 **外部 Agent 远程 OAuth 2.1 MCP (`t3 mcp url`)** 接入卡片与门禁开关（一键复制 Claude Code / Codex 接入命令，审批页 `/connect-agent` 仍受网关口令保护），支持保留授权免重登随时开/关云隧道、连通性（QUIC/HTTP2）诊断、手机端实时进度推送与接入设备审批 |
 | **按需休眠 VNC 桌面** | `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后支持 T3 官方桌面版客户端模式挂载运行中的 `t3 serve`（双端实时同步、关桌面不断任务）与有头 Chromium（闭环 `localhost` OAuth 登录） |
 | **三选一浏览器引擎** | 默认使用 T3 原生内置无头 `preview_*` 流式浏览器零额外开销；可按需切换至 `@t3-docker/desktop-browser-mcp`（有头桌面懒唤醒）或独立无头 `@playwright/mcp` |
@@ -64,8 +65,8 @@
 
 | 变体 | 浮动标签 | 版本锁定标签 | 别名 | 架构 |
 |---|---|---|---|---|
-| 完整桌面版 | `:latest` | `:0.2.10` · `:v0.2.10` | — | `linux/amd64` · `linux/arm64` |
-| 无桌面版 | `:headless` | `:0.2.10-headless` · `:v0.2.10-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| 完整桌面版 | `:latest` | `:0.2.11` · `:v0.2.11` | — | `linux/amd64` · `linux/arm64` |
+| 无桌面版 | `:headless` | `:0.2.11-headless` · `:v0.2.11-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 # 完整桌面版（默认）
@@ -155,6 +156,9 @@ services:
       DEFAULT_LOCALE: "zh-CN"             # 默认语言: zh-CN | en-US
       RELEASE_CHANNEL: "stable"           # 更新通道: stable | nightly
       RELEASE_BASE_URL: ""                # 可选: 自定义 T3 发行版下载镜像源
+      LINKED_UPDATE_SNAPSHOT_MODE: ""     # 联动自更新前快照策略: none（默认）| config | full
+      MAX_RETAINED_VERSIONS: ""           # 本地历史版本保留上限（留空默认 3，0 不限制）
+      SESSION_AUTO_PRUNE_DAYS: ""         # 闲置 T3 客户端会话自动清理天数（留空默认 0 关闭，支持 1~365）
       PUID: "1000"                        # 工作用户 coder 的 UID（设为 0 可切换 Root 身份）
       PGID: "1000"                        # 工作用户 coder 的 GID（设为 0 可切换 Root 身份）
       TZ: "Asia/Shanghai"
@@ -164,9 +168,16 @@ services:
       DESKTOP_IDLE_MINUTES: "30"          # VNC 空闲自动休眠分钟数（0 禁用）
       TRUST_PROXY: "0"                    # 反代后方设为 "1"
       PUBLIC_URL: ""                      # 公网访问地址，如 https://t3.example.com
+      CLIENT_IP_HEADER: ""                # 可选: TRUST_PROXY=1 时的真实 IP 头 (auto|x-forwarded-for|x-real-ip|cf-connecting-ip|true-client-ip)
+      TRUSTED_PROXIES: ""                 # 可选: 可信反代 IP/CIDR（逗号分隔；留空默认回环 + RFC1918/ULA 私有网桥）
       ALLOW_PUBLIC_WEBHOOKS: ""           # 留空由后台开关控制；设为 "1" 强制放行 /api/hooks/*
       ALLOW_GUEST_SHARING: ""             # 留空由后台开关控制；设为 "1" 强制放行 /api/guest/* 等访客分享
       ALLOW_EXTERNAL_MCP: ""              # 留空由后台开关控制；设为 "1" 强制放行 /mcp 与 OAuth 2.1 远程 Agent 接入
+      ALLOW_NATIVE_CLIENT_PASSTHROUGH: "" # 留空由后台开关控制；设为 "1" 放行 T3 Desktop/Mobile/Linked Environments 直连（保留 Admin/VNC 口令门禁）
+      IP_ACCESS_ENABLED: ""               # 留空由后台开关控制；设为 "false" 可作自锁应急恢复覆盖
+      IP_WHITELIST_SCOPE: ""              # 白名单范围: all（默认全路由）| passthrough（仅直通路由；黑名单始终全局）
+      IP_ALLOWLIST: ""                    # 允许的 IPv4/IPv6/CIDR（逗号分隔，如 192.168.1.0/24,100.64.0.0/10）
+      IP_DENYLIST: ""                     # 拒绝的 IPv4/IPv6/CIDR（逗号分隔，优先于白名单执行）
       DISABLE_TELEMETRY: ""               # 默认已关闭遥测；留空由后台控制，设为 "0" 可开启
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
@@ -296,17 +307,26 @@ docker run -d \
 | `RELEASE_CHANNEL` | `stable` | 默认 T3 Code 更新检测通道（`stable` / `nightly`） |
 | `RELEASE_BASE_URL` | *(空)* | 可选自定义 T3 发行版镜像源（亦兼容 `T3CODE_RELEASE_BASE_URL`，同时作用于网关版本中心与客户端联动自更新） |
 | `LINKED_UPDATE_SNAPSHOT_MODE` | `none` | 联动自更新前是否额外保存 `/data/snapshots` 归档：`none`（默认不备份）/ `config`（轻量配置）/ `full`（全量含会话库），亦可在后台热修改 |
+| `MAX_RETAINED_VERSIONS` | `3` | 本地已安装版本槽位最多保留数量（默认保留最新 `3` 个版本，`0` 表示不限制，自动淘汰最旧非激活版本且始终保留当前激活版本；留空由管理后台热修改） |
+| `SESSION_AUTO_PRUNE_DAYS` | `0` *(关闭)* | 长期闲置 T3 客户端会话自动清理阈值天数（支持 `1~365`，`0` 为关闭；每 6 小时巡检并在开启或下调阈值时立即清理，始终保留在线会话、T3 Connect 设备与 VNC Desktop；留空由管理后台热修改） |
 | `VERSIONS_MIN_FREE_MB` | `1536` | 安装新版本前最低剩余磁盘空间阈值（MB） |
 | `PUID` / `PGID` | `1000` / `1000` | 工作平面 `coder` 用户 UID/GID；设为 `0` / `0` 即以 Root 身份运行工作平面 |
 | `TZ` | `Asia/Shanghai` | 容器与日志时区 |
 | `T3_PREINSTALL` | `core` | 首次启动自动安装至持久化卷的 Agent CLI（`core` / `all` / `none`） |
 | `DESKTOP_WIDTH` / `DESKTOP_HEIGHT` | `1920` / `1080` | VNC 虚拟桌面默认分辨率（仅 `:latest` 生效） |
 | `DESKTOP_IDLE_MINUTES` | `30` | VNC 无活跃连接自动休眠分钟数（`0` 为禁用自动休眠） |
-| `TRUST_PROXY` | `0` | 部署于 Nginx / Caddy / Cloudflare Tunnel 等可信反代后方时设为 `1` |
+| `TRUST_PROXY` | `0` | 部署于 Nginx / Caddy / Cloudflare Tunnel 等可信反代后方时设为 `1`（配合 `CLIENT_IP_HEADER` / `TRUSTED_PROXIES` 解析真实客户端 IP） |
 | `PUBLIC_URL` | *(空)* | 外部公网基准 URL（如 `https://t3.example.com`，用于外部配对链接与 Origin 校验） |
+| `CLIENT_IP_HEADER` | *(留空，默认 `auto`)* | `TRUST_PROXY=true` 时提取真实客户端 IP 的来源头（`auto` / `x-forwarded-for` / `x-real-ip` / `cf-connecting-ip` / `true-client-ip`），内置右向左逐跳剥离与可信对端防伪造 |
+| `TRUSTED_PROXIES` | *(留空)* | 逗号分隔的可信反代 IP/CIDR 列表（仅 `TRUST_PROXY=true` 生效）；留空默认信任回环地址及 RFC1918/ULA 私有网桥，并在控制台展示实时检测到的客户端 IP 诊断 |
 | `ALLOW_PUBLIC_WEBHOOKS` | *(留空，默认关闭)* | 留空由管理后台开关控制；设为 `1` 强制放行 `/api/hooks/:hookId/:token` 外部 Webhook 回调（由 T3 独立令牌鉴权） |
 | `ALLOW_GUEST_SHARING` | *(留空，默认关闭)* | 留空由管理后台开关控制；设为 `1` 强制放行 `/api/guest/*`、`/guest/*` 与 `/share/*` 访客分享入口（由 T3 分享令牌鉴权） |
 | `ALLOW_EXTERNAL_MCP` | *(留空，默认关闭)* | 留空由管理后台开关控制；设为 `1` 强制放行 `/mcp`、`/.well-known/oauth-*` 与 `/oauth/mcp/*` 外部编码 Agent OAuth 2.1 远程 MCP 接入（浏览器审批页 `/connect-agent` 仍受网关口令保护） |
+| `ALLOW_NATIVE_CLIENT_PASSTHROUGH` | *(留空，默认关闭)* | 留空由管理后台开关控制；开启后放行 T3 Desktop（`Add route`）、T3 Mobile、`app.t3.codes` 与联动环境（`Peer Links`）经局域网、Tailscale 或受信任 HTTPS 反代直连 HTTP API 与 WebSocket（`/ws`、`/ws/voice`、`/api/preview/tunnel`、`/api/preview-stream/ws`），自动剥离跨源 Cookie 防御 CSWSH；管理后台（`adminPath`）、`vncPath` 与 `/_t3gw/*` 始终受网关口令保护 |
+| `IP_ACCESS_ENABLED` | *(留空，默认关闭)* | 留空由管理后台开关控制；启用网关级 IPv4/IPv6/CIDR 白名单与黑名单（同时作用于 HTTP 与 WebSocket，内置服务端防自锁 `SELF_LOCKOUT_PREVENTED` 与回环保护）；若误配被锁死，显式设为 `false` 重启容器即可应急解锁 |
+| `IP_WHITELIST_SCOPE` | *(留空，默认 `all`)* | 白名单作用范围：`all` 对全路由生效，`passthrough` 仅对免网关口令直通路由生效（黑名单始终全局优先执行） |
+| `IP_ALLOWLIST` | *(留空)* | 逗号分隔的允许 IPv4/IPv6/CIDR 列表（如 `192.168.1.0/24,100.64.0.0/10`）；留空由管理后台持久化管理 |
+| `IP_DENYLIST` | *(留空)* | 逗号分隔的拒绝 IPv4/IPv6/CIDR 列表；始终先于白名单匹配拒绝 |
 | `DISABLE_TELEMETRY` | `true` *(默认关闭遥测)* | 默认通过 `T3CODE_TELEMETRY_TIER=off` 关闭 T3 与 Antigravity 遥测；留空由后台开关控制，设为 `0`（或后台开启）即可解锁 T3 原生三档遥测（`Off` / `Minimal` / `Full`），设为 `1` 强制关闭（也可通过 `DISABLE_T3_TELEMETRY` / `DISABLE_ANTIGRAVITY_TELEMETRY` 单独控制） |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | *(空)* | 工作平面出站网络代理（仅注入工作平面，与网关凭据隔离） |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` | 免代理直连白名单 |
@@ -445,9 +465,12 @@ services:
     environment:
       TRUST_PROXY: "1"
       PUBLIC_URL: "https://t3.example.com"
+      # 可选：精准指定真实 IP 头与可信反代 CIDR（留空采用 auto + 回环/私有网桥）
+      CLIENT_IP_HEADER: ""
+      TRUSTED_PROXIES: ""
 ```
 
-同时确保反向代理已透传 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 请求头，并开启 **WebSocket 升级转发**（`Upgrade` / `Connection`），以支持 T3 Code 实时会话与 `/vnc` 虚拟桌面连接。
+同时确保反向代理已透传 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 请求头，并开启 **WebSocket 升级转发**（`Upgrade` / `Connection`），以支持 T3 Code 实时会话与 `/vnc` 虚拟桌面连接。如需让 T3 Desktop（`Add route`）、T3 Mobile、`app.t3.codes` 或联动环境（`Peer Links`）经局域网 / Tailscale / 受信任 HTTPS 直连，可在管理后台开启 **原生客户端直通**（或设置 `ALLOW_NATIVE_CLIENT_PASSTHROUGH=1`），并可搭配网关级 **IP 白名单 / 黑名单**（误配自锁时设置 `IP_ACCESS_ENABLED=false` 重启即可应急解锁）。
 
 ### ARM64 主机
 

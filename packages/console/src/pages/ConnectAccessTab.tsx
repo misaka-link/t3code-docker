@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   AlertCircle,
@@ -7,6 +7,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Info,
   KeyRound,
   Link2,
   Loader2,
@@ -17,18 +18,137 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import type {
-  ClientSyncState,
-  ConnectReachability,
-  ConnectStatus,
-  GatewayPersistedConfig,
-  SupportedLocale,
+import {
+  SESSION_VNC_DESKTOP_LABEL,
+  getSessionLastActivityMs,
+  selectIdleSessionsToPrune,
+  type ClientIpHeaderMode,
+  type ClientNetworkDiagnostics,
+  type ClientSyncState,
+  type ConnectReachability,
+  type ConnectStatus,
+  type GatewayPersistedConfig,
+  type IpAccessControlConfig,
+  type SupportedLocale,
+  type T3ClientSession,
 } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
+import type { TranslationDict } from "../i18n/zh-CN";
 import { gatewayApi } from "../lib/api";
 import { useGlobalTasks } from "../lib/global-tasks";
 import { applySyncStateToBrowser, collectBrowserSyncPayload } from "../lib/client-sync";
 import { Badge, Button, Input, Select, Switch } from "../components/ui";
+import { GatewayIpAccessCard } from "../components/GatewayIpAccessCard";
+
+const IDLE_PRUNE_PRESETS = [1, 3, 7, 14, 30] as const;
+const SESSION_AUTO_PRUNE_PRESETS = [0, 1, 3, 7, 14, 30, 60, 90] as const;
+const STALE_SESSION_MS = 7 * 86_400_000;
+const BULK_REVOKE_CHUNK_SIZE = 200;
+
+function formatExactTimestamp(
+  iso: string | null | undefined,
+  locale: SupportedLocale,
+): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toLocaleString(locale);
+}
+
+function formatSessionIdleText(
+  s: T3ClientSession,
+  locale: SupportedLocale,
+  t: TranslationDict,
+  nowMs: number,
+): {
+  readonly label: string;
+  readonly tone: "online" | "normal" | "stale" | "muted";
+  readonly tooltip: string;
+} {
+  const tooltipParts: string[] = [];
+  const lastActiveFmt = formatExactTimestamp(s.lastConnectedAt, locale);
+  const createdFmt = formatExactTimestamp(s.createdAt, locale);
+  const expiresFmt = formatExactTimestamp(s.expiresAt, locale);
+  if (lastActiveFmt) tooltipParts.push(`${t.connect.sessionTooltipLastActive}: ${lastActiveFmt}`);
+  if (createdFmt) tooltipParts.push(`${t.connect.sessionTooltipCreated}: ${createdFmt}`);
+  if (expiresFmt) tooltipParts.push(`${t.connect.sessionTooltipExpires}: ${expiresFmt}`);
+  const tooltip = tooltipParts.join("\n");
+
+  if (s.connected === true) {
+    return { label: t.connect.sessionOnlineNow, tone: "online", tooltip };
+  }
+
+  // Older T3 runtimes omit `lastConnectedAt` (`undefined`) instead of sending explicit `null`.
+  // Never falsely display "Never connected" when activity telemetry is absent.
+  if (s.lastConnectedAt === undefined) {
+    return { label: t.connect.sessionIdleUnknown, tone: "muted", tooltip };
+  }
+
+  const isNeverConnected = s.lastConnectedAt === null;
+  if (
+    s.lastConnectedAt !== null &&
+    (s.lastConnectedAt.trim().length === 0 || !Number.isFinite(Date.parse(s.lastConnectedAt)))
+  ) {
+    return { label: t.connect.sessionIdleUnknown, tone: "muted", tooltip };
+  }
+
+  const lastMs = getSessionLastActivityMs(s);
+  if (lastMs === null) {
+    return { label: t.connect.sessionIdleUnknown, tone: "muted", tooltip };
+  }
+
+  const diffMs = Math.max(0, nowMs - lastMs);
+  const tone: "normal" | "stale" = diffMs >= STALE_SESSION_MS ? "stale" : "normal";
+
+  if (diffMs < 60_000) {
+    return {
+      label: isNeverConnected
+        ? t.connect.sessionNeverConnectedJustNow
+        : t.connect.sessionIdleJustNow,
+      tone,
+      tooltip,
+    };
+  }
+  if (diffMs < 3_600_000) {
+    const mins = Math.max(1, Math.floor(diffMs / 60_000));
+    return {
+      label: (isNeverConnected
+        ? t.connect.sessionNeverConnectedMinutes
+        : t.connect.sessionIdleMinutes
+      ).replace("{n}", String(mins)),
+      tone,
+      tooltip,
+    };
+  }
+  if (diffMs < 86_400_000) {
+    const hours = Math.max(1, Math.floor(diffMs / 3_600_000));
+    return {
+      label: (isNeverConnected
+        ? t.connect.sessionNeverConnectedHours
+        : t.connect.sessionIdleHours
+      ).replace("{n}", String(hours)),
+      tone,
+      tooltip,
+    };
+  }
+  const days = Math.max(1, Math.floor(diffMs / 86_400_000));
+  return {
+    label: (isNeverConnected
+      ? t.connect.sessionNeverConnectedDays
+      : t.connect.sessionIdleDays
+    ).replace("{n}", String(days)),
+    tone,
+    tooltip,
+  };
+}
+
+const DEFAULT_IP_ACCESS_CONTROL: IpAccessControlConfig = {
+  enabled: false,
+  whitelistScope: "all",
+  alwaysAllowLoopback: true,
+  allowlist: [],
+  denylist: [],
+};
 
 interface SyncFeedbackBanner {
   readonly direction: "pull" | "push";
@@ -71,7 +191,21 @@ export function ConnectAccessTab(props: {
   const syncBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [sessions, setSessions] = useState<Array<{ id: string; label?: string; expiresAt?: string }>>([]);
+  const [sessions, setSessions] = useState<T3ClientSession[]>([]);
+  const sessionsRef = useRef<T3ClientSession[]>(sessions);
+  sessionsRef.current = sessions;
+  const sessionsEpochRef = useRef(0);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [idlePruneDays, setIdlePruneDays] = useState<number>(7);
+  const [sessionAutoPruneDays, setSessionAutoPruneDays] = useState<number>(0);
+  const [sessionActionBusy, setSessionActionBusy] = useState<
+    "bulk" | "prune-idle" | "auto-prune" | null
+  >(null);
+  const [refreshingSessions, setRefreshingSessions] = useState(false);
+  const [sessionClockMs, setSessionClockMs] = useState<number>(() => Date.now());
+  const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
+  const clockOffsetMsRef = useRef<number>(0);
+  const masterSessionCheckboxRef = useRef<HTMLInputElement | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [pairingLink, setPairingLink] = useState<string | null>(null);
   const [pairingBusy, setPairingBusy] = useState<"get" | "regen" | null>(null);
@@ -82,12 +216,66 @@ export function ConnectAccessTab(props: {
   const [savingSettings, setSavingSettings] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  const connectBusyKeyRef = useRef<string | null>(connectBusyKey);
+  connectBusyKeyRef.current = connectBusyKey;
+  const sessionActionBusyRef = useRef<"bulk" | "prune-idle" | "auto-prune" | null>(
+    sessionActionBusy,
+  );
+  sessionActionBusyRef.current = sessionActionBusy;
+  const refreshingSessionsRef = useRef<boolean>(refreshingSessions);
+  refreshingSessionsRef.current = refreshingSessions;
+  const savingSettingsRef = useRef<boolean>(savingSettings);
+  savingSettingsRef.current = savingSettings;
+
+  const updateConnectBusyKey = (next: string | null) => {
+    connectBusyKeyRef.current = next;
+    setConnectBusyKey(next);
+  };
+
+  const updateSessionActionBusy = (next: "bulk" | "prune-idle" | "auto-prune" | null) => {
+    sessionActionBusyRef.current = next;
+    setSessionActionBusy(next);
+  };
+
+  const updateRefreshingSessions = (next: boolean) => {
+    refreshingSessionsRef.current = next;
+    setRefreshingSessions(next);
+  };
+
+  const updateSavingSettings = (next: boolean) => {
+    savingSettingsRef.current = next;
+    setSavingSettings(next);
+  };
+
+  const isSessionMutationBlocked = () =>
+    connectBusyKeyRef.current !== null ||
+    sessionActionBusyRef.current !== null ||
+    refreshingSessionsRef.current;
+
+  const syncServerClock = (serverTimeMs?: number) => {
+    const localNow = Date.now();
+    setSessionClockMs(localNow);
+    if (typeof serverTimeMs === "number" && Number.isFinite(serverTimeMs)) {
+      const nextOffset = serverTimeMs - localNow;
+      clockOffsetMsRef.current = nextOffset;
+      setClockOffsetMs(nextOffset);
+    }
+  };
+
   const [environmentLabel, setEnvironmentLabel] = useState("");
   const [defaultLocale, setDefaultLocale] = useState<SupportedLocale>(locale);
   const [adminPath, setAdminPath] = useState("/admin");
   const [vncPath, setVncPath] = useState("/vnc");
   const [publicUrl, setPublicUrl] = useState("");
   const [trustProxy, setTrustProxy] = useState(false);
+  const [clientIpHeader, setClientIpHeader] = useState<ClientIpHeaderMode>("auto");
+  const [trustedProxies, setTrustedProxies] = useState<string[]>([]);
+  const [ipAccessControl, setIpAccessControl] = useState<IpAccessControlConfig>(
+    DEFAULT_IP_ACCESS_CONTROL,
+  );
+  const [clientNetwork, setClientNetwork] = useState<ClientNetworkDiagnostics | null>(null);
+  const [allowNativeClientPassthrough, setAllowNativeClientPassthrough] = useState(false);
+  const [enablingNativePassthrough, setEnablingNativePassthrough] = useState(false);
   const [allowPublicWebhooks, setAllowPublicWebhooks] = useState(false);
   const [allowGuestSharing, setAllowGuestSharing] = useState(false);
   const [allowExternalMcp, setAllowExternalMcp] = useState(false);
@@ -97,6 +285,7 @@ export function ConnectAccessTab(props: {
 
   const loadAll = async () => {
     const epochAtStart = connectMutationEpochRef.current;
+    const sessionsEpochAtStart = sessionsEpochRef.current;
     try {
       const [c, acc, sync] = await Promise.all([
         gatewayApi.getConnectStatus(),
@@ -107,31 +296,87 @@ export function ConnectAccessTab(props: {
         setConnect(c);
         setReachability(c.linked ? (c.reachability ?? null) : null);
       }
-      setSessions(acc.sessions);
+      const sessionsStale = sessionsEpochRef.current !== sessionsEpochAtStart;
+      if (!sessionsStale) {
+        sessionsRef.current = acc.sessions;
+        setSessions(acc.sessions);
+      }
+      syncServerClock(acc.serverTimeMs);
+      setClientNetwork(acc.clientNetwork ?? null);
       setSyncState(sync);
-      applySettingsForm(acc.settings);
+      applySettingsForm(acc.settings, { skipSessionAutoPrune: sessionsStale });
       setSettingsLoaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     }
   };
 
-  const refreshSessionsOnly = async () => {
+  const refreshSessionsOnly = async (): Promise<void> => {
+    const epochAtStart = sessionsEpochRef.current;
     const acc = await gatewayApi.getAccessSessions();
+    syncServerClock(acc.serverTimeMs);
+    if (acc.clientNetwork) {
+      setClientNetwork(acc.clientNetwork);
+    }
+    if (sessionsEpochRef.current !== epochAtStart) {
+      return;
+    }
+    sessionsRef.current = acc.sessions;
     setSessions(acc.sessions);
+    setSessionAutoPruneDays(acc.settings.sessionAutoPruneDays ?? 0);
   };
 
-  const applySettingsForm = (cfg: GatewayPersistedConfig) => {
+  const applySettingsForm = (
+    cfg: GatewayPersistedConfig,
+    opts?: { readonly skipSessionAutoPrune?: boolean },
+  ) => {
     setEnvironmentLabel(cfg.workerEnv.environmentLabel ?? "");
     setDefaultLocale(cfg.locale);
     setAdminPath(cfg.adminPath);
     setVncPath(cfg.vncPath);
     setPublicUrl(cfg.publicUrl);
     setTrustProxy(cfg.trustProxy);
+    setClientIpHeader(cfg.clientIpHeader);
+    setTrustedProxies(cfg.trustedProxies);
+    setIpAccessControl(cfg.ipAccessControl);
+    setAllowNativeClientPassthrough(cfg.allowNativeClientPassthrough);
     setAllowPublicWebhooks(cfg.allowPublicWebhooks);
     setAllowGuestSharing(cfg.allowGuestSharing);
     setAllowExternalMcp(cfg.allowExternalMcp);
+    if (!opts?.skipSessionAutoPrune) {
+      setSessionAutoPruneDays(cfg.sessionAutoPruneDays ?? 0);
+    }
   };
+
+  useEffect(() => {
+    const validIds = new Set(sessions.map((s) => s.id));
+    setSelectedSessionIds((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [sessions]);
+
+  useEffect(() => {
+    if (sessions.length === 0) return undefined;
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setSessionClockMs(Date.now());
+    }, 60_000);
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setSessionClockMs(Date.now());
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [sessions.length]);
 
   useEffect(() => {
     setDefaultLocale(locale);
@@ -259,7 +504,7 @@ export function ConnectAccessTab(props: {
   }) => {
     setError(null);
     connectMutationEpochRef.current += 1;
-    setConnectBusyKey("prefs");
+    updateConnectBusyKey("prefs");
     try {
       const next = await gatewayApi.updateConnectPreferences(prefs);
       connectMutationEpochRef.current += 1;
@@ -267,7 +512,7 @@ export function ConnectAccessTab(props: {
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     } finally {
-      setConnectBusyKey(null);
+      updateConnectBusyKey(null);
     }
   };
 
@@ -283,7 +528,7 @@ export function ConnectAccessTab(props: {
     }
     setError(null);
     connectMutationEpochRef.current += 1;
-    setConnectBusyKey(`dev:${code}:${action}`);
+    updateConnectBusyKey(`dev:${code}:${action}`);
     try {
       const next = await gatewayApi.manageConnectDevice(code, action);
       connectMutationEpochRef.current += 1;
@@ -294,7 +539,7 @@ export function ConnectAccessTab(props: {
       setError(msg);
       showToast({ tone: "error", title: msg });
     } finally {
-      setConnectBusyKey(null);
+      updateConnectBusyKey(null);
     }
   };
 
@@ -311,7 +556,7 @@ export function ConnectAccessTab(props: {
     connectMutationEpochRef.current += 1;
     reachabilityReqIdRef.current += 1;
     setReachability(null);
-    setConnectBusyKey("logout");
+    updateConnectBusyKey("logout");
     try {
       const next = await gatewayApi.logoutConnect();
       connectMutationEpochRef.current += 1;
@@ -322,7 +567,7 @@ export function ConnectAccessTab(props: {
       setError(msg);
       showToast({ tone: "error", title: msg });
     } finally {
-      setConnectBusyKey(null);
+      updateConnectBusyKey(null);
     }
   };
 
@@ -332,7 +577,7 @@ export function ConnectAccessTab(props: {
     if (!trimmed) return;
     setError(null);
     connectMutationEpochRef.current += 1;
-    setConnectBusyKey("host-req-submit");
+    updateConnectBusyKey("host-req-submit");
     try {
       const next = await gatewayApi.requestConnectHostEnrollment(trimmed);
       connectMutationEpochRef.current += 1;
@@ -342,14 +587,14 @@ export function ConnectAccessTab(props: {
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     } finally {
-      setConnectBusyKey(null);
+      updateConnectBusyKey(null);
     }
   };
 
   const handleCancelHostRequest = async () => {
     setError(null);
     connectMutationEpochRef.current += 1;
-    setConnectBusyKey("host-req-cancel");
+    updateConnectBusyKey("host-req-cancel");
     try {
       const next = await gatewayApi.cancelConnectHostEnrollment();
       connectMutationEpochRef.current += 1;
@@ -357,34 +602,462 @@ export function ConnectAccessTab(props: {
     } catch (err) {
       setError(err instanceof Error ? err.message : t.common.error);
     } finally {
-      setConnectBusyKey(null);
+      updateConnectBusyKey(null);
+    }
+  };
+
+  const effectiveNowMs = sessionClockMs + clockOffsetMs;
+
+  const manualIdlePreview = useMemo(
+    () =>
+      selectIdleSessionsToPrune({
+        sessions,
+        idleDays: idlePruneDays,
+        nowMs: effectiveNowMs,
+        includeCloudConnect: false,
+        protectVncDesktop: false,
+      }),
+    [sessions, idlePruneDays, effectiveNowMs],
+  );
+
+  const selectedIdSet = useMemo(() => new Set(selectedSessionIds), [selectedSessionIds]);
+  const selectedSessions = useMemo(
+    () => sessions.filter((s) => selectedIdSet.has(s.id)),
+    [sessions, selectedIdSet],
+  );
+  const allSessionsSelected =
+    sessions.length > 0 && selectedSessions.length === sessions.length;
+  const someSessionsSelected =
+    selectedSessions.length > 0 && selectedSessions.length < sessions.length;
+
+  useEffect(() => {
+    if (masterSessionCheckboxRef.current) {
+      masterSessionCheckboxRef.current.indeterminate = someSessionsSelected;
+    }
+  }, [someSessionsSelected]);
+
+  const autoPruneOptions = useMemo(() => {
+    const base: number[] = [...SESSION_AUTO_PRUNE_PRESETS];
+    if (!base.includes(sessionAutoPruneDays)) {
+      base.push(sessionAutoPruneDays);
+      base.sort((a, b) => a - b);
+    }
+    return base;
+  }, [sessionAutoPruneDays]);
+
+  const handleToggleAllSessions = () => {
+    if (allSessionsSelected) {
+      setSelectedSessionIds([]);
+    } else {
+      setSelectedSessionIds(sessions.map((s) => s.id));
+    }
+  };
+
+  const handleToggleSessionSelection = (id: string) => {
+    setSelectedSessionIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleRefreshSessions = async () => {
+    if (isSessionMutationBlocked()) return;
+    setAccessError(null);
+    updateRefreshingSessions(true);
+    try {
+      await refreshSessionsOnly();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setAccessError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      updateRefreshingSessions(false);
     }
   };
 
   const handleRevokeSession = async (id: string) => {
+    if (isSessionMutationBlocked()) return;
+    const target = sessionsRef.current.find((s) => s.id === id);
+    const warnings: string[] = [];
+    if (target?.connected === true) {
+      warnings.push(t.connect.confirmRevokeSessionOnlineWarn);
+    }
+    if (target?.subject === "cloud-connect") {
+      warnings.push(t.connect.confirmRevokeSessionCloudConnectWarn);
+    }
+    if (target?.label === SESSION_VNC_DESKTOP_LABEL) {
+      warnings.push(t.connect.confirmRevokeSessionVncWarn);
+    }
+    const description =
+      warnings.length > 0
+        ? `${t.connect.confirmRevokeSessionDesc} ${warnings.join(" ")}`
+        : t.connect.confirmRevokeSessionDesc;
+
     const ok = await confirm({
       title: t.connect.confirmRevokeSessionTitle,
-      description: t.connect.confirmRevokeSessionDesc,
+      description,
       confirmLabel: t.connect.revokeBtn,
       tone: "danger",
     });
-    if (!ok) return;
+    if (!ok || isSessionMutationBlocked()) return;
 
     setAccessError(null);
-    setConnectBusyKey(`session:${id}`);
+    updateConnectBusyKey(`session:${id}`);
     try {
       const res = await gatewayApi.revokeSession(id);
       if (!res.ok) {
         throw new Error(t.common.error);
       }
-      await refreshSessionsOnly();
+      sessionsEpochRef.current += 1;
+      const nextSessions = sessionsRef.current.filter((s) => s.id !== id);
+      sessionsRef.current = nextSessions;
+      setSessions(nextSessions);
+      await refreshSessionsOnly().catch(() => undefined);
       showToast({ tone: "success", title: t.common.done });
     } catch (err) {
       const msg = err instanceof Error ? err.message : t.common.error;
       setAccessError(msg);
       showToast({ tone: "error", title: msg });
     } finally {
-      setConnectBusyKey(null);
+      updateConnectBusyKey(null);
+    }
+  };
+
+  const handleBulkRevokeSessions = async () => {
+    if (selectedSessions.length === 0 || isSessionMutationBlocked()) return;
+    const targets = selectedSessions;
+    const requestedIds = targets.map((s) => s.id);
+    const count = targets.length;
+    const onlineCount = targets.filter((s) => s.connected === true).length;
+    const cloudConnectCount = targets.filter((s) => s.subject === "cloud-connect").length;
+    const vncCount = targets.filter((s) => s.label === SESSION_VNC_DESKTOP_LABEL).length;
+
+    const warnings: string[] = [];
+    if (onlineCount > 0) {
+      warnings.push(
+        t.connect.confirmBulkRevokeOnlineWarn.replace("{count}", String(onlineCount)),
+      );
+    }
+    if (cloudConnectCount > 0) {
+      warnings.push(
+        t.connect.confirmBulkRevokeCloudConnectWarn.replace(
+          "{count}",
+          String(cloudConnectCount),
+        ),
+      );
+    }
+    if (vncCount > 0) {
+      warnings.push(t.connect.confirmBulkRevokeVncWarn.replace("{count}", String(vncCount)));
+    }
+
+    const baseDesc = t.connect.confirmBulkRevokeDesc.replace("{count}", String(count));
+    const description = warnings.length > 0 ? `${baseDesc} ${warnings.join(" ")}` : baseDesc;
+
+    const ok = await confirm({
+      title: t.connect.confirmBulkRevokeTitle.replace("{count}", String(count)),
+      description,
+      confirmLabel: t.connect.sessionBulkRevokeBtn.replace("{count}", String(count)),
+      tone: "danger",
+    });
+    if (!ok || isSessionMutationBlocked()) return;
+
+    const liveIds = new Set(sessionsRef.current.map((s) => s.id));
+    const effectiveIds = requestedIds.filter((id) => liveIds.has(id));
+    if (effectiveIds.length === 0) {
+      setSelectedSessionIds([]);
+      return;
+    }
+
+    setAccessError(null);
+    updateSessionActionBusy("bulk");
+    try {
+      const aggregatedRevokedIds: string[] = [];
+      const aggregatedFailedIds: string[] = [];
+      let latestSessions: T3ClientSession[] | null = null;
+      let latestServerTimeMs: number | undefined;
+      let chunkError: unknown = null;
+
+      for (let offset = 0; offset < effectiveIds.length; offset += BULK_REVOKE_CHUNK_SIZE) {
+        const chunk = effectiveIds.slice(offset, offset + BULK_REVOKE_CHUNK_SIZE);
+        try {
+          const res = await gatewayApi.revokeSessionsBatch(chunk);
+          aggregatedRevokedIds.push(...res.revokedIds);
+          aggregatedFailedIds.push(...res.failedIds);
+          latestSessions = res.sessions;
+          if (res.serverTimeMs !== undefined) {
+            latestServerTimeMs = res.serverTimeMs;
+          }
+        } catch (err) {
+          chunkError = err;
+          break;
+        }
+      }
+
+      if (latestSessions !== null) {
+        sessionsEpochRef.current += 1;
+        sessionsRef.current = latestSessions;
+        setSessions(latestSessions);
+        syncServerClock(latestServerTimeMs);
+      }
+
+      if (chunkError !== null) {
+        const remainingSet = new Set((latestSessions ?? sessionsRef.current).map((s) => s.id));
+        const revokedSet = new Set(aggregatedRevokedIds);
+        const stillToRetry = effectiveIds.filter(
+          (id) => !revokedSet.has(id) && remainingSet.has(id),
+        );
+        setSelectedSessionIds(stillToRetry);
+        const msg = chunkError instanceof Error ? chunkError.message : t.common.error;
+        setAccessError(msg);
+        showToast({ tone: "error", title: msg });
+        return;
+      }
+
+      const remainingSet = new Set((latestSessions ?? []).map((s) => s.id));
+      if (aggregatedFailedIds.length > 0) {
+        const failedStillPresent = Array.from(
+          new Set(aggregatedFailedIds.filter((id) => remainingSet.has(id))),
+        );
+        setSelectedSessionIds(failedStillPresent);
+        const partialMsg = t.connect.sessionBulkRevokePartial
+          .replace("{revoked}", String(aggregatedRevokedIds.length))
+          .replace("{failed}", String(aggregatedFailedIds.length));
+        setAccessError(partialMsg);
+        showToast({
+          tone: aggregatedRevokedIds.length === 0 ? "error" : "warning",
+          title: partialMsg,
+        });
+      } else {
+        setSelectedSessionIds([]);
+        showToast({
+          tone: "success",
+          title: t.connect.sessionBulkRevokeSuccess.replace(
+            "{count}",
+            String(aggregatedRevokedIds.length),
+          ),
+        });
+      }
+    } finally {
+      updateSessionActionBusy(null);
+    }
+  };
+
+  const handlePruneIdleSessions = async () => {
+    const candidateCount = manualIdlePreview.candidates.length;
+    if (candidateCount === 0 || isSessionMutationBlocked()) return;
+    const targetIdleDays = idlePruneDays;
+    const includesVnc = manualIdlePreview.candidates.some(
+      (s) => s.label === SESSION_VNC_DESKTOP_LABEL,
+    );
+    const baseDesc = t.connect.confirmPruneIdleDesc
+      .replace("{count}", String(candidateCount))
+      .replace("{days}", String(targetIdleDays));
+    const description = includesVnc
+      ? `${baseDesc} ${t.connect.confirmPruneIdleVncNote}`
+      : baseDesc;
+
+    const ok = await confirm({
+      title: t.connect.confirmPruneIdleTitle.replace("{count}", String(candidateCount)),
+      description,
+      confirmLabel: t.connect.confirmPruneIdleBtn,
+      tone: "danger",
+    });
+    if (!ok || isSessionMutationBlocked()) return;
+
+    setAccessError(null);
+    updateSessionActionBusy("prune-idle");
+    try {
+      const res = await gatewayApi.pruneIdleSessions(targetIdleDays, false);
+      sessionsEpochRef.current += 1;
+      sessionsRef.current = res.sessions;
+      setSessions(res.sessions);
+      syncServerClock(res.serverTimeMs);
+      const remainingSet = new Set(res.sessions.map((s) => s.id));
+      const remainingCount = res.remainingCount ?? 0;
+
+      if (res.failedIds.length > 0) {
+        const failedStillPresent = Array.from(
+          new Set(res.failedIds.filter((id) => remainingSet.has(id))),
+        );
+        setSelectedSessionIds(failedStillPresent);
+        const partialMsg = t.connect.sessionPruneIdlePartial
+          .replace("{revoked}", String(res.revokedIds.length))
+          .replace("{failed}", String(res.failedIds.length));
+        const remainingNote =
+          remainingCount > 0
+            ? t.connect.sessionPruneIdleRemainingNote.replace(
+                "{remaining}",
+                String(remainingCount),
+              )
+            : undefined;
+        setAccessError(remainingNote ? `${partialMsg} ${remainingNote}` : partialMsg);
+        showToast({
+          tone: res.revokedIds.length === 0 ? "error" : "warning",
+          title: partialMsg,
+          ...(remainingNote ? { detail: remainingNote } : {}),
+        });
+      } else {
+        setSelectedSessionIds((prev) => prev.filter((id) => remainingSet.has(id)));
+        if (remainingCount > 0) {
+          showToast({
+            tone: res.revokedIds.length > 0 ? "success" : "info",
+            title: t.connect.sessionPruneIdleWithRemaining
+              .replace("{count}", String(res.revokedIds.length))
+              .replace("{remaining}", String(remainingCount)),
+          });
+        } else if (res.revokedIds.length === 0) {
+          showToast({
+            tone: "info",
+            title: t.connect.sessionPruneIdleEmpty,
+          });
+        } else {
+          showToast({
+            tone: "success",
+            title: t.connect.sessionPruneIdleSuccess.replace(
+              "{count}",
+              String(res.revokedIds.length),
+            ),
+          });
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setAccessError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      updateSessionActionBusy(null);
+    }
+  };
+
+  const handleSessionAutoPruneChange = async (nextDays: number) => {
+    if (!Number.isInteger(nextDays) || nextDays < 0 || nextDays > 365) return;
+    if (!settingsLoaded || isSessionMutationBlocked() || savingSettingsRef.current) return;
+    if (nextDays === sessionAutoPruneDays) return;
+
+    const isEnablingOrLowering =
+      nextDays > 0 && (sessionAutoPruneDays === 0 || nextDays < sessionAutoPruneDays);
+
+    setAccessError(null);
+    updateSessionActionBusy("auto-prune");
+
+    let previewSessions = sessionsRef.current;
+    let refreshFailed = false;
+    if (isEnablingOrLowering) {
+      try {
+        const epochAtStart = sessionsEpochRef.current;
+        const fresh = await gatewayApi.getAccessSessions();
+        syncServerClock(fresh.serverTimeMs);
+        if (fresh.clientNetwork) {
+          setClientNetwork(fresh.clientNetwork);
+        }
+        if (sessionsEpochRef.current === epochAtStart) {
+          sessionsRef.current = fresh.sessions;
+          setSessions(fresh.sessions);
+          previewSessions = fresh.sessions;
+        } else {
+          previewSessions = sessionsRef.current;
+        }
+      } catch {
+        refreshFailed = true;
+        previewSessions = sessionsRef.current;
+      }
+    }
+
+    const autoPreview = isEnablingOrLowering
+      ? selectIdleSessionsToPrune({
+          sessions: previewSessions,
+          idleDays: nextDays,
+          nowMs: Date.now() + clockOffsetMsRef.current,
+          includeCloudConnect: false,
+          protectVncDesktop: true,
+        })
+      : null;
+
+    const needsConfirm =
+      isEnablingOrLowering && ((autoPreview?.candidates.length ?? 0) > 0 || refreshFailed);
+
+    if (needsConfirm) {
+      updateSessionActionBusy(null);
+      const count = autoPreview?.candidates.length ?? 0;
+      const useFallbackCopy = refreshFailed || count === 0;
+      const ok = await confirm({
+        title: useFallbackCopy
+          ? t.connect.confirmAutoPruneFallbackTitle.replace("{days}", String(nextDays))
+          : t.connect.confirmAutoPruneTitle.replace("{count}", String(count)),
+        description: useFallbackCopy
+          ? t.connect.confirmAutoPruneFallbackDesc.replace("{days}", String(nextDays))
+          : t.connect.confirmAutoPruneDesc
+              .replace("{count}", String(count))
+              .replace("{days}", String(nextDays)),
+        confirmLabel: t.common.confirm,
+        tone: "danger",
+      });
+      if (!ok || isSessionMutationBlocked() || savingSettingsRef.current) return;
+      updateSessionActionBusy("auto-prune");
+    }
+
+    try {
+      const res = await gatewayApi.updateGatewaySettings({
+        sessionAutoPruneDays: nextDays,
+        revokeAllSessions: false,
+      });
+      sessionsEpochRef.current += 1;
+      setSessionAutoPruneDays(res.config.sessionAutoPruneDays ?? nextDays);
+      syncServerClock(res.serverTimeMs);
+      if (res.clientNetwork) {
+        setClientNetwork(res.clientNetwork);
+      }
+
+      try {
+        await refreshSessionsOnly();
+      } catch {
+        // Settings already saved; keep UI responsive even if follow-up refresh fails
+      }
+
+      const prune = res.immediateSessionPrune;
+      if (prune && prune.failedCount > 0) {
+        const msg = (
+          prune.remainingAsync
+            ? t.connect.sessionAutoPruneSavedPartialAsync
+            : t.connect.sessionAutoPruneSavedPartial
+        )
+          .replace("{revoked}", String(prune.revokedCount))
+          .replace("{failed}", String(prune.failedCount));
+        setAccessError(msg);
+        showToast({
+          tone: prune.revokedCount === 0 ? "error" : "warning",
+          title: msg,
+        });
+      } else if (prune && prune.remainingAsync) {
+        showToast({
+          tone: "success",
+          title:
+            prune.revokedCount > 0
+              ? t.connect.sessionAutoPruneSavedPrunedAsync.replace(
+                  "{count}",
+                  String(prune.revokedCount),
+                )
+              : t.connect.sessionAutoPruneSavedAsyncOnly,
+        });
+      } else if (prune && prune.revokedCount > 0) {
+        showToast({
+          tone: "success",
+          title: t.connect.sessionAutoPruneSavedAndPruned.replace(
+            "{count}",
+            String(prune.revokedCount),
+          ),
+        });
+      } else {
+        showToast({
+          tone: "success",
+          title: t.connect.sessionAutoPruneSaved,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setAccessError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      updateSessionActionBusy(null);
     }
   };
 
@@ -550,16 +1223,44 @@ export function ConnectAccessTab(props: {
     }
   };
 
+  const handleQuickEnableNativePassthrough = async () => {
+    if (!settingsLoaded || enablingNativePassthrough || savingSettingsRef.current) return;
+    setAccessError(null);
+    setEnablingNativePassthrough(true);
+    try {
+      const res = await gatewayApi.updateGatewaySettings({
+        allowNativeClientPassthrough: true,
+        revokeAllSessions: false,
+      });
+      setAllowNativeClientPassthrough(res.config.allowNativeClientPassthrough);
+      syncServerClock(res.serverTimeMs);
+      if (res.clientNetwork) {
+        setClientNetwork(res.clientNetwork);
+      }
+      showToast({ tone: "success", title: t.common.saved });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setAccessError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setEnablingNativePassthrough(false);
+    }
+  };
+
   const handleQuickEnableExternalMcp = async () => {
-    if (!settingsLoaded || enablingMcp || savingSettings) return;
+    if (!settingsLoaded || enablingMcp || savingSettingsRef.current) return;
     setSettingsError(null);
     setEnablingMcp(true);
     try {
-      await gatewayApi.updateGatewaySettings({
+      const res = await gatewayApi.updateGatewaySettings({
         allowExternalMcp: true,
         revokeAllSessions: false,
       });
-      setAllowExternalMcp(true);
+      setAllowExternalMcp(res.config.allowExternalMcp);
+      syncServerClock(res.serverTimeMs);
+      if (res.clientNetwork) {
+        setClientNetwork(res.clientNetwork);
+      }
       showToast({ tone: "success", title: t.common.saved });
     } catch (err) {
       const msg = err instanceof Error ? err.message : t.common.error;
@@ -572,9 +1273,17 @@ export function ConnectAccessTab(props: {
 
   const handleSaveGatewaySettings = async (e: FormEvent) => {
     e.preventDefault();
-    if (!settingsLoaded || savingSettings || enablingMcp) return;
+    if (
+      !settingsLoaded ||
+      savingSettingsRef.current ||
+      enablingMcp ||
+      enablingNativePassthrough ||
+      sessionActionBusyRef.current === "auto-prune"
+    ) {
+      return;
+    }
     setSettingsError(null);
-    setSavingSettings(true);
+    updateSavingSettings(true);
     try {
       const prevAdmin = window.location.pathname;
       const shouldRevoke = Boolean(newPassword && revokeAll);
@@ -584,13 +1293,30 @@ export function ConnectAccessTab(props: {
         adminPath,
         vncPath,
         publicUrl,
-        trustProxy,
+        allowNativeClientPassthrough,
         allowPublicWebhooks,
         allowGuestSharing,
         allowExternalMcp,
         ...(newPassword ? { newPassword } : {}),
         revokeAllSessions: shouldRevoke,
       });
+      sessionsEpochRef.current += 1;
+      setEnvironmentLabel(res.config.workerEnv.environmentLabel ?? "");
+      setDefaultLocale(res.config.locale);
+      setAdminPath(res.config.adminPath);
+      setVncPath(res.config.vncPath);
+      setPublicUrl(res.config.publicUrl);
+      setAllowNativeClientPassthrough(res.config.allowNativeClientPassthrough);
+      setAllowPublicWebhooks(res.config.allowPublicWebhooks);
+      setAllowGuestSharing(res.config.allowGuestSharing);
+      setAllowExternalMcp(res.config.allowExternalMcp);
+      if (sessionActionBusyRef.current === null) {
+        setSessionAutoPruneDays(res.config.sessionAutoPruneDays ?? 0);
+      }
+      syncServerClock(res.serverTimeMs);
+      if (res.clientNetwork) {
+        setClientNetwork(res.clientNetwork);
+      }
       setLocale(res.config.locale);
       setNewPassword("");
       setSavedNotice(true);
@@ -609,7 +1335,7 @@ export function ConnectAccessTab(props: {
       setSettingsError(msg);
       showToast({ tone: "error", title: msg });
     } finally {
-      setSavingSettings(false);
+      updateSavingSettings(false);
     }
   };
 
@@ -673,7 +1399,7 @@ export function ConnectAccessTab(props: {
     preferredMcpUrl.includes("[") || preferredMcpUrl.includes("]")
       ? `'${preferredMcpUrl}'`
       : preferredMcpUrl;
-  const isMcpReachable = Boolean(tunnelMcpUrl) || allowExternalMcp;
+  const isMcpReachable = Boolean(tunnelMcpUrl) || allowExternalMcp || allowNativeClientPassthrough;
   const claudeMcpCmd = `claude mcp add --transport http t3 ${shellSafeMcpUrl}`;
   const codexMcpCmd = `codex mcp add t3 --url ${shellSafeMcpUrl}`;
 
@@ -1214,9 +1940,41 @@ export function ConnectAccessTab(props: {
       {/* 3. Idempotent Direct Pairing & Sessions */}
       <section className="t3-card p-5 space-y-4">
         <div className="space-y-1">
-          <h3 className="text-sm font-semibold">{t.connect.qrSectionTitle}</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold">{t.connect.qrSectionTitle}</h3>
+            <Badge tone={allowNativeClientPassthrough ? "success" : "warning"}>
+              {allowNativeClientPassthrough
+                ? t.connect.nativePassthroughOpenBadge
+                : t.connect.nativePassthroughClosedBadge}
+            </Badge>
+          </div>
           <p className="text-xs text-[var(--muted-foreground)]">{t.connect.qrSectionDesc}</p>
         </div>
+
+        {!allowNativeClientPassthrough && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500 mt-0.5" />
+              <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+                {t.connect.nativePassthroughGateHint}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              className="shrink-0"
+              disabled={!settingsLoaded || enablingNativePassthrough || savingSettings}
+              onClick={() => void handleQuickEnableNativePassthrough()}
+            >
+              {enablingNativePassthrough && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>
+                {enablingNativePassthrough
+                  ? t.common.saving
+                  : t.connect.nativePassthroughEnableNowBtn}
+              </span>
+            </Button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -1274,8 +2032,32 @@ export function ConnectAccessTab(props: {
           </div>
         )}
 
-        <div className="space-y-2 pt-2 border-t border-[var(--border)]">
-          <div className="text-xs font-medium">{t.connect.activeSessionsTitle}</div>
+        <div className="space-y-3 pt-2 border-t border-[var(--border)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium">{t.connect.activeSessionsTitle}</span>
+              {settingsLoaded && <Badge>{sessions.length}</Badge>}
+            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={t.connect.refreshSessionsAria}
+              title={t.connect.refreshSessionsAria}
+              disabled={
+                !settingsLoaded ||
+                refreshingSessions ||
+                sessionActionBusy !== null ||
+                connectBusyKey !== null
+              }
+              onClick={() => void handleRefreshSessions()}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshingSessions ? "animate-spin" : ""}`}
+              />
+              <span>{t.common.refresh}</span>
+            </Button>
+          </div>
+
           {!settingsLoaded ? (
             <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1284,33 +2066,245 @@ export function ConnectAccessTab(props: {
           ) : sessions.length === 0 ? (
             <div className="text-xs text-[var(--muted-foreground)]">{t.connect.noSessions}</div>
           ) : (
-            <div className="divide-y divide-[var(--border)]">
-              {sessions.map((s) => (
-                <div key={s.id} className="py-2 flex items-center justify-between gap-2 text-xs">
-                  <div>
-                    <span className="font-medium">{s.label || s.id.slice(0, 12)}</span>
-                    <span className="ml-2 font-mono text-[11px] text-[var(--muted-foreground)]">
-                      {s.id.slice(0, 10)}
-                    </span>
-                  </div>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--muted)]/30 px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                    <input
+                      ref={masterSessionCheckboxRef}
+                      type="checkbox"
+                      className="h-3.5 w-3.5 rounded border border-[var(--border)] accent-[var(--primary)] cursor-pointer"
+                      checked={allSessionsSelected}
+                      disabled={
+                        sessionActionBusy !== null ||
+                        refreshingSessions ||
+                        connectBusyKey !== null
+                      }
+                      onChange={handleToggleAllSessions}
+                    />
+                    <span>{t.connect.sessionSelectAll}</span>
+                  </label>
+                  {selectedSessions.length > 0 && (
+                    <>
+                      <span className="text-[11px] text-[var(--muted-foreground)]">
+                        {t.connect.sessionSelectedCount.replace(
+                          "{count}",
+                          String(selectedSessions.length),
+                        )}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={
+                          sessionActionBusy !== null ||
+                          refreshingSessions ||
+                          connectBusyKey !== null
+                        }
+                        onClick={() => setSelectedSessionIds([])}
+                      >
+                        {t.connect.sessionClearSelection}
+                      </Button>
+                    </>
+                  )}
                   <Button
                     size="sm"
                     variant="danger"
-                    aria-label={`${t.connect.revokeSessionAria} ${s.label || s.id}`}
-                    title={t.connect.revokeSessionAria}
-                    disabled={connectBusyKey !== null}
-                    onClick={() => void handleRevokeSession(s.id)}
+                    disabled={
+                      selectedSessions.length === 0 ||
+                      sessionActionBusy !== null ||
+                      refreshingSessions ||
+                      connectBusyKey !== null
+                    }
+                    onClick={() => void handleBulkRevokeSessions()}
                   >
-                    {connectBusyKey === `session:${s.id}` ? (
+                    {sessionActionBusy === "bulk" ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
                     ) : (
                       <Trash2 className="h-3 w-3" />
                     )}
+                    <span>
+                      {sessionActionBusy === "bulk"
+                        ? t.connect.sessionBulkRevokingBtn
+                        : t.connect.sessionBulkRevokeBtn.replace(
+                            "{count}",
+                            String(selectedSessions.length),
+                          )}
+                    </span>
                   </Button>
                 </div>
-              ))}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select
+                    aria-label={t.connect.sessionIdlePruneDaysAria}
+                    className="h-7! text-xs"
+                    value={String(idlePruneDays)}
+                    disabled={
+                      sessionActionBusy !== null ||
+                      refreshingSessions ||
+                      connectBusyKey !== null
+                    }
+                    onChange={(e) => setIdlePruneDays(Number(e.target.value))}
+                  >
+                    {IDLE_PRUNE_PRESETS.map((days) => (
+                      <option key={days} value={days}>
+                        {t.connect.sessionIdleDaysOption.replace("{days}", String(days))}
+                      </option>
+                    ))}
+                  </Select>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={
+                      manualIdlePreview.candidates.length === 0 ||
+                      sessionActionBusy !== null ||
+                      refreshingSessions ||
+                      connectBusyKey !== null
+                    }
+                    onClick={() => void handlePruneIdleSessions()}
+                  >
+                    {sessionActionBusy === "prune-idle" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3 w-3" />
+                    )}
+                    <span>
+                      {sessionActionBusy === "prune-idle"
+                        ? t.connect.sessionPruningIdleBtn
+                        : t.connect.sessionPruneIdleBtn.replace(
+                            "{count}",
+                            String(manualIdlePreview.candidates.length),
+                          )}
+                    </span>
+                  </Button>
+                </div>
+              </div>
+
+              <div className="divide-y divide-[var(--border)]">
+                {sessions.map((s) => {
+                  const idleInfo = formatSessionIdleText(s, locale, t, effectiveNowMs);
+                  const clientMeta = [s.client?.browser, s.client?.os, s.client?.ipAddress]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const isSelected = selectedIdSet.has(s.id);
+                  const idleToneCls =
+                    idleInfo.tone === "online"
+                      ? "text-emerald-500 font-medium"
+                      : idleInfo.tone === "stale"
+                        ? "text-amber-500 font-medium"
+                        : idleInfo.tone === "muted"
+                          ? "text-[var(--muted-foreground)]/75"
+                          : "text-[var(--muted-foreground)]";
+
+                  return (
+                    <div
+                      key={s.id}
+                      className="py-2.5 flex items-center justify-between gap-2.5 text-xs"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border border-[var(--border)] accent-[var(--primary)] cursor-pointer"
+                          aria-label={`${t.connect.sessionSelectRowAria} ${s.label || s.id}`}
+                          checked={isSelected}
+                          disabled={
+                            sessionActionBusy !== null ||
+                            refreshingSessions ||
+                            connectBusyKey !== null
+                          }
+                          onChange={() => handleToggleSessionSelection(s.id)}
+                        />
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium truncate">
+                              {s.label || s.id.slice(0, 12)}
+                            </span>
+                            <span className="font-mono text-[11px] text-[var(--muted-foreground)]">
+                              {s.id.slice(0, 10)}
+                            </span>
+                            {s.connected === true && (
+                              <Badge tone="success">{t.connect.sessionOnlineBadge}</Badge>
+                            )}
+                            {s.subject === "cloud-connect" && (
+                              <Badge tone="info">T3 Connect</Badge>
+                            )}
+                            {s.label === SESSION_VNC_DESKTOP_LABEL && (
+                              <Badge>VNC Desktop</Badge>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                            <span
+                              className={idleToneCls}
+                              title={idleInfo.tooltip || undefined}
+                            >
+                              {idleInfo.label}
+                            </span>
+                            {clientMeta && (
+                              <span className="text-[var(--muted-foreground)] truncate">
+                                {clientMeta}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        className="shrink-0"
+                        aria-label={`${t.connect.revokeSessionAria} ${s.label || s.id}`}
+                        title={t.connect.revokeSessionAria}
+                        disabled={
+                          connectBusyKey !== null ||
+                          sessionActionBusy !== null ||
+                          refreshingSessions
+                        }
+                        onClick={() => void handleRevokeSession(s.id)}
+                      >
+                        {connectBusyKey === `session:${s.id}` ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3 w-3" />
+                        )}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
+
+          <div className="pt-3 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="text-xs font-medium">{t.connect.sessionAutoPruneTitle}</div>
+              <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+                {t.connect.sessionAutoPruneDesc}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {sessionActionBusy === "auto-prune" && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--muted-foreground)]" />
+              )}
+              <Select
+                aria-label={t.connect.sessionAutoPruneTitle}
+                value={String(sessionAutoPruneDays)}
+                disabled={
+                  !settingsLoaded ||
+                  sessionActionBusy !== null ||
+                  refreshingSessions ||
+                  connectBusyKey !== null ||
+                  savingSettings
+                }
+                onChange={(e) => void handleSessionAutoPruneChange(Number(e.target.value))}
+              >
+                {autoPruneOptions.map((days) => (
+                  <option key={days} value={days}>
+                    {days === 0
+                      ? t.connect.sessionAutoPruneOff
+                      : t.connect.sessionAutoPruneOptionDays.replace("{days}", String(days))}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1323,6 +2317,9 @@ export function ConnectAccessTab(props: {
             <Badge tone={isMcpReachable ? "success" : "warning"}>
               {isMcpReachable ? t.connect.mcpReadyBadge : t.connect.mcpGateClosedBadge}
             </Badge>
+            {allowNativeClientPassthrough && !allowExternalMcp && (
+              <Badge tone="info">{t.connect.mcpOpenViaNativeBadge}</Badge>
+            )}
           </div>
           <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
             {t.connect.mcpSectionDesc}
@@ -1419,7 +2416,14 @@ export function ConnectAccessTab(props: {
           </div>
         </div>
 
-        {!allowExternalMcp && (
+        {allowNativeClientPassthrough && !allowExternalMcp ? (
+          <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 flex items-start gap-2">
+            <Info className="h-3.5 w-3.5 shrink-0 text-blue-500 mt-0.5" />
+            <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+              {t.connect.mcpOpenViaNativeHint}
+            </p>
+          </div>
+        ) : !allowExternalMcp ? (
           <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-start gap-2">
               <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500 mt-0.5" />
@@ -1438,7 +2442,7 @@ export function ConnectAccessTab(props: {
               <span>{enablingMcp ? t.common.saving : t.connect.mcpEnableNowBtn}</span>
             </Button>
           </div>
-        )}
+        ) : null}
       </section>
 
       {/* 5. Gateway Dynamic Paths & Password */}
@@ -1537,48 +2541,59 @@ export function ConnectAccessTab(props: {
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-4 pt-1">
-          <span className="text-xs">{t.connect.trustProxyLabel}</span>
-          <Switch
-            ariaLabel={t.connect.trustProxyLabel}
-            disabled={!settingsLoaded || savingSettings}
-            checked={trustProxy}
-            onChange={setTrustProxy}
-          />
-        </div>
+        <div className="space-y-3 pt-2 border-t border-[var(--border)]">
+          <div className="space-y-0.5">
+            <div className="text-xs font-semibold text-[var(--foreground)]">
+              {t.connect.passthroughGatesTitle}
+            </div>
+            <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+              {t.connect.passthroughGatesDesc}
+            </p>
+          </div>
 
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-xs">{t.connect.allowPublicWebhooksLabel}</span>
-          <Switch
-            ariaLabel={t.connect.allowPublicWebhooksLabel}
-            disabled={!settingsLoaded || savingSettings}
-            checked={allowPublicWebhooks}
-            onChange={setAllowPublicWebhooks}
-          />
-        </div>
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-xs">{t.connect.allowNativeClientPassthroughLabel}</span>
+            <Switch
+              ariaLabel={t.connect.allowNativeClientPassthroughLabel}
+              disabled={!settingsLoaded || savingSettings || enablingNativePassthrough}
+              checked={allowNativeClientPassthrough}
+              onChange={setAllowNativeClientPassthrough}
+            />
+          </div>
 
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-xs">{t.connect.allowGuestSharingLabel}</span>
-          <Switch
-            ariaLabel={t.connect.allowGuestSharingLabel}
-            disabled={!settingsLoaded || savingSettings}
-            checked={allowGuestSharing}
-            onChange={setAllowGuestSharing}
-          />
-        </div>
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-xs">{t.connect.allowPublicWebhooksLabel}</span>
+            <Switch
+              ariaLabel={t.connect.allowPublicWebhooksLabel}
+              disabled={!settingsLoaded || savingSettings}
+              checked={allowPublicWebhooks}
+              onChange={setAllowPublicWebhooks}
+            />
+          </div>
 
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-xs">{t.connect.allowExternalMcpLabel}</span>
-          <Switch
-            ariaLabel={t.connect.allowExternalMcpLabel}
-            disabled={!settingsLoaded || savingSettings || enablingMcp}
-            checked={allowExternalMcp}
-            onChange={setAllowExternalMcp}
-          />
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-xs">{t.connect.allowGuestSharingLabel}</span>
+            <Switch
+              ariaLabel={t.connect.allowGuestSharingLabel}
+              disabled={!settingsLoaded || savingSettings}
+              checked={allowGuestSharing}
+              onChange={setAllowGuestSharing}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-xs">{t.connect.allowExternalMcpLabel}</span>
+            <Switch
+              ariaLabel={t.connect.allowExternalMcpLabel}
+              disabled={!settingsLoaded || savingSettings || enablingMcp}
+              checked={allowExternalMcp}
+              onChange={setAllowExternalMcp}
+            />
+          </div>
         </div>
 
         {newPassword.length > 0 && (
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center justify-between gap-4 pt-2 border-t border-[var(--border)]">
             <span className="text-xs">{t.connect.revokeAllOnPwdChange}</span>
             <Switch
               ariaLabel={t.connect.revokeAllOnPwdChange}
@@ -1599,7 +2614,13 @@ export function ConnectAccessTab(props: {
           <Button
             type="submit"
             variant="primary"
-            disabled={!settingsLoaded || savingSettings || enablingMcp}
+            disabled={
+              !settingsLoaded ||
+              savingSettings ||
+              enablingMcp ||
+              enablingNativePassthrough ||
+              sessionActionBusy === "auto-prune"
+            }
           >
             {savingSettings && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>{savingSettings ? t.common.saving : t.common.save}</span>
@@ -1612,6 +2633,26 @@ export function ConnectAccessTab(props: {
           )}
         </div>
       </form>
+
+      {/* 6. Reverse Proxy Real IP Diagnostics & IP Access Control (Allowlist / Denylist) */}
+      <GatewayIpAccessCard
+        settingsLoaded={settingsLoaded}
+        trustProxy={trustProxy}
+        clientIpHeader={clientIpHeader}
+        trustedProxies={trustedProxies}
+        ipAccessControl={ipAccessControl}
+        clientNetwork={clientNetwork}
+        onRefreshDiagnostics={refreshSessionsOnly}
+        onUpdated={(cfg, nextClientNetwork) => {
+          setTrustProxy(cfg.trustProxy);
+          setClientIpHeader(cfg.clientIpHeader);
+          setTrustedProxies(cfg.trustedProxies);
+          setIpAccessControl(cfg.ipAccessControl);
+          if (nextClientNetwork) {
+            setClientNetwork(nextClientNetwork);
+          }
+        }}
+      />
     </div>
   );
 }

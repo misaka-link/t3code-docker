@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   BackgroundTaskDomainEnum,
+  BulkRevokeSessionsRequestSchema,
   ClientSyncPushRequestSchema,
   ConnectDeviceActionSchema,
   ConnectHostEnrollRequestSchema,
@@ -18,6 +19,7 @@ import {
   InstallVersionRequestSchema,
   LoginRequestSchema,
   PackageMutationRequestSchema,
+  PruneIdleSessionsRequestSchema,
   RestoreSnapshotRequestSchema,
   SUITE_VERSION,
   SetupRequestSchema,
@@ -25,11 +27,13 @@ import {
   UpdateBrowserModeRequestSchema,
   UpdateGatewaySettingsRequestSchema,
   UpdateWorkerEnvRequestSchema,
+  isLoopbackIp,
   resolveEffectiveBrowserMode,
   type BackgroundTaskDomain,
   type GatewayEnv,
+  type GatewayPersistedConfig,
 } from "@t3-docker/shared";
-import type { T3AuthBridge } from "../auth-bridge/t3-auth-bridge.js";
+import { isSafeSessionId, type T3AuthBridge } from "../auth-bridge/t3-auth-bridge.js";
 import type { ConfigStore } from "../config/config-store.js";
 import type { T3ConnectService } from "../connect/t3-connect-service.js";
 import type { DesktopSupervisor } from "../desktop/desktop-supervisor.js";
@@ -37,11 +41,16 @@ import type { ProviderToolchainService } from "../providers/provider-service.js"
 import {
   GATEWAY_SESSION_COOKIE,
   extractUpstreamT3SessionCookies,
-  resolveClientIp,
   verifyWebSocketOrigin,
   type GatewayAuthService,
   type VerifiedGatewaySession,
 } from "../security/auth-service.js";
+import {
+  buildClientNetworkDiagnostics,
+  evaluateIpAccessControl,
+  firstHeaderValue,
+  resolveRealClientIp,
+} from "../security/client-ip.js";
 import type { SnapshotService } from "../snapshots/snapshot-service.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { ClientSyncService } from "../sync/client-sync-service.js";
@@ -70,23 +79,84 @@ function resolvePublicOrigin(req: FastifyRequest, services: GatewayServices): st
   if (cfg.publicUrl) {
     return cfg.publicUrl.replace(/\/$/, "");
   }
-  const rawProto = req.headers["x-forwarded-proto"];
-  const protoHeader = Array.isArray(rawProto) ? rawProto[0] : rawProto;
-  const proto =
-    cfg.trustProxy && typeof protoHeader === "string"
-      ? protoHeader.split(",")[0]!.trim().toLowerCase()
-      : "http";
-  const host = req.headers.host ?? `localhost:${services.gatewayEnv.PROXY_PORT}`;
+  const realClient = resolveRealClientIp({
+    remoteAddress: req.socket?.remoteAddress,
+    headers: req.headers,
+    trustProxy: cfg.trustProxy,
+    clientIpHeader: cfg.clientIpHeader,
+    trustedProxies: cfg.trustedProxies,
+  });
+  const proto = realClient.xForwardedProto ?? (req.protocol === "https" ? "https" : "http");
+  const host =
+    realClient.xForwardedHost ??
+    firstHeaderValue(req.headers.host)?.trim() ??
+    `localhost:${services.gatewayEnv.PROXY_PORT}`;
   return `${proto === "https" ? "https" : "http"}://${host}`;
 }
 
-export function isSecureRequest(req: FastifyRequest, trustProxy: boolean): boolean {
-  if (trustProxy) {
-    const raw = req.headers["x-forwarded-proto"];
-    const first = (Array.isArray(raw) ? raw[0] : raw)?.split(",")[0]?.trim().toLowerCase();
-    if (first === "https" || first === "wss") return true;
+export function isSecureRequest(
+  req: FastifyRequest,
+  trustProxyOrCfg:
+    | boolean
+    | Pick<GatewayPersistedConfig, "trustProxy" | "clientIpHeader" | "trustedProxies" | "publicUrl">,
+): boolean {
+  const trustProxy =
+    typeof trustProxyOrCfg === "boolean" ? trustProxyOrCfg : trustProxyOrCfg.trustProxy;
+  const clientIpHeader =
+    typeof trustProxyOrCfg === "boolean" ? undefined : trustProxyOrCfg.clientIpHeader;
+  const trustedProxies =
+    typeof trustProxyOrCfg === "boolean" ? undefined : trustProxyOrCfg.trustedProxies;
+  const publicUrl =
+    typeof trustProxyOrCfg === "boolean" ? undefined : trustProxyOrCfg.publicUrl;
+
+  const realClient = resolveRealClientIp({
+    remoteAddress: req.socket?.remoteAddress,
+    headers: req.headers,
+    trustProxy,
+    clientIpHeader,
+    trustedProxies,
+  });
+  if (realClient.xForwardedProto === "https") {
+    return true;
   }
+
+  if (publicUrl) {
+    try {
+      const parsedPublicUrl = new URL(publicUrl);
+      if (parsedPublicUrl.protocol === "https:" && parsedPublicUrl.host) {
+        const expectedHost = parsedPublicUrl.host.toLowerCase();
+        const candidateHost = (
+          realClient.xForwardedHost ??
+          firstHeaderValue(req.headers.host)?.trim() ??
+          ""
+        )
+          .toLowerCase()
+          .replace(/:443$/, "");
+        if (candidateHost && candidateHost === expectedHost) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore malformed publicUrl
+    }
+  }
+
   return req.protocol === "https";
+}
+
+class SelfLockoutError extends Error {
+  public readonly statusCode = 400;
+  public readonly code = "SELF_LOCKOUT_PREVENTED";
+
+  public constructor(
+    public readonly resolvedIp: string,
+    public readonly reason: "denylist" | "allowlist" | undefined,
+  ) {
+    super(
+      `Refusing to save IP policy because your current client IP (${resolvedIp || "unknown"}) would be blocked (${reason ?? "policy"}).`,
+    );
+    this.name = "SelfLockoutError";
+  }
 }
 
 export function registerGatewayApiRoutes(
@@ -113,7 +183,7 @@ export function registerGatewayApiRoutes(
   const sseTracker = services.sseTracker ?? new SseConnectionTracker();
 
   // Wire cross-module maintenance lock coordination
-  snapshotService.setExternalBusyCheck(() => versionHub.isSwitching());
+  snapshotService.setExternalBusyCheck(() => versionHub.isBusy());
   supervisor.setMaintenanceHooks({
     beforeMaintenanceStopDesktop: async () => {
       const desktopState = desktopSupervisor.getState();
@@ -121,7 +191,7 @@ export function registerGatewayApiRoutes(
         await desktopSupervisor.stop();
       }
     },
-    isExternalBusy: () => versionHub.isSwitching() || snapshotService.isBusy(),
+    isExternalBusy: () => versionHub.isBusy() || snapshotService.isBusy(),
   });
 
   const requireAdmin = async (
@@ -141,10 +211,18 @@ export function registerGatewayApiRoutes(
 
     if (req.method !== "GET" && req.method !== "HEAD") {
       const cfg = configStore.get();
+      const realClient = resolveRealClientIp({
+        remoteAddress: req.socket?.remoteAddress,
+        headers: req.headers,
+        trustProxy: cfg.trustProxy,
+        clientIpHeader: cfg.clientIpHeader,
+        trustedProxies: cfg.trustedProxies,
+      });
       const originOk = verifyWebSocketOrigin({
         originHeader: req.headers.origin,
         hostHeader: req.headers.host,
         ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+        forwardedHost: realClient.xForwardedHost,
       });
       if (!originOk) {
         void reply.code(403).send({ ok: false, code: "CSRF_ORIGIN_MISMATCH", error: "Invalid request origin." });
@@ -162,10 +240,26 @@ export function registerGatewayApiRoutes(
     desktopState: desktopSupervisor.getState(),
   }));
 
+  const isGenuineDirectLoopbackRequest = (req: FastifyRequest): boolean => {
+    const cfg = configStore.get();
+    const realClient = resolveRealClientIp({
+      remoteAddress: req.raw.socket?.remoteAddress,
+      headers: req.headers,
+      trustProxy: cfg.trustProxy,
+      clientIpHeader: cfg.clientIpHeader,
+      trustedProxies: cfg.trustedProxies,
+    });
+    return (
+      !realClient.hasProxyHeaders &&
+      !realClient.malformedHeader &&
+      isLoopbackIp(realClient.peerIp) &&
+      isLoopbackIp(realClient.ip)
+    );
+  };
+
   // Loopback-only internal wake endpoint for `@t3-docker/desktop-browser-mcp`
   app.post("/_t3gw/internal/desktop-wake", async (req, reply) => {
-    const remote = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
-    if (remote !== "127.0.0.1" && remote !== "::1") {
+    if (!isGenuineDirectLoopbackRequest(req)) {
       return reply.code(403).send({ ok: false, error: "Loopback only" });
     }
     const token = req.headers["x-t3gw-wake-token"];
@@ -186,8 +280,7 @@ export function registerGatewayApiRoutes(
 
   // Loopback-only internal launcher endpoint for VNC desktop icons, taskbar & right-click menu
   app.post("/_t3gw/internal/desktop-launch", async (req, reply) => {
-    const remote = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
-    if (remote !== "127.0.0.1" && remote !== "::1") {
+    if (!isGenuineDirectLoopbackRequest(req)) {
       return reply.code(403).send({ ok: false, error: "Loopback only" });
     }
     const token = req.headers["x-t3gw-wake-token"];
@@ -239,19 +332,22 @@ export function registerGatewayApiRoutes(
     }
     const body = SetupRequestSchema.parse(req.body);
     await authService.setPassword(body.password, false);
-    const prevEnvLabel = configStore.get().workerEnv.environmentLabel;
+    let prevEnvLabel = configStore.get().workerEnv.environmentLabel;
     if (body.locale || body.theme || body.environmentLabel !== undefined) {
-      await configStore.update({
-        ...(body.locale ? { locale: body.locale } : {}),
-        ...(body.theme ? { theme: body.theme } : {}),
-        ...(body.environmentLabel !== undefined
-          ? {
-              workerEnv: {
-                ...configStore.get().workerEnv,
-                environmentLabel: body.environmentLabel,
-              },
-            }
-          : {}),
+      await configStore.update((prev) => {
+        prevEnvLabel = prev.workerEnv.environmentLabel;
+        return {
+          ...(body.locale ? { locale: body.locale } : {}),
+          ...(body.theme ? { theme: body.theme } : {}),
+          ...(body.environmentLabel !== undefined
+            ? {
+                workerEnv: {
+                  ...prev.workerEnv,
+                  environmentLabel: body.environmentLabel,
+                },
+              }
+            : {}),
+        };
       });
     }
     if (
@@ -269,7 +365,7 @@ export function registerGatewayApiRoutes(
       path: "/",
       httpOnly: true,
       sameSite: "lax",
-      secure: isSecureRequest(req, configStore.get().trustProxy),
+      secure: isSecureRequest(req, configStore.get()),
       maxAge: issued.maxAgeSeconds,
     });
     return { ok: true };
@@ -277,15 +373,19 @@ export function registerGatewayApiRoutes(
 
   // Password login with IP brute-force rate limit
   app.post(`${GATEWAY_API_PREFIX}/auth/login`, async (req, reply) => {
+    const capturedRemoteAddress = req.raw.socket?.remoteAddress;
     if (authService.isSetupRequired()) {
       return reply.code(403).send({ ok: false, code: "SETUP_REQUIRED", error: "Complete setup first." });
     }
     const cfg = configStore.get();
-    const clientIp = resolveClientIp(
-      req.socket.remoteAddress,
-      req.headers["x-forwarded-for"],
-      cfg.trustProxy,
-    );
+    const clientIp =
+      resolveRealClientIp({
+        remoteAddress: capturedRemoteAddress,
+        headers: req.headers,
+        trustProxy: cfg.trustProxy,
+        clientIpHeader: cfg.clientIpHeader,
+        trustedProxies: cfg.trustedProxies,
+      }).ip || "unknown";
     const limit = authService.checkRateLimit(clientIp);
     if (!limit.allowed) {
       return reply.code(429).send({
@@ -309,7 +409,7 @@ export function registerGatewayApiRoutes(
       path: "/",
       httpOnly: true,
       sameSite: "lax",
-      secure: isSecureRequest(req, cfg.trustProxy),
+      secure: isSecureRequest(req, cfg),
       maxAge: issued.maxAgeSeconds,
     });
     return { ok: true };
@@ -317,6 +417,10 @@ export function registerGatewayApiRoutes(
 
   app.post(`${GATEWAY_API_PREFIX}/auth/logout`, async (_req, reply) => {
     reply.clearCookie(GATEWAY_SESSION_COOKIE, { path: "/" });
+    const t3CookieName = supervisor.getSessionCookieName();
+    if (t3CookieName) {
+      reply.clearCookie(t3CookieName, { path: "/" });
+    }
     return { ok: true };
   });
 
@@ -385,12 +489,16 @@ export function registerGatewayApiRoutes(
       };
     }
 
+    const cfg = configStore.get();
     const stream = openSseStream({
       req,
       reply,
       tracker: sseTracker,
       authService,
-      ...(configStore.get().publicUrl ? { publicUrl: configStore.get().publicUrl } : {}),
+      ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+      trustProxy: cfg.trustProxy,
+      clientIpHeader: cfg.clientIpHeader,
+      trustedProxies: cfg.trustedProxies,
     });
     if (!stream) return;
 
@@ -443,12 +551,16 @@ export function registerGatewayApiRoutes(
       return reply.code(404).send({ ok: false, code: "TASK_NOT_FOUND", error: `Task not found: ${id}` });
     }
 
+    const cfg = configStore.get();
     const stream = openSseStream({
       req,
       reply,
       tracker: sseTracker,
       authService,
-      ...(configStore.get().publicUrl ? { publicUrl: configStore.get().publicUrl } : {}),
+      ...(cfg.publicUrl ? { publicUrl: cfg.publicUrl } : {}),
+      trustProxy: cfg.trustProxy,
+      clientIpHeader: cfg.clientIpHeader,
+      trustedProxies: cfg.trustedProxies,
     });
     if (!stream) return;
 
@@ -526,6 +638,11 @@ export function registerGatewayApiRoutes(
     });
   });
 
+  app.post(`${GATEWAY_API_PREFIX}/versions/prune`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    return versionHub.pruneInactiveVersions();
+  });
+
   app.delete(`${GATEWAY_API_PREFIX}/versions/:version`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const { version } = req.params as { version: string };
@@ -594,13 +711,18 @@ export function registerGatewayApiRoutes(
   app.get(`${GATEWAY_API_PREFIX}/access/sessions`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const [sessions, pairings] = await Promise.all([
-      authBridge.listSessions(),
+      supervisor.getState() === "healthy"
+        ? authBridge.listSessionsStrict()
+        : authBridge.listSessions(),
       authBridge.listPairings(),
     ]);
+    const settings = configStore.get();
     return {
       sessions,
       pairings,
-      settings: configStore.get(),
+      settings,
+      clientNetwork: buildClientNetworkDiagnostics(req.raw, settings),
+      serverTimeMs: Date.now(),
     };
   });
 
@@ -614,8 +736,50 @@ export function registerGatewayApiRoutes(
   app.delete(`${GATEWAY_API_PREFIX}/access/sessions/:id`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const { id } = req.params as { id: string };
+    if (!isSafeSessionId(id)) {
+      return reply.code(400).send({
+        ok: false,
+        code: "INVALID_SESSION_ID",
+        error: "Invalid session identifier.",
+      });
+    }
     const ok = await authBridge.revokeSession(id);
     return { ok };
+  });
+
+  app.post(`${GATEWAY_API_PREFIX}/access/sessions/revoke-batch`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const body = BulkRevokeSessionsRequestSchema.parse(req.body);
+    if (body.sessionIds.some((id) => !isSafeSessionId(id))) {
+      return reply.code(400).send({
+        ok: false,
+        code: "INVALID_SESSION_ID",
+        error: "One or more session identifiers are invalid.",
+      });
+    }
+    return authBridge.revokeSessionsBatch(body.sessionIds);
+  });
+
+  app.post(`${GATEWAY_API_PREFIX}/access/sessions/prune-idle`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    if (supervisor.getState() !== "healthy") {
+      return reply.code(503).send({
+        ok: false,
+        code: "UPSTREAM_UNAVAILABLE",
+        error: "T3 Code server is not ready; cannot inspect live session status.",
+      });
+    }
+    const body = PruneIdleSessionsRequestSchema.parse(req.body);
+    const desktopState = desktopSupervisor.getState();
+    return authBridge.pruneIdleSessions({
+      idleDays: body.idleDays,
+      includeCloudConnect: body.includeCloudConnect,
+      protectVncDesktop: desktopState === "waking" || desktopState === "running",
+      strict: true,
+      maxBatch: 50,
+      timeBudgetMs: 20_000,
+      log: (line) => supervisor.logs.push("system", line),
+    });
   });
 
   // Desktop <-> Web Client Settings & Direct-Environment Synchronizer
@@ -631,41 +795,122 @@ export function registerGatewayApiRoutes(
   });
 
   app.put(`${GATEWAY_API_PREFIX}/settings`, async (req, reply) => {
+    const capturedRemoteAddress = req.raw.socket?.remoteAddress;
     if (!(await requireAdmin(req, reply))) return;
     const body = UpdateGatewaySettingsRequestSchema.parse(req.body);
-    const prevEnvLabel = configStore.get().workerEnv.environmentLabel;
-    const prevReleaseBaseUrl = configStore.get().releaseBaseUrl;
 
-    const updated = await configStore.update({
-      ...(body.adminPath ? { adminPath: body.adminPath } : {}),
-      ...(body.vncPath ? { vncPath: body.vncPath } : {}),
-      ...(body.locale ? { locale: body.locale } : {}),
-      ...(body.theme ? { theme: body.theme } : {}),
-      ...(body.trustProxy !== undefined ? { trustProxy: body.trustProxy } : {}),
-      ...(body.publicUrl !== undefined ? { publicUrl: body.publicUrl } : {}),
-      ...(body.allowPublicWebhooks !== undefined
-        ? { allowPublicWebhooks: body.allowPublicWebhooks }
-        : {}),
-      ...(body.allowGuestSharing !== undefined
-        ? { allowGuestSharing: body.allowGuestSharing }
-        : {}),
-      ...(body.allowExternalMcp !== undefined
-        ? { allowExternalMcp: body.allowExternalMcp }
-        : {}),
-      ...(body.releaseChannel ? { releaseChannel: body.releaseChannel } : {}),
-      ...(body.releaseBaseUrl !== undefined ? { releaseBaseUrl: body.releaseBaseUrl } : {}),
-      ...(body.linkedUpdateSnapshotMode !== undefined
-        ? { linkedUpdateSnapshotMode: body.linkedUpdateSnapshotMode }
-        : {}),
-      ...(body.environmentLabel !== undefined
-        ? {
-            workerEnv: {
-              ...configStore.get().workerEnv,
-              environmentLabel: body.environmentLabel,
-            },
-          }
-        : {}),
-    });
+    let prevEnvLabel = "";
+    let prevReleaseBaseUrl = "";
+    let prevSessionAutoPruneDays = 0;
+    let updated: GatewayPersistedConfig;
+    try {
+      updated = await configStore.update((prev) => {
+        prevEnvLabel = prev.workerEnv.environmentLabel;
+        prevReleaseBaseUrl = prev.releaseBaseUrl;
+        prevSessionAutoPruneDays = prev.sessionAutoPruneDays;
+
+        // Server-side Anti-Lockout Guard inside atomic writeQueue (zero TOCTOU race)
+        const nextTrustProxy = body.trustProxy ?? prev.trustProxy;
+        const nextClientIpHeader = body.clientIpHeader ?? prev.clientIpHeader;
+        const nextTrustedProxies = body.trustedProxies ?? prev.trustedProxies;
+        const nextIpAccessControl = {
+          ...prev.ipAccessControl,
+          ...(body.ipAccessControl?.enabled !== undefined
+            ? { enabled: body.ipAccessControl.enabled }
+            : {}),
+          ...(body.ipAccessControl?.whitelistScope !== undefined
+            ? { whitelistScope: body.ipAccessControl.whitelistScope }
+            : {}),
+          ...(body.ipAccessControl?.alwaysAllowLoopback !== undefined
+            ? { alwaysAllowLoopback: body.ipAccessControl.alwaysAllowLoopback }
+            : {}),
+          ...(body.ipAccessControl?.allowlist !== undefined
+            ? { allowlist: body.ipAccessControl.allowlist }
+            : {}),
+          ...(body.ipAccessControl?.denylist !== undefined
+            ? { denylist: body.ipAccessControl.denylist }
+            : {}),
+        };
+
+        const simIp = resolveRealClientIp({
+          remoteAddress: capturedRemoteAddress,
+          headers: req.headers,
+          trustProxy: nextTrustProxy,
+          clientIpHeader: nextClientIpHeader,
+          trustedProxies: nextTrustedProxies,
+        });
+        const simAcl = evaluateIpAccessControl({
+          resolvedIp: simIp.ip,
+          peerIp: simIp.peerIp,
+          source: simIp.source,
+          hasProxyHeaders: simIp.hasProxyHeaders,
+          malformedHeader: simIp.malformedHeader,
+          config: nextIpAccessControl,
+          isAuthenticatedGatewaySession: true,
+          isPassthroughRoute: false,
+        });
+        if (!simAcl.allowed) {
+          throw new SelfLockoutError(simIp.ip || "unknown", simAcl.reason);
+        }
+
+        return {
+          ...(body.adminPath ? { adminPath: body.adminPath } : {}),
+          ...(body.vncPath ? { vncPath: body.vncPath } : {}),
+          ...(body.locale ? { locale: body.locale } : {}),
+          ...(body.theme ? { theme: body.theme } : {}),
+          ...(body.trustProxy !== undefined ? { trustProxy: body.trustProxy } : {}),
+          ...(body.publicUrl !== undefined ? { publicUrl: body.publicUrl } : {}),
+          ...(body.allowPublicWebhooks !== undefined
+            ? { allowPublicWebhooks: body.allowPublicWebhooks }
+            : {}),
+          ...(body.allowGuestSharing !== undefined
+            ? { allowGuestSharing: body.allowGuestSharing }
+            : {}),
+          ...(body.allowExternalMcp !== undefined
+            ? { allowExternalMcp: body.allowExternalMcp }
+            : {}),
+          ...(body.allowNativeClientPassthrough !== undefined
+            ? { allowNativeClientPassthrough: body.allowNativeClientPassthrough }
+            : {}),
+          ...(body.clientIpHeader !== undefined ? { clientIpHeader: body.clientIpHeader } : {}),
+          ...(body.trustedProxies !== undefined ? { trustedProxies: body.trustedProxies } : {}),
+          ...(body.ipAccessControl !== undefined ? { ipAccessControl: body.ipAccessControl } : {}),
+          ...(body.releaseChannel ? { releaseChannel: body.releaseChannel } : {}),
+          ...(body.releaseBaseUrl !== undefined ? { releaseBaseUrl: body.releaseBaseUrl } : {}),
+          ...(body.linkedUpdateSnapshotMode !== undefined
+            ? { linkedUpdateSnapshotMode: body.linkedUpdateSnapshotMode }
+            : {}),
+          ...(body.maxRetainedVersions !== undefined
+            ? { maxRetainedVersions: body.maxRetainedVersions }
+            : {}),
+          ...(body.sessionAutoPruneDays !== undefined
+            ? { sessionAutoPruneDays: body.sessionAutoPruneDays }
+            : {}),
+          ...(body.environmentLabel !== undefined
+            ? {
+                workerEnv: {
+                  ...prev.workerEnv,
+                  environmentLabel: body.environmentLabel,
+                },
+              }
+            : {}),
+        };
+      });
+    } catch (err) {
+      if (err instanceof SelfLockoutError) {
+        return reply.code(400).send({
+          ok: false,
+          code: err.code,
+          error: err.message,
+          resolvedIp: err.resolvedIp,
+        });
+      }
+      throw err;
+    }
+
+    if (body.maxRetainedVersions !== undefined && body.maxRetainedVersions > 0) {
+      await versionHub.enforceVersionRetention().catch(() => undefined);
+    }
 
     const labelChanged = body.environmentLabel !== undefined && body.environmentLabel !== prevEnvLabel;
     const releaseMirrorChanged =
@@ -692,7 +937,9 @@ export function registerGatewayApiRoutes(
       if (body.revokeAllSessions) {
         sseTracker.disconnectRevokedSessions(authService);
         try {
-          await authBridge.revokeAllTokensAndSessions();
+          await authBridge.revokeAllTokensAndSessions({
+            log: (line) => supervisor.logs.push("system", line),
+          });
         } catch (err) {
           req.log.warn(
             { err },
@@ -705,12 +952,85 @@ export function registerGatewayApiRoutes(
         path: "/",
         httpOnly: true,
         sameSite: "lax",
-        secure: isSecureRequest(req, updated.trustProxy),
+        secure: isSecureRequest(req, updated),
         maxAge: fresh.maxAgeSeconds,
       });
     }
 
-    return { ok: true, config: updated };
+    let immediateSessionPrune:
+      | {
+          readonly revokedCount: number;
+          readonly failedCount: number;
+          readonly remainingAsync: boolean;
+        }
+      | undefined;
+
+    if (
+      body.sessionAutoPruneDays !== undefined &&
+      updated.sessionAutoPruneDays > 0 &&
+      (prevSessionAutoPruneDays === 0 ||
+        updated.sessionAutoPruneDays < prevSessionAutoPruneDays) &&
+      !(body.newPassword && body.revokeAllSessions) &&
+      supervisor.getState() === "healthy" &&
+      !versionHub.isBusy() &&
+      !snapshotService.isBusy() &&
+      !supervisor.isRemoteUpdateInFlight()
+    ) {
+      const bgAutoPruneOptions = {
+        shouldRun: () =>
+          supervisor.getState() === "healthy" &&
+          !supervisor.isRemoteUpdateInFlight() &&
+          !versionHub.isBusy() &&
+          !snapshotService.isBusy(),
+        log: (line: string) => supervisor.logs.push("system", line),
+      };
+      try {
+        const pruneRes = await authBridge.pruneIdleSessions({
+          idleDays: updated.sessionAutoPruneDays,
+          includeCloudConnect: false,
+          protectVncDesktop: true,
+          maxBatch: 20,
+          timeBudgetMs: 8_000,
+          shouldContinue: () =>
+            configStore.get().sessionAutoPruneDays > 0 &&
+            supervisor.getState() === "healthy" &&
+            !supervisor.isRemoteUpdateInFlight() &&
+            !versionHub.isBusy() &&
+            !snapshotService.isBusy(),
+          log: bgAutoPruneOptions.log,
+        });
+        const remainingAsync = (pruneRes.remainingCount ?? 0) > 0;
+        if (remainingAsync) {
+          authBridge.triggerBackgroundAutoPrune(bgAutoPruneOptions);
+        }
+        immediateSessionPrune = {
+          revokedCount: pruneRes.revokedIds.length,
+          failedCount: pruneRes.failedIds.length,
+          remainingAsync,
+        };
+      } catch (err) {
+        const statusCode =
+          err && typeof err === "object" && "statusCode" in err
+            ? (err as { statusCode?: unknown }).statusCode
+            : undefined;
+        if (statusCode === 409) {
+          authBridge.triggerBackgroundAutoPrune(bgAutoPruneOptions);
+          immediateSessionPrune = {
+            revokedCount: 0,
+            failedCount: 0,
+            remainingAsync: true,
+          };
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      config: updated,
+      clientNetwork: buildClientNetworkDiagnostics(req.raw, updated, capturedRemoteAddress),
+      serverTimeMs: Date.now(),
+      ...(immediateSessionPrune ? { immediateSessionPrune } : {}),
+    };
   });
 
   // Virtual Desktop Control

@@ -98,7 +98,7 @@ flowchart TB
 | **网关内部固定端点** | `/_t3gw/*` | 系统保留常量 | 承载控制台静态资源 `/_t3gw/assets/*`、网关 REST/SSE API `/_t3gw/api/*`、登录与初始化接口。**因内部 API 前缀固定，用户在后台任意热修改 `/admin` 路径均无需重新构建前端静态包**。 |
 | **管理控制台入口** | `/admin` | `ADMIN_PATH` 或后台设置 | 渲染 T3 风格管理控制台 SPA（未认证跳登录页，未初始化跳引导页）。 |
 | **虚拟桌面入口** | `/vnc` | `VNC_PATH` 或后台设置 | Full 镜像下：若桌面休眠则展示唤醒页并触发启动，运行中则反代至回环 `noVNC/websockify`（带静态资源版本前缀防缓存）；Headless 镜像下硬阻断返回 `404`。 |
-| **主工作区（兜底）** | `/` 及其余路径 | 原生保持 | 通过网关会话校验后，全双工反向代理（HTTP + WebSocket Upgrade，`keepAliveTimeout: 95s` / `headersTimeout: 100s`）至 `127.0.0.1:3773`（T3 Code 官方 WebUI），并精确归一化 Docker 网桥回环与 Tailscale Serve 的 `X-Forwarded-For` 以完整放行直连 **2 GiB 大附件流式上传**。此外支持按需开启三类细粒度令牌透传门禁：`allowPublicWebhooks`（`/api/hooks/*`）、`allowGuestSharing`（`/api/guest/*`、`/guest/*`、`/share/*`）与 **`allowExternalMcp` / `ALLOW_EXTERNAL_MCP`**（放行外部 Agent OAuth 2.1 远程 MCP 端点 `/mcp`、`/.well-known/oauth-*`、`/oauth/mcp/*`，同时强制保留 `/connect-agent` 浏览器审批页在网关会话保护之下）。 |
+| **主工作区（兜底）** | `/` 及其余路径 | 原生保持 | 通过网关会话校验后，全双工反向代理（HTTP + WebSocket Upgrade，`keepAliveTimeout: 95s` / `headersTimeout: 100s`）至 `127.0.0.1:3773`（T3 Code 官方 WebUI），并精确归一化 Docker 网桥回环与 Tailscale Serve 的 `X-Forwarded-For` 以完整放行直连 **2 GiB 大附件流式上传**。此外支持按需开启四类细粒度直通门禁：`allowPublicWebhooks`（`/api/hooks/*`）、`allowGuestSharing`（`/api/guest/*`、`/guest/*`、`/share/*`）、**`allowExternalMcp` / `ALLOW_EXTERNAL_MCP`**（放行外部 Agent OAuth 2.1 远程 MCP 端点 `/mcp`、`/.well-known/oauth-*`、`/oauth/mcp/*`，同时强制保留 `/connect-agent` 浏览器审批页在网关会话保护之下）以及 **`allowNativeClientPassthrough` / `ALLOW_NATIVE_CLIENT_PASSTHROUGH`**（默认关闭；放行 T3 Desktop `Add route`、T3 Mobile、`app.t3.codes` 与联动环境 `Peer Links` 经局域网、Tailscale 或受信任 HTTPS 反代直连 HTTP API 与 WebSocket `/ws`、`/ws/voice`、`/api/preview/tunnel`、`/api/preview-stream/ws`，并自动剥离跨源 Cookie 防御 CSWSH，同时始终将 `adminPath`、`vncPath` 与 `/_t3gw/*` 严格锁死在网关口令认证之后）。 |
 
 > [!IMPORTANT]
 > **保留路由冲突校验**：Zod 配置校验器禁止将 `ADMIN_PATH` 或 `VNC_PATH` 设置为 `/`、`/pair`、`/api`、`/mcp`、`/.well-known`、`/assets`、`/_t3gw`、`/ws`、`/oauth`、`/settings`、`/guest`、`/share`、`/threads`、`/projects`、`/workflows`、`/connect`、`/connect-agent`、`/approve-agent`、`/welcome`、`/issues`、`/pull-requests`、`/usage`、`/draft`、`/linked`、`/new` 或两者相同的值，防止遮蔽 T3 Code WebUI 核心路由。
@@ -137,6 +137,17 @@ sequenceDiagram
 - **VNC 内置 T3 桌面版防重签**：`DesktopSupervisor` 拉起桌面版前检查 `saved-environments.json` 并调用 `t3 auth session list --json` 核验唯一标签 `gw-vnc-desktop`。只要会话有效即**零参数直接启动 `t3-code`**（自动复用本地 DPoP 持久会话，0 次签发）；仅在首次启动或会话被手动吊销时，先清理残留同名项再签发唯一一枚绑定凭据。
 - **后台手动扫码配对防堆积**：后台点击「生成手机/外部桌面配对二维码」时，若已存在未过期未消费的手动配对码则直接复用并展示倒计时；点击「重新生成」时先自动 `revoke` 旧码再签新码。
 - **改密联动清退**：管理员修改网关密码并勾选「清退所有已授权设备」时，联动吊销全部网关会话、全部未消费 Pairing Token，并支持一键吊销 T3 活跃外部会话。
+- **活跃会话闲置生命周期管理**：控制台展示各客户端会话的在线态（`connected`）、闲置时长（优先按 `lastConnectedAt` 计算，从未连接则回退至 `createdAt`）及设备/浏览器/系统/IP 元数据；支持多选批量吊销、按天数一键清理离线闲置会话（自动保留在线与 T3 Connect 设备会话），以及通过 `SESSION_AUTO_PRUNE_DAYS`（默认 `0` 关闭，`1~365` 天，每 6 小时后台巡检且开启/下调时即时执行，始终保护在线会话、T3 Connect 设备与 `gw-vnc-desktop`）实现长期闲置会话自动清理。
+
+### 3.3 统一真实客户端 IP 解析与网关级 IP 黑白名单
+
+- **统一真实客户端 IP 解析（`TRUST_PROXY` / `CLIENT_IP_HEADER` / `TRUSTED_PROXIES`）**：
+  - `TRUST_PROXY=false` 时忽略所有转发头，直接取 TCP 对端 IP 杜绝客户端伪造；
+  - `TRUST_PROXY=true` 时仅在直接对端命中 `TRUSTED_PROXIES`（为空时默认信任回环地址与 RFC1918/ULA 私有网桥）才解析转发头，支持 `auto | x-forwarded-for | x-real-ip | cf-connecting-ip | true-client-ip`，对 `X-Forwarded-For` 实行**右向左逐跳剥离**可信代理，并在管理后台实时呈现检测到的客户端 IP 与来源诊断。
+- **网关级 IP 访问控制（`IP_ACCESS_ENABLED` / `IP_WHITELIST_SCOPE` / `IP_ALLOWLIST` / `IP_DENYLIST`）**：
+  - 同时覆盖所有 HTTP 请求与 WebSocket Upgrade 握手，支持 IPv4/IPv6 单地址与 CIDR 网段；
+  - 严格采用**黑名单优先于白名单（Deny-First）**语义；`IP_WHITELIST_SCOPE=all`（默认）在全路由校验白名单，`passthrough` 仅在免网关认证直通路由校验白名单，而黑名单始终全局生效；
+  - 内置回环保护（`alwaysAllowLoopback`）、服务端防自锁校验（若新规则会阻断当前管理员 IP 则拒绝保存并返回 `SELF_LOCKOUT_PREVENTED`），以及显式设置环境变量 `IP_ACCESS_ENABLED=false` 重启容器的应急恢复逃生通道。
 
 ---
 
@@ -154,7 +165,7 @@ sequenceDiagram
   - 所有版本统一存放于持久化卷 `/data/t3/runtime/versions/<version>/`（带 `.install-complete` 完整性校验印章）并通过 `/data/t3/runtime/current` 符号链接指向当前激活版本。
   - **Full 镜像**：下载 `T3-Code-<ver>-<arch>.deb`，校验官方 `latest-linux*.yml` / `nightly-linux*.yml` 中 `SHA-512` 后在 `/data/gateway/.staging`（`0700`）内使用 `dpkg-deb -x` 解包并同时生成 `t3-server-launcher` 与 `t3` 入口；当上游 `t3` 后台 `stageLatest()` 预拉取新版本 CLI 槽位或外部客户端触发 `selfUpdate` 时，协调器在后台不停旧服（零停机预阶段）自动将 CLI 槽位异步预补齐为完整 `.deb` 桌面+服务端槽位，确保正式切流零等待并在提交后自动同步重启 VNC 内的 T3 桌面客户端至新版本。
   - **Headless 镜像**：下载 `t3-<ver>-linux-<arch>.tar.gz`，校验官方 `SHA256SUMS` 后原子解包。
-  - **`.gateway-pins` 防清理保护**：网关在 `/data/t3/runtime/.gateway-pins/<ver>` 维护已安装槽位引用并登记至 `/data/t3/runtime/launchers`，防止上游后台 `pruneRuntimesOnStart` 误删用户在 `/admin` 保留的历史回滚版本。
+  - **`.gateway-pins` 防清理保护与可控历史版本保留策略**：网关在 `/data/t3/runtime/.gateway-pins/<ver>` 维护已安装槽位引用并登记至 `/data/t3/runtime/launchers`，防止上游后台 `pruneRuntimesOnStart` 误删用户在 `/admin` 保留的历史回滚版本；同时支持通过 `MAX_RETAINED_VERSIONS`（默认 `3`，`0` 表示不限制，亦可在控制台热修改）自动裁剪超出上限的最旧非激活版本（始终保留当前激活版本），并提供一键清理全部非激活历史版本接口（`POST /_t3gw/api/v1/versions/prune`）。
 - **安全切换与失败自动回滚流水线**：
   1. 预检数据卷剩余空间（默认阈值 `≥ 1536 MB`）；
   2. 自动创建升级前轻量快照（记录原版本号与备份归档 ID）；
@@ -255,8 +266,8 @@ flowchart LR
 ```
 
 - **GitHub Actions 自动编译与 GHCR 发布地址**（[查看 GitHub Container Registry 镜像主页](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)）：
-  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.10` / `:v0.2.10`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
-  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.10-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.11` / `:v0.2.11`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.11-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
   - **动态上游种子缓存击穿（Dynamic `T3_VERSION` Cache-Busting）**：CI 在构建前动态查询 `pingdotgg/t3code` 最新稳定版标签并作为 `T3_VERSION` 构建参数仅注入 `headless` 与 `full` 末级阶段，既保证上游发版时自动刷新内置 T3 Code 种子层，又使共享 `base-dev` 满血底座层缓存 100% 无损复用。
 
 ### 6.2 标准持久化数据卷规划
@@ -294,6 +305,9 @@ services:
       ENVIRONMENT_LABEL: "T3 Code Docker"
       DEFAULT_LOCALE: "zh-CN"      # zh-CN | en-US
       RELEASE_CHANNEL: "stable"    # stable | nightly
+      LINKED_UPDATE_SNAPSHOT_MODE: ""
+      MAX_RETAINED_VERSIONS: ""    # 留空默认 3，0 不限制
+      SESSION_AUTO_PRUNE_DAYS: ""  # 留空默认 0 关闭，支持 1~365 天
       PUID: "1000"
       PGID: "1000"
       TZ: "Asia/Shanghai"
@@ -303,9 +317,16 @@ services:
       DESKTOP_IDLE_MINUTES: "30"
       TRUST_PROXY: "0"
       PUBLIC_URL: ""
+      CLIENT_IP_HEADER: ""
+      TRUSTED_PROXIES: ""
       ALLOW_PUBLIC_WEBHOOKS: ""
       ALLOW_GUEST_SHARING: ""
       ALLOW_EXTERNAL_MCP: ""
+      ALLOW_NATIVE_CLIENT_PASSTHROUGH: ""
+      IP_ACCESS_ENABLED: ""
+      IP_WHITELIST_SCOPE: ""
+      IP_ALLOWLIST: ""
+      IP_DENYLIST: ""
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       ALL_PROXY: ""
@@ -367,9 +388,16 @@ services:
       DESKTOP_IDLE_MINUTES: "30"
       TRUST_PROXY: "0"
       PUBLIC_URL: ""
+      CLIENT_IP_HEADER: ""
+      TRUSTED_PROXIES: ""
       ALLOW_PUBLIC_WEBHOOKS: ""
       ALLOW_GUEST_SHARING: ""
       ALLOW_EXTERNAL_MCP: ""
+      ALLOW_NATIVE_CLIENT_PASSTHROUGH: ""
+      IP_ACCESS_ENABLED: ""
+      IP_WHITELIST_SCOPE: ""
+      IP_ALLOWLIST: ""
+      IP_DENYLIST: ""
     volumes:
       - ./data/gateway:/data/gateway
       - ./data/t3:/data/t3
@@ -398,7 +426,8 @@ t3code-docker/
 │   ├── shared/                        # @t3-docker/shared：前后端共享契约层
 │   │   └── src/
 │   │       ├── env.schema.ts          # 环境变量 Zod 解析与默认值
-│   │       ├── config.schema.ts       # 动态持久化配置与路径防冲突校验
+│   │       ├── config.schema.ts       # 动态持久化配置、IP 规则与路径防冲突校验
+│   │       ├── ip-utils.ts            # IPv4/IPv6/CIDR 解析、规范化与网段匹配
 │   │       ├── api.contracts.ts       # 所有模块请求/响应 DTO Zod Schemas
 │   │       └── constants.ts           # 保留路由、错误码、Agent 与工具清单常量
 │   ├── gateway/                       # @t3-docker/gateway：Fastify 安全网关与编排核心
@@ -406,7 +435,7 @@ t3code-docker/
 │   │   │   ├── index.ts               # 进程入口、优雅停机信号处理
 │   │   │   ├── app.ts                 # Fastify 实例装配、动态路由分发与 HTTP/WS 反代
 │   │   │   ├── config/                # ConfigStore（原子写 + 内存热重载）
-│   │   │   ├── security/              # 口令 scrypt 哈希、签名 Session、IP 限流、EnvSanitizer
+│   │   │   ├── security/              # 口令 scrypt 哈希、签名 Session、真实 IP 解析、IP 黑白名单、限流与 EnvSanitizer
 │   │   │   ├── auth-bridge/           # T3AuthBridge（幂等配对、防重签 Singleflight、会话管理）
 │   │   │   ├── supervisor/            # T3ProcessSupervisor（状态机、探针、RingBuffer SSE 日志）
 │   │   │   ├── versions/              # VersionHubService（Release 探测、SHA256、原子切换与自动回滚）
@@ -458,19 +487,22 @@ t3code-docker/
   - `POST /_t3gw/api/v1/supervisor/action` — 执行 `start | stop | restart | doctor`
   - `GET  /_t3gw/api/v1/supervisor/logs` — SSE 实时日志流与历史环形缓冲
 - **版本中心 (`/versions`)**
-  - `GET  /_t3gw/api/v1/versions` — 当前版本、本地已安装版本列表、远端 `stable`/`nightly` 最新 Release 信息
-  - `POST /_t3gw/api/v1/versions/install` — 下载校验并原子切换至指定版本（升级前自动快照 + 失败自动回滚）
-  - `DELETE /_t3gw/api/v1/versions/:version` — 清理非当前激活的历史版本目录释放磁盘
+  - `GET  /_t3gw/api/v1/versions` — 当前版本、本地已安装版本列表、保留上限 (`maxRetainedVersions`)、远端 `stable`/`nightly` 最新 Release 信息
+  - `POST /_t3gw/api/v1/versions/install` — 下载校验并原子切换至指定版本（升级前可选快照 + 失败自动回滚 + 自动按保留上限清理旧版）
+  - `POST /_t3gw/api/v1/versions/prune` — 一键清理除当前激活版本外的全部历史缓存槽位，返回已删除版本列表与释放空间
+  - `DELETE /_t3gw/api/v1/versions/:version` — 清理指定非当前激活的历史版本目录释放磁盘
 - **T3 Connect 与访问配对 (`/access` & `/connect`)**
   - `GET  /_t3gw/api/v1/connect/status` — 读取 `t3 connect` 状态、实时偏好与待审批设备列表
   - `POST /_t3gw/api/v1/connect/toggle` — 开启/关闭 T3 Connect（未授权时返回流式设备码任务 ID）
   - `POST /_t3gw/api/v1/connect/preferences` — 热更新 `publishAgentActivity` / `holdWebhooksWhileOffline`
   - `POST /_t3gw/api/v1/connect/devices/:code` — 批准 (`approve`) 或吊销 (`revoke`) T3 Connect 设备
   - `POST /_t3gw/api/v1/connect/logout` — 彻底清除 T3 Connect 账号授权
-  - `GET  /_t3gw/api/v1/access/sessions` — 列出活跃 T3 会话与未消费配对码
+  - `GET  /_t3gw/api/v1/access/sessions` — 列出活跃 T3 会话（含在线态、`lastConnectedAt`、签发时间与设备/IP 元数据）与未消费配对码
   - `POST /_t3gw/api/v1/access/pairings` — 幂等获取或重新签发扫码配对链接
   - `DELETE /_t3gw/api/v1/access/sessions/:id` — 吊销指定 T3 会话
-  - `PUT  /_t3gw/api/v1/settings` — 热更新网关口令、`adminPath`、`vncPath`、`trustProxy`、`allowPublicWebhooks`、`allowGuestSharing`、`allowExternalMcp` 与默认语言
+  - `POST /_t3gw/api/v1/access/sessions/revoke-batch` — 批量吊销选中的多个 T3 客户端会话并返回最新会话列表
+  - `POST /_t3gw/api/v1/access/sessions/prune-idle` — 一键清理连续闲置达到指定天数（`idleDays`）的离线会话（默认保留在线会话与 T3 Connect 设备）
+  - `PUT  /_t3gw/api/v1/settings` — 热更新网关口令、`adminPath`、`vncPath`、`trustProxy`、`clientIpHeader`、`trustedProxies`、`allowPublicWebhooks`、`allowGuestSharing`、`allowExternalMcp`、`allowNativeClientPassthrough`、`ipAccessControl`（含服务端 `SELF_LOCKOUT_PREVENTED` 自锁校验与实时检测 IP 诊断）、`linkedUpdateSnapshotMode`、`maxRetainedVersions`（调低时即时触发旧版本裁剪）、`sessionAutoPruneDays`（开启或下调时即时触发闲置会话清理并按 6 小时周期后台巡检）及默认语言
 - **虚拟桌面管控 (`/desktop`)**
   - `GET  /_t3gw/api/v1/desktop/status` — 休眠/运行状态、分辨率、活跃连接数、剩余自动休眠倒计时
   - `POST /_t3gw/api/v1/desktop/action` — `start | stop | restart | launch-t3-desktop | launch-chromium`

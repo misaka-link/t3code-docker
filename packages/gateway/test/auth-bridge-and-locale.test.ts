@@ -144,6 +144,7 @@ describe("T3AuthBridge Zero-Duplicate Issuance & Browser Locale Sync", () => {
         id: "sess-vnc-1",
         label: VNC_DESKTOP_SESSION_LABEL,
         subject: "one-time-token",
+        method: "dpop-access-token",
         createdAt: "2026-11-25T13:30:55.565Z",
         expiresAt: "2027-11-25T13:30:55.565Z",
       },

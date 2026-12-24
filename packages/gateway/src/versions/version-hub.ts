@@ -9,6 +9,7 @@ import {
   resolvePreSwitchSnapshotScope,
   type GatewayEnv,
   type PreSwitchSnapshotMode,
+  type PruneVersionsResponse,
   type ReleaseChannel,
   type ReleaseItem,
   type VersionSwitchPhase,
@@ -24,6 +25,7 @@ import {
   chownPathToCoderIfRoot,
   compareExactServiceVersions,
   isExactServiceVersion,
+  readPersistedServiceState,
   type PendingServiceUpdate,
   type TerminalServiceUpdateOutcome,
 } from "../supervisor/service-protocol.js";
@@ -32,7 +34,7 @@ import type {
   T3ProcessSupervisor,
 } from "../supervisor/t3-supervisor.js";
 import type { OperationTaskManager, TaskRunContext } from "../tasks/operation-task-manager.js";
-import { fileExists, writeFileAtomic } from "../utils/atomic-fs.js";
+import { writeFileAtomic } from "../utils/atomic-fs.js";
 import { getFreeDiskMb, runWorkerCommand, syncT3CliBinShim } from "../utils/cli-runner.js";
 
 export interface GithubReleaseAsset {
@@ -610,6 +612,109 @@ async function runSingleFetchSegment(params: {
   }
 }
 
+async function readRegularFileBoundedNoFollow(
+  filePath: string,
+  maxBytes = 65_536,
+): Promise<string | null> {
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) return null;
+  const flags =
+    fsSync.constants.O_RDONLY |
+    (fsSync.constants.O_NOFOLLOW ?? 0) |
+    (fsSync.constants.O_NONBLOCK ?? 0);
+  let fh: fs.FileHandle | undefined;
+  try {
+    fh = await fs.open(filePath, flags);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) {
+      return null;
+    }
+    if (maxBytes === 0) {
+      return st.size === 0 ? "" : null;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const limit = maxBytes + 1;
+    while (total < limit) {
+      const chunkLen = Math.min(16_384, limit - total);
+      const buf = Buffer.allocUnsafe(chunkLen);
+      const { bytesRead } = await fh.read(buf, 0, chunkLen, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        return null;
+      }
+      chunks.push(bytesRead === chunkLen ? buf : buf.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
+function isSafeExternalLauncherPath(line: string, pinsDir: string): boolean {
+  if (line.length === 0 || line.length > 512) return false;
+  if (/[\x00-\x1f\x7f]/.test(line)) return false;
+  if (!path.isAbsolute(line)) return false;
+  if (line.split(/[\\/]/).includes("..")) return false;
+  if (/[:;"{}<>`$|=\t]/.test(line)) return false;
+  const pinsResolved = path.resolve(pinsDir);
+  const pinsPrefix = `${pinsResolved}${path.sep}`;
+  const rawPinsPrefix = `${pinsDir}${path.sep}`;
+  if (line === pinsDir || line.startsWith(rawPinsPrefix)) return false;
+  const lineResolved = path.resolve(line);
+  if (lineResolved === pinsResolved || lineResolved.startsWith(pinsPrefix)) return false;
+  return true;
+}
+
+function compareInstalledVersionEntriesDesc(
+  a: { readonly version: string; readonly installedAt: string },
+  b: { readonly version: string; readonly installedAt: string },
+): number {
+  const aSemver = isExactServiceVersion(a.version);
+  const bSemver = isExactServiceVersion(b.version);
+  if (aSemver !== bSemver) return aSemver ? -1 : 1;
+  if (aSemver && bSemver) {
+    const cmp = compareExactServiceVersions(b.version, a.version);
+    if (cmp !== 0) return cmp;
+  }
+  const timeCmp = b.installedAt.localeCompare(a.installedAt);
+  if (timeCmp !== 0) return timeCmp;
+  return b.version.localeCompare(a.version);
+}
+
+export function selectVersionsToPrune(params: {
+  readonly installed: ReadonlyArray<{
+    readonly version: string;
+    readonly installedAt: string;
+    readonly sizeMb: number;
+  }>;
+  readonly activeVersion: string | null;
+  readonly maxRetainedVersions: number;
+  readonly protectedVersions?: ReadonlySet<string>;
+}): Array<{ readonly version: string; readonly installedAt: string; readonly sizeMb: number }> {
+  if (!Number.isFinite(params.maxRetainedVersions) || params.maxRetainedVersions <= 0) {
+    return [];
+  }
+  const protectedSet = new Set<string>(params.protectedVersions ?? []);
+  if (params.activeVersion) {
+    protectedSet.add(params.activeVersion);
+  }
+  const sorted = [...params.installed].sort(compareInstalledVersionEntriesDesc);
+  const keepSet = new Set<string>();
+  for (const item of sorted) {
+    if (protectedSet.has(item.version)) {
+      keepSet.add(item.version);
+    }
+  }
+  for (const item of sorted) {
+    if (keepSet.size >= params.maxRetainedVersions) break;
+    keepSet.add(item.version);
+  }
+  return sorted.filter((item) => !keepSet.has(item.version));
+}
+
 type VersionTaskLogContext = Pick<TaskRunContext, "log" | "setProgress">;
 
 export class VersionHubService implements RemoteSelfUpdateCoordinator {
@@ -638,6 +743,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   private backgroundPrestagePromise: Promise<void> | null = null;
   private backgroundPrestageTimer: ReturnType<typeof setInterval> | null = null;
   private removingVersionCount = 0;
+  private pruning = false;
+  private rollbackProtectedVersion: string | null = null;
   private lastPrestageNetworkKey = "";
   private readonly prestageFailures = new Map<
     string,
@@ -665,27 +772,139 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
    */
   public async initRuntimeSlots(): Promise<void> {
     try {
-      const entries = await fs.readdir(this.versionsDir, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-        const verDir = path.join(this.versionsDir, entry.name);
-        const debLauncher = path.join(verDir, "t3-server-launcher");
-        const cliEntry = path.join(verDir, "t3");
-        const optDir = path.join(verDir, "opt");
-        if (await fileExists(optDir)) {
-          await this.createCleanDesktopServerLauncher(verDir).catch(() => undefined);
-          await this.chownItemToCoderIfRoot(debLauncher);
-          await this.chownItemToCoderIfRoot(cliEntry);
-        } else if ((await fileExists(debLauncher)) && !(await fileExists(cliEntry))) {
-          const content = await fs.readFile(debLauncher, "utf8");
-          await writeFileAtomic(cliEntry, content, 0o755);
-          await this.chownItemToCoderIfRoot(cliEntry);
+      const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false);
+      if (safeHierarchy) {
+        const entries = await fs.readdir(this.versionsDir, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
+          if (!isExactServiceVersion(entry.name)) continue;
+          const verDir = path.join(this.versionsDir, entry.name);
+          const verStat = await fs.lstat(verDir).catch(() => null);
+          if (!verStat || verStat.isSymbolicLink() || !verStat.isDirectory()) continue;
+
+          const debLauncher = path.join(verDir, "t3-server-launcher");
+          const cliEntry = path.join(verDir, "t3");
+          const optDir = path.join(verDir, "opt");
+          const [optStat, debLauncherStat, cliEntryStat] = await Promise.all([
+            fs.lstat(optDir).catch(() => null),
+            fs.lstat(debLauncher).catch(() => null),
+            fs.lstat(cliEntry).catch(() => null),
+          ]);
+
+          if (optStat) {
+            if (optStat.isSymbolicLink() || !optStat.isDirectory()) continue;
+            if (
+              (debLauncherStat && (debLauncherStat.isSymbolicLink() || !debLauncherStat.isFile())) ||
+              (cliEntryStat && (cliEntryStat.isSymbolicLink() || !cliEntryStat.isFile()))
+            ) {
+              continue;
+            }
+            await this.createCleanDesktopServerLauncher(verDir).catch(() => undefined);
+            await this.chownItemToCoderIfRoot(debLauncher);
+            await this.chownItemToCoderIfRoot(cliEntry);
+          } else if (
+            debLauncherStat &&
+            !debLauncherStat.isSymbolicLink() &&
+            debLauncherStat.isFile() &&
+            !cliEntryStat
+          ) {
+            const content = await readRegularFileBoundedNoFollow(debLauncher, 65_536);
+            if (content !== null) {
+              await writeFileAtomic(cliEntry, content, 0o755);
+              await this.chownItemToCoderIfRoot(cliEntry);
+            }
+          }
         }
       }
       await this.syncInstalledRuntimePins();
+      const persisted = await readPersistedServiceState(
+        this.gatewayEnv.T3CODE_HOME,
+        this.gatewayEnv.T3GW_DATA_DIR,
+      ).catch(() => undefined);
+      if (persisted?.update?.status !== "pending") {
+        await this.enforceVersionRetention().catch(() => undefined);
+      }
     } catch {
       // Best-effort runtime slot initialization
     }
+  }
+
+  private async removePathAsCoderOrDirect(targetPath: string): Promise<void> {
+    if (!targetPath || targetPath.includes("\0")) {
+      throw new Error("Refusing to remove invalid path.");
+    }
+    const homeResolved = path.resolve(this.gatewayEnv.T3CODE_HOME);
+    const runtimeResolved = path.resolve(path.dirname(this.versionsDir));
+    const versionsResolved = path.resolve(this.versionsDir);
+    const pinsResolved = path.resolve(this.pinsDir);
+    const targetResolved = path.resolve(targetPath);
+    const relFromHome = path.relative(homeResolved, targetResolved);
+    if (
+      !relFromHome ||
+      relFromHome === ".." ||
+      relFromHome.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relFromHome) ||
+      targetResolved === homeResolved ||
+      targetResolved === runtimeResolved ||
+      targetResolved === versionsResolved ||
+      targetResolved === pinsResolved
+    ) {
+      throw new Error(`Refusing to remove protected or out-of-bounds path: ${targetPath}`);
+    }
+
+    if (
+      process.platform === "linux" &&
+      Boolean(this.gatewayEnv.CODER_USER) &&
+      typeof process.getuid === "function" &&
+      process.getuid() === 0
+    ) {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          "gosu",
+          [this.gatewayEnv.CODER_USER, "rm", "-rf", "--", targetResolved],
+          {
+            stdio: ["ignore", "ignore", "pipe"],
+            env: {
+              PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+              LANG: "C.UTF-8",
+            },
+          },
+        );
+        let stderr = "";
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (d: string) => {
+          if (stderr.length < 4096) stderr += d;
+        });
+        child.once("error", (err) => reject(err));
+        child.once("close", (code, sig) => {
+          if (code === 0) {
+            resolve();
+          } else {
+            const detail =
+              stderr.trim() || (sig ? `killed by ${sig}` : `exit code ${code ?? -1}`);
+            reject(
+              new Error(
+                `Failed to remove ${targetResolved} as ${this.gatewayEnv.CODER_USER}: ${detail}`,
+              ),
+            );
+          }
+        });
+      });
+      return;
+    }
+
+    const st = await fs.lstat(targetResolved).catch((err: unknown) => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    });
+    if (!st) return;
+    if (st.isSymbolicLink()) {
+      await fs.unlink(targetResolved).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      });
+      return;
+    }
+    await fs.rm(targetResolved, { recursive: true, force: true });
   }
 
   private async ensureSafeRuntimeHierarchy(createIfMissing: boolean): Promise<boolean> {
@@ -732,16 +951,18 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
       if (!isExactServiceVersion(entry.name)) continue;
       const verDir = path.join(this.versionsDir, entry.name);
+      const verStat = await fs.lstat(verDir).catch(() => null);
+      if (!verStat || verStat.isSymbolicLink() || !verStat.isDirectory()) continue;
       const markerPath = path.join(verDir, ".install-complete");
-      if (!(await fileExists(markerPath))) continue;
-      const markerVal = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim();
+      const markerVal = (await readRegularFileBoundedNoFollow(markerPath, 256))?.trim();
       if (markerVal !== entry.name) continue;
-      if (
-        this.gatewayEnv.T3GW_VARIANT === "full" &&
-        entry.name !== activeVersion &&
-        !(await fileExists(path.join(verDir, "t3-server-launcher")))
-      ) {
-        continue;
+      if (this.gatewayEnv.T3GW_VARIANT === "full" && entry.name !== activeVersion) {
+        const launcherStat = await fs
+          .lstat(path.join(verDir, "t3-server-launcher"))
+          .catch(() => null);
+        if (!launcherStat || launcherStat.isSymbolicLink() || !launcherStat.isFile()) {
+          continue;
+        }
       }
       validVersions.add(entry.name);
     }
@@ -749,34 +970,52 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     const existingPins = await fs.readdir(this.pinsDir).catch(() => []);
     for (const pinName of existingPins) {
       if (!validVersions.has(pinName)) {
-        await fs.rm(path.join(this.pinsDir, pinName), { force: true }).catch(() => undefined);
+        await this.removePathAsCoderOrDirect(path.join(this.pinsDir, pinName)).catch(
+          () => undefined,
+        );
       }
     }
 
     const managedPinPaths: string[] = [];
     for (const ver of Array.from(validVersions).sort()) {
       const pinLink = path.join(this.pinsDir, ver);
+      const existingPinStat = await fs.lstat(pinLink).catch(() => null);
+      if (existingPinStat && existingPinStat.isDirectory()) {
+        await this.removePathAsCoderOrDirect(pinLink);
+      }
       const t3Entry = path.join(this.versionsDir, ver, "t3");
-      const targetEntry = (await fileExists(t3Entry))
-        ? t3Entry
-        : path.join(this.versionsDir, ver, ".install-complete");
+      const t3Stat = await fs.lstat(t3Entry).catch(() => null);
+      const targetEntry =
+        t3Stat && !t3Stat.isSymbolicLink() && t3Stat.isFile()
+          ? t3Entry
+          : path.join(this.versionsDir, ver, ".install-complete");
       await this.replaceFileSymlinkAtomic(pinLink, targetEntry);
       await this.chownItemToCoderIfRoot(pinLink);
       managedPinPaths.push(pinLink);
     }
 
-    const existingLaunchersRaw = await fs.readFile(this.launchersFilePath, "utf8").catch(() => "");
-    const pinsPrefix = `${this.pinsDir}${path.sep}`;
+    let existingLaunchersRaw = "";
+    const launchersStatBefore = await fs.lstat(this.launchersFilePath).catch(() => null);
+    if (launchersStatBefore) {
+      if (launchersStatBefore.isSymbolicLink() || !launchersStatBefore.isFile()) {
+        await this.removePathAsCoderOrDirect(this.launchersFilePath);
+      } else {
+        existingLaunchersRaw =
+          (await readRegularFileBoundedNoFollow(this.launchersFilePath, 65_536)) ?? "";
+      }
+    }
+
     const externalLaunchers = existingLaunchersRaw
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .filter((line) => line.length > 0 && line !== this.pinsDir && !line.startsWith(pinsPrefix));
+      .filter((line) => isSafeExternalLauncherPath(line, this.pinsDir))
+      .slice(0, 128);
 
     const mergedLines = Array.from(new Set([...externalLaunchers, ...managedPinPaths]));
     const body = mergedLines.length > 0 ? `${mergedLines.join("\n")}\n` : "";
-    const launchersStat = await fs.lstat(this.launchersFilePath).catch(() => null);
-    if (launchersStat && (launchersStat.isSymbolicLink() || launchersStat.isDirectory())) {
-      await fs.rm(this.launchersFilePath, { recursive: true, force: true });
+    const launchersStatAfter = await fs.lstat(this.launchersFilePath).catch(() => null);
+    if (launchersStatAfter && (launchersStatAfter.isSymbolicLink() || !launchersStatAfter.isFile())) {
+      await this.removePathAsCoderOrDirect(this.launchersFilePath);
     }
     await writeFileAtomic(this.launchersFilePath, body, 0o644);
     await this.chownToCoderIfRoot(this.pinsDir);
@@ -787,14 +1026,57 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     return this.switching;
   }
 
+  public isBusy(): boolean {
+    return (
+      this.switching ||
+      this.remoteUpdateActive ||
+      this.pruning ||
+      this.removingVersionCount > 0 ||
+      Boolean(this.taskManager?.getActiveTask("versions"))
+    );
+  }
+
   public setTaskManager(taskManager: OperationTaskManager): void {
     this.taskManager = taskManager;
   }
 
+  private createBusyConflictError(operationLabel: string): Error & {
+    statusCode: number;
+    code?: string;
+    activeTaskId?: string;
+  } {
+    const activeTask = this.taskManager?.getActiveTask("versions");
+    const reason =
+      this.pruning || this.removingVersionCount > 0
+        ? "another version cleanup/deletion is in progress"
+        : "a version switch is in progress";
+    const err = new Error(`Cannot ${operationLabel} while ${reason}.`) as Error & {
+      statusCode: number;
+      code?: string;
+      activeTaskId?: string;
+    };
+    err.statusCode = 409;
+    if (activeTask) {
+      err.code = "TASK_CONFLICT";
+      err.activeTaskId = activeTask.id;
+    }
+    return err;
+  }
+
   public assertNotBusy(): void {
     const activeTask = this.taskManager?.getActiveTask("versions");
-    if (this.switching) {
-      const err = new Error("Another version switch operation is already in progress.") as Error & {
+    if (
+      this.switching ||
+      this.remoteUpdateActive ||
+      this.pruning ||
+      this.removingVersionCount > 0 ||
+      Boolean(activeTask)
+    ) {
+      const message =
+        this.pruning || this.removingVersionCount > 0
+          ? "Cannot start a version switch while version cleanup/deletion is in progress."
+          : "Another version switch operation is already in progress.";
+      const err = new Error(message) as Error & {
         statusCode?: number;
         code?: string;
         activeTaskId?: string;
@@ -806,21 +1088,16 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       }
       throw err;
     }
-    if (activeTask) {
-      const err = new Error("Another version switch operation is already in progress.") as Error & {
-        statusCode?: number;
-        code?: string;
-        activeTaskId?: string;
-      };
-      err.statusCode = 409;
-      err.code = "TASK_CONFLICT";
-      err.activeTaskId = activeTask.id;
-      throw err;
-    }
   }
 
   public tryReserveRemoteUpdate(): boolean {
-    if (this.switching || Boolean(this.taskManager?.getActiveTask("versions"))) {
+    if (
+      this.switching ||
+      this.remoteUpdateActive ||
+      this.pruning ||
+      this.removingVersionCount > 0 ||
+      Boolean(this.taskManager?.getActiveTask("versions"))
+    ) {
       return false;
     }
     if (this.backgroundPrestaging) {
@@ -860,11 +1137,14 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     }
     const knownSizeBytes = this.lookupCachedAssetSizeBytes(pending.targetVersion);
     const isFull = this.gatewayEnv.T3GW_VARIANT === "full";
+    const launcherStat = isFull
+      ? fsSync.lstatSync(
+          path.join(this.versionsDir, pending.targetVersion, "t3-server-launcher"),
+          { throwIfNoEntry: false },
+        )
+      : undefined;
     const debAlreadyCached =
-      isFull &&
-      fsSync.existsSync(
-        path.join(this.versionsDir, pending.targetVersion, "t3-server-launcher"),
-      );
+      isFull && Boolean(launcherStat && !launcherStat.isSymbolicLink() && launcherStat.isFile());
     const needsDownload = isFull && !debAlreadyCached;
     this.switching = true;
     this.remoteUpdateActive = true;
@@ -941,8 +1221,11 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         );
       } catch (err) {
         if (!signal.aborted) {
-          if (!(await fileExists(path.join(targetDir, "t3-server-launcher")))) {
-            await fs.rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
+          const launcherStat = await fs
+            .lstat(path.join(targetDir, "t3-server-launcher"))
+            .catch(() => null);
+          if (!launcherStat || launcherStat.isSymbolicLink() || !launcherStat.isFile()) {
+            await this.removePathAsCoderOrDirect(targetDir).catch(() => undefined);
           }
         }
         const formatted = formatTransferError(err);
@@ -1054,10 +1337,15 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
     await this.syncInstalledRuntimePins().catch(() => undefined);
 
+    const bridge = this.remoteTaskBridge;
+    await this.enforceVersionRetention({
+      allowDuringOwnSwitch: true,
+      ...(bridge ? { taskCtx: bridge.ctx } : {}),
+    }).catch(() => undefined);
+
     const restartDesktop = this.remoteUpdateWasDesktopRunning;
     this.remoteUpdateWasDesktopRunning = false;
 
-    const bridge = this.remoteTaskBridge;
     this.remoteTaskBridge = null;
     if (bridge) {
       bridge.ctx.log(
@@ -1077,7 +1365,8 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
 
   public async onTrialReverted(outcome: TerminalServiceUpdateOutcome): Promise<boolean> {
     const prevDir = path.join(this.versionsDir, outcome.fromVersion);
-    if (await fileExists(prevDir)) {
+    const prevStat = await fs.lstat(prevDir).catch(() => null);
+    if (prevStat && !prevStat.isSymbolicLink() && prevStat.isDirectory()) {
       await this.replaceSymlinkAtomic(this.currentLinkPath, prevDir).catch(() => undefined);
     }
     await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
@@ -1188,8 +1477,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       Boolean(this.gatewayEnv.T3_BIN_PATH) ||
       this.switching ||
       this.remoteUpdateActive ||
+      this.pruning ||
       this.backgroundPrestaging ||
-      this.removingVersionCount > 0
+      this.removingVersionCount > 0 ||
+      Boolean(this.taskManager?.getActiveTask("versions"))
     ) {
       return [];
     }
@@ -1236,6 +1527,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           abortController.signal.aborted ||
           this.switching ||
           this.remoteUpdateActive ||
+          this.pruning ||
           this.removingVersionCount > 0
         ) {
           return;
@@ -1252,7 +1544,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         const markerStat = await fs.lstat(markerPath).catch(() => null);
         if (!markerStat || !markerStat.isFile() || markerStat.isSymbolicLink()) continue;
 
-        const markerText = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim();
+        const markerText = (await readRegularFileBoundedNoFollow(markerPath, 256))?.trim();
         if (markerText !== ver) continue;
 
         if (await this.isFullDebSlotComplete(verDir, ver)) {
@@ -1286,6 +1578,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           abortController.signal.aborted ||
           this.switching ||
           this.remoteUpdateActive ||
+          this.pruning ||
           this.removingVersionCount > 0
         ) {
           return;
@@ -1338,6 +1631,21 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
             `[version-hub] Warning: background pre-staging full .deb for upstream staged slot v${ver} failed (attempt ${attempts}/${PRESTAGE_MAX_ATTEMPTS}): ${formatted}`,
           );
         }
+      }
+
+      if (
+        upgraded.length > 0 &&
+        !abortController.signal.aborted &&
+        !this.switching &&
+        !this.remoteUpdateActive &&
+        !this.pruning &&
+        this.removingVersionCount === 0 &&
+        !this.taskManager?.getActiveTask("versions")
+      ) {
+        await this.enforceVersionRetention({
+          skipPrestageCancel: true,
+          extraProtectedVersions: new Set(upgraded),
+        }).catch(() => undefined);
       }
     };
 
@@ -1405,6 +1713,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     return {
       channel,
       linkedUpdateSnapshotMode: cfg.linkedUpdateSnapshotMode,
+      maxRetainedVersions: cfg.maxRetainedVersions,
       activeVersion,
       installedVersions,
       remoteReleases,
@@ -1552,9 +1861,13 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       await this.cancelBackgroundPrestageAndWait();
       const targetDir = path.join(this.versionsDir, input.version);
       const markerPath = path.join(targetDir, ".install-complete");
+      const targetDirStat = await fs.lstat(targetDir).catch(() => null);
+      const markerText =
+        targetDirStat && !targetDirStat.isSymbolicLink() && targetDirStat.isDirectory()
+          ? (await readRegularFileBoundedNoFollow(markerPath, 256))?.trim()
+          : null;
       const alreadyInstalled =
-        (await fileExists(markerPath)) &&
-        (await fs.readFile(markerPath, "utf8")).trim() === input.version &&
+        markerText === input.version &&
         (this.gatewayEnv.T3GW_VARIANT !== "full" ||
           (await this.isFullDebSlotComplete(targetDir, input.version)));
 
@@ -1624,6 +1937,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       this.updateProgress(input.version, "activating", { percent: null });
       taskCtx?.setProgress({ phase: "activating", percent: null });
       await this.activateVersionWithRollback(input.version, targetDir, 45_000, taskCtx);
+      await this.enforceVersionRetention({
+        allowDuringOwnSwitch: true,
+        ...(taskCtx ? { taskCtx } : {}),
+      }).catch(() => undefined);
       const doneMsg = `[versions] Successfully switched active T3 Code runtime to v${input.version}.`;
       this.supervisor.logs.push("system", doneMsg);
       taskCtx?.log("system", doneMsg);
@@ -1642,30 +1959,314 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     }
   }
 
-  public async removeInstalledVersion(version: string): Promise<VersionsOverview> {
-    if (this.switching || Boolean(this.taskManager?.getActiveTask("versions"))) {
-      const err = new Error("Cannot delete versions while a version switch is in progress.") as Error & {
-        statusCode?: number;
-      };
-      err.statusCode = 409;
-      throw err;
+  private async readPendingProtectedVersions(
+    persistedOverride?: Awaited<ReturnType<typeof readPersistedServiceState>>,
+  ): Promise<Set<string>> {
+    const protectedSet = new Set<string>();
+    const persisted =
+      persistedOverride !== undefined
+        ? persistedOverride
+        : await readPersistedServiceState(
+            this.gatewayEnv.T3CODE_HOME,
+            this.gatewayEnv.T3GW_DATA_DIR,
+          ).catch(() => undefined);
+    if (persisted?.activeVersion && isExactServiceVersion(persisted.activeVersion)) {
+      protectedSet.add(persisted.activeVersion);
     }
+    if (persisted?.update?.status === "pending") {
+      if (isExactServiceVersion(persisted.update.fromVersion)) {
+        protectedSet.add(persisted.update.fromVersion);
+      }
+      if (isExactServiceVersion(persisted.update.targetVersion)) {
+        protectedSet.add(persisted.update.targetVersion);
+      }
+    }
+    const linked = await this.readCurrentLinkedVersion();
+    if (linked && isExactServiceVersion(linked)) {
+      protectedSet.add(linked);
+    }
+    const supervisorActive = this.supervisor.getActiveVersion();
+    if (supervisorActive && isExactServiceVersion(supervisorActive)) {
+      protectedSet.add(supervisorActive);
+    }
+    if (this.rollbackProtectedVersion && isExactServiceVersion(this.rollbackProtectedVersion)) {
+      protectedSet.add(this.rollbackProtectedVersion);
+    }
+    return protectedSet;
+  }
+
+  private async listObsoleteCliOnlyFullSlots(
+    activeVersion: string,
+    protectedVersions: ReadonlySet<string>,
+  ): Promise<string[]> {
+    if (this.gatewayEnv.T3GW_VARIANT !== "full" || !isExactServiceVersion(activeVersion)) {
+      return [];
+    }
+    const entries = await fs
+      .readdir(this.versionsDir, { withFileTypes: true })
+      .catch(() => []);
+    const obsolete: string[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const ver = entry.name;
+      if (!isExactServiceVersion(ver)) continue;
+      if (ver === activeVersion || protectedVersions.has(ver)) continue;
+      if (compareExactServiceVersions(ver, activeVersion) >= 0) continue;
+
+      const verDir = path.join(this.versionsDir, ver);
+      const verStat = await fs.lstat(verDir).catch(() => null);
+      if (!verStat || verStat.isSymbolicLink() || !verStat.isDirectory()) continue;
+
+      const launcherStat = await fs
+        .lstat(path.join(verDir, "t3-server-launcher"))
+        .catch(() => null);
+      if (launcherStat && !launcherStat.isSymbolicLink() && launcherStat.isFile()) {
+        continue;
+      }
+
+      const markerPath = path.join(verDir, ".install-complete");
+      const markerVal = (await readRegularFileBoundedNoFollow(markerPath, 256))?.trim();
+      if (markerVal !== ver) continue;
+
+      obsolete.push(ver);
+    }
+    return obsolete.sort((a, b) => compareExactServiceVersions(b, a));
+  }
+
+  public async enforceVersionRetention(options?: {
+    readonly allowDuringOwnSwitch?: boolean;
+    readonly skipPrestageCancel?: boolean;
+    readonly extraProtectedVersions?: ReadonlySet<string>;
+    readonly taskCtx?: VersionTaskLogContext;
+  }): Promise<{ readonly deletedVersions: string[]; readonly freedMb: number }> {
+    const initialMaxRetained = this.configStore.get().maxRetainedVersions;
+    if (!Number.isFinite(initialMaxRetained) || initialMaxRetained <= 0) {
+      return { deletedVersions: [], freedMb: 0 };
+    }
+    const isBusy = () =>
+      !options?.allowDuringOwnSwitch &&
+      (this.switching ||
+        this.remoteUpdateActive ||
+        Boolean(this.taskManager?.getActiveTask("versions")));
+
+    if (isBusy() || this.pruning || this.removingVersionCount > 0) {
+      return { deletedVersions: [], freedMb: 0 };
+    }
+    if (!options?.allowDuringOwnSwitch && !options?.skipPrestageCancel) {
+      await this.cancelBackgroundPrestageAndWait();
+      if (isBusy() || this.pruning || this.removingVersionCount > 0) {
+        return { deletedVersions: [], freedMb: 0 };
+      }
+    }
+
+    const deletedVersions: string[] = [];
+    let freedMb = 0;
+
+    this.pruning = true;
+    this.removingVersionCount += 1;
+    try {
+      const maxRetained = this.configStore.get().maxRetainedVersions;
+      if (!Number.isFinite(maxRetained) || maxRetained <= 0) {
+        return { deletedVersions: [], freedMb: 0 };
+      }
+      const persisted = await readPersistedServiceState(
+        this.gatewayEnv.T3CODE_HOME,
+        this.gatewayEnv.T3GW_DATA_DIR,
+      ).catch(() => undefined);
+      if (
+        !options?.allowDuringOwnSwitch &&
+        (this.supervisor.isRemoteUpdateInFlight() || persisted?.update?.status === "pending")
+      ) {
+        return { deletedVersions: [], freedMb: 0 };
+      }
+      const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false).catch(() => false);
+      if (!safeHierarchy) {
+        return { deletedVersions: [], freedMb: 0 };
+      }
+      const linkedActive = await this.readCurrentLinkedVersion();
+      const supActive = this.supervisor.getActiveVersion();
+      const activeVersion =
+        linkedActive ?? (supActive && isExactServiceVersion(supActive) ? supActive : null);
+      if (!activeVersion) {
+        return { deletedVersions: [], freedMb: 0 };
+      }
+      const protectedVersions = await this.readPendingProtectedVersions(persisted);
+      protectedVersions.add(activeVersion);
+      if (options?.extraProtectedVersions) {
+        for (const ver of options.extraProtectedVersions) {
+          if (isExactServiceVersion(ver)) {
+            protectedVersions.add(ver);
+          }
+        }
+      }
+
+      const installed = await this.listInstalledVersionSlots(activeVersion, {
+        computeSizes: false,
+      });
+      const toDelete = selectVersionsToPrune({
+        installed,
+        activeVersion,
+        maxRetainedVersions: maxRetained,
+        protectedVersions,
+      });
+      const obsoleteCliSlots = await this.listObsoleteCliOnlyFullSlots(
+        activeVersion,
+        protectedVersions,
+      );
+
+      const candidateVersions = Array.from(
+        new Set([...toDelete.map((item) => item.version), ...obsoleteCliSlots]),
+      );
+
+      for (const ver of candidateVersions) {
+        if (
+          !isExactServiceVersion(ver) ||
+          ver === activeVersion ||
+          protectedVersions.has(ver)
+        ) {
+          continue;
+        }
+        const dir = path.join(this.versionsDir, ver);
+        const st = await fs.lstat(dir).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+          continue;
+        }
+        const sizeMb = Math.max(
+          1,
+          Math.round((await this.estimateDirSize(dir, 6)) / (1024 * 1024)),
+        );
+        await this.removePathAsCoderOrDirect(dir);
+        this.prestageFailures.delete(ver);
+        deletedVersions.push(ver);
+        freedMb += sizeMb;
+      }
+
+      if (deletedVersions.length > 0) {
+        const msg = `[versions] Auto-pruned ${deletedVersions.length} older runtime version(s) (${deletedVersions.map((v) => `v${v}`).join(", ")}), freed ~${freedMb} MB (max retained: ${maxRetained}).`;
+        this.supervisor.logs.push("system", msg);
+        options?.taskCtx?.log("system", msg);
+      }
+
+      return { deletedVersions, freedMb };
+    } finally {
+      if (deletedVersions.length > 0) {
+        await this.syncInstalledRuntimePins().catch(() => undefined);
+      }
+      this.pruning = false;
+      this.removingVersionCount = Math.max(0, this.removingVersionCount - 1);
+    }
+  }
+
+  public async pruneInactiveVersions(): Promise<PruneVersionsResponse> {
+    const assertIdle = () => {
+      if (this.isBusy()) {
+        throw this.createBusyConflictError("prune versions");
+      }
+    };
+
+    assertIdle();
     await this.cancelBackgroundPrestageAndWait();
-    if (this.switching || Boolean(this.taskManager?.getActiveTask("versions"))) {
-      const err = new Error("Cannot delete versions while a version switch is in progress.") as Error & {
-        statusCode?: number;
-      };
-      err.statusCode = 409;
-      throw err;
+    assertIdle();
+
+    const deletedVersions: string[] = [];
+    let freedMb = 0;
+
+    this.pruning = true;
+    this.removingVersionCount += 1;
+    try {
+      if (this.supervisor.isRemoteUpdateInFlight()) {
+        const err = new Error(
+          "Cannot prune versions while a linked self-update is pending.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const persisted = await readPersistedServiceState(
+        this.gatewayEnv.T3CODE_HOME,
+        this.gatewayEnv.T3GW_DATA_DIR,
+      ).catch(() => undefined);
+      if (persisted?.update?.status === "pending") {
+        const err = new Error(
+          "Cannot prune versions while a linked self-update is pending.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const linkedActive = await this.readCurrentLinkedVersion();
+      const supActive = this.supervisor.getActiveVersion();
+      const activeVersion =
+        linkedActive ?? (supActive && isExactServiceVersion(supActive) ? supActive : null);
+      if (!activeVersion) {
+        const err = new Error(
+          "Cannot prune versions because the active runtime version could not be determined.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const protectedVersions = await this.readPendingProtectedVersions(persisted);
+      protectedVersions.add(activeVersion);
+
+      const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false);
+      if (safeHierarchy) {
+        const installed = await this.listInstalledVersionSlots(activeVersion, {
+          computeSizes: false,
+        });
+        const obsoleteCliSlots = await this.listObsoleteCliOnlyFullSlots(
+          activeVersion,
+          protectedVersions,
+        );
+        const candidateVersions = Array.from(
+          new Set([...installed.map((item) => item.version), ...obsoleteCliSlots]),
+        );
+
+        for (const ver of candidateVersions) {
+          if (
+            ver === activeVersion ||
+            protectedVersions.has(ver) ||
+            !isExactServiceVersion(ver)
+          ) {
+            continue;
+          }
+          const dir = path.join(this.versionsDir, ver);
+          const st = await fs.lstat(dir).catch(() => null);
+          if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+            continue;
+          }
+          const sizeMb = Math.max(
+            1,
+            Math.round((await this.estimateDirSize(dir, 6)) / (1024 * 1024)),
+          );
+          await this.removePathAsCoderOrDirect(dir);
+          this.prestageFailures.delete(ver);
+          deletedVersions.push(ver);
+          freedMb += sizeMb;
+        }
+        if (deletedVersions.length > 0) {
+          this.supervisor.logs.push(
+            "system",
+            `[versions] Pruned ${deletedVersions.length} inactive runtime version(s) (${deletedVersions.map((v) => `v${v}`).join(", ")}), freed ~${freedMb} MB.`,
+          );
+        }
+      }
+    } finally {
+      if (deletedVersions.length > 0) {
+        await this.syncInstalledRuntimePins().catch(() => undefined);
+      }
+      this.pruning = false;
+      this.removingVersionCount = Math.max(0, this.removingVersionCount - 1);
     }
-    const active = await this.readCurrentLinkedVersion();
-    if (active === version) {
-      const err = new Error("Cannot delete the currently active version.") as Error & {
-        statusCode?: number;
-      };
-      err.statusCode = 409;
-      throw err;
-    }
+
+    return {
+      ok: true,
+      deletedVersions,
+      freedMb,
+      overview: await this.getOverview(false, { cachedRemoteOnly: true }),
+    };
+  }
+
+  public async removeInstalledVersion(version: string): Promise<VersionsOverview> {
     if (!isExactServiceVersion(version)) {
       const err = new Error("Invalid version name") as Error & {
         statusCode?: number;
@@ -1673,19 +2274,62 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       err.statusCode = 400;
       throw err;
     }
+    if (this.isBusy()) {
+      throw this.createBusyConflictError("delete versions");
+    }
+    await this.cancelBackgroundPrestageAndWait();
+    if (this.isBusy()) {
+      throw this.createBusyConflictError("delete versions");
+    }
+
+    let removed = false;
+    this.pruning = true;
     this.removingVersionCount += 1;
     try {
+      if (this.supervisor.isRemoteUpdateInFlight()) {
+        const err = new Error(
+          "Cannot delete versions while a linked self-update is pending.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const persisted = await readPersistedServiceState(
+        this.gatewayEnv.T3CODE_HOME,
+        this.gatewayEnv.T3GW_DATA_DIR,
+      ).catch(() => undefined);
+      if (persisted?.update?.status === "pending") {
+        const err = new Error(
+          "Cannot delete versions while a linked self-update is pending.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const protectedVersions = await this.readPendingProtectedVersions(persisted);
+      if (protectedVersions.has(version)) {
+        const err = new Error(
+          "Cannot delete the currently active or protected version.",
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+
       const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false);
       if (safeHierarchy) {
         const dir = path.join(this.versionsDir, version);
-        await fs.rm(dir, { recursive: true, force: true });
+        removed = true;
+        await this.removePathAsCoderOrDirect(dir);
         this.prestageFailures.delete(version);
+      }
+    } finally {
+      if (removed) {
         await this.syncInstalledRuntimePins().catch(() => undefined);
       }
-      return this.getOverview(false);
-    } finally {
+      this.pruning = false;
       this.removingVersionCount = Math.max(0, this.removingVersionCount - 1);
     }
+
+    return this.getOverview(false);
   }
 
   public async activateVersionWithRollback(
@@ -1696,6 +2340,9 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   ): Promise<void> {
     const previousTarget = await this.readSymlinkRaw(this.currentLinkPath);
     const previousVersion = await this.readCurrentLinkedVersion();
+    const supActive = this.supervisor.getActiveVersion();
+    const rollbackCandidate =
+      previousVersion ?? (supActive && isExactServiceVersion(supActive) ? supActive : null);
     let wasDesktopRunning =
       Boolean(this.desktopSupervisor?.supported) &&
       (this.desktopSupervisor?.getState() === "running" ||
@@ -1706,90 +2353,95 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       `[versions] Entering maintenance mode and stopping active runtime${previousVersion ? ` (v${previousVersion})` : ""}...`,
     );
 
-    let switchedOk = false;
-    await this.supervisor.runInMaintenance(
-      "updating",
-      async () => {
-        const innerState = this.desktopSupervisor?.getState();
-        if (
-          Boolean(this.desktopSupervisor?.supported) &&
-          (innerState === "running" || innerState === "waking")
-        ) {
-          wasDesktopRunning = true;
-          taskCtx?.log("system", "[versions] Suspending active VNC desktop before runtime swap...");
-          await this.desktopSupervisor?.stop().catch(() => undefined);
-        }
-        if (
-          this.gatewayEnv.T3GW_VARIANT === "full" &&
-          !(await this.isFullDebSlotComplete(targetDir, targetVersion))
-        ) {
-          await this.downloadAndStageVersion(
-            targetVersion,
-            targetDir,
-            undefined,
-            taskCtx ? { taskCtx } : undefined,
+    this.rollbackProtectedVersion = rollbackCandidate;
+    try {
+      let switchedOk = false;
+      await this.supervisor.runInMaintenance(
+        "updating",
+        async () => {
+          const innerState = this.desktopSupervisor?.getState();
+          if (
+            Boolean(this.desktopSupervisor?.supported) &&
+            (innerState === "running" || innerState === "waking")
+          ) {
+            wasDesktopRunning = true;
+            taskCtx?.log("system", "[versions] Suspending active VNC desktop before runtime swap...");
+            await this.desktopSupervisor?.stop().catch(() => undefined);
+          }
+          if (
+            this.gatewayEnv.T3GW_VARIANT === "full" &&
+            !(await this.isFullDebSlotComplete(targetDir, targetVersion))
+          ) {
+            await this.downloadAndStageVersion(
+              targetVersion,
+              targetDir,
+              undefined,
+              taskCtx ? { taskCtx } : undefined,
+            );
+          }
+          taskCtx?.log(
+            "system",
+            `[versions] Updating runtime/current symlink to v${targetVersion} and syncing CLI shims...`,
+          );
+          await this.replaceSymlinkAtomic(this.currentLinkPath, targetDir);
+          await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
+            () => undefined,
+          );
+          await this.syncInstalledRuntimePins().catch(() => undefined);
+          await this.supervisor.syncManualVersionSelection(targetVersion);
+          await this.onVersionSwitched?.(targetVersion).catch(() => undefined);
+        },
+        true,
+      );
+
+      taskCtx?.log(
+        "system",
+        `[versions] Probing /.well-known/t3/environment readiness for v${targetVersion} (timeout ${Math.round(healthTimeoutMs / 1000)}s)...`,
+      );
+      switchedOk = await this.supervisor.waitForHealthy(healthTimeoutMs);
+
+      if (!switchedOk) {
+        const rollbackMsg = `[versions] Version ${targetVersion} failed health probe! Rolling back to ${previousVersion ?? "previous runtime"}...`;
+        this.supervisor.logs.push("system", rollbackMsg);
+        taskCtx?.log("stderr", rollbackMsg);
+        if (previousTarget) {
+          await this.supervisor.runInMaintenance(
+            "updating",
+            async () => {
+              await this.replaceSymlinkAtomic(this.currentLinkPath, previousTarget);
+              await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
+                () => undefined,
+              );
+              await this.syncInstalledRuntimePins().catch(() => undefined);
+              await this.supervisor.syncManualVersionSelection(previousVersion);
+              await this.onVersionSwitched?.(previousVersion).catch(() => undefined);
+            },
+            true,
+          );
+          const restoredHealthy = await this.supervisor.waitForHealthy(20_000);
+          taskCtx?.log(
+            "system",
+            restoredHealthy
+              ? `[versions] Rollback complete: restored runtime ${previousVersion ?? "previous"} is healthy.`
+              : `[versions] Rollback symlink restored to ${previousVersion ?? "previous"} (waiting for background recovery).`,
           );
         }
-        taskCtx?.log(
-          "system",
-          `[versions] Updating runtime/current symlink to v${targetVersion} and syncing CLI shims...`,
-        );
-        await this.replaceSymlinkAtomic(this.currentLinkPath, targetDir);
-        await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
-          () => undefined,
-        );
-        await this.syncInstalledRuntimePins().catch(() => undefined);
-        await this.supervisor.syncManualVersionSelection(targetVersion);
-        await this.onVersionSwitched?.(targetVersion).catch(() => undefined);
-      },
-      true,
-    );
-
-    taskCtx?.log(
-      "system",
-      `[versions] Probing /.well-known/t3/environment readiness for v${targetVersion} (timeout ${Math.round(healthTimeoutMs / 1000)}s)...`,
-    );
-    switchedOk = await this.supervisor.waitForHealthy(healthTimeoutMs);
-
-    if (!switchedOk) {
-      const rollbackMsg = `[versions] Version ${targetVersion} failed health probe! Rolling back to ${previousVersion ?? "previous runtime"}...`;
-      this.supervisor.logs.push("system", rollbackMsg);
-      taskCtx?.log("stderr", rollbackMsg);
-      if (previousTarget) {
-        await this.supervisor.runInMaintenance(
-          "updating",
-          async () => {
-            await this.replaceSymlinkAtomic(this.currentLinkPath, previousTarget);
-            await syncT3CliBinShim(this.gatewayEnv, this.configStore.get().workerEnv).catch(
-              () => undefined,
-            );
-            await this.syncInstalledRuntimePins().catch(() => undefined);
-            await this.supervisor.syncManualVersionSelection(previousVersion);
-            await this.onVersionSwitched?.(previousVersion).catch(() => undefined);
-          },
-          true,
-        );
-        const restoredHealthy = await this.supervisor.waitForHealthy(20_000);
-        taskCtx?.log(
-          "system",
-          restoredHealthy
-            ? `[versions] Rollback complete: restored runtime ${previousVersion ?? "previous"} is healthy.`
-            : `[versions] Rollback symlink restored to ${previousVersion ?? "previous"} (waiting for background recovery).`,
+        if (wasDesktopRunning) {
+          taskCtx?.log("system", "[versions] Resuming VNC desktop after rollback...");
+          await this.resumeDesktopAfterRemoteUpdate();
+        }
+        throw new Error(
+          `Version ${targetVersion} failed readiness health check within ${Math.round(healthTimeoutMs / 1000)}s and was automatically rolled back.`,
         );
       }
+
+      taskCtx?.log("system", `[versions] Readiness probe succeeded for T3 Code v${targetVersion}.`);
       if (wasDesktopRunning) {
-        taskCtx?.log("system", "[versions] Resuming VNC desktop after rollback...");
+        taskCtx?.log("system", "[versions] Resuming VNC desktop on new runtime...");
         await this.resumeDesktopAfterRemoteUpdate();
       }
-      throw new Error(
-        `Version ${targetVersion} failed readiness health check within ${Math.round(healthTimeoutMs / 1000)}s and was automatically rolled back.`,
-      );
-    }
-
-    taskCtx?.log("system", `[versions] Readiness probe succeeded for T3 Code v${targetVersion}.`);
-    if (wasDesktopRunning) {
-      taskCtx?.log("system", "[versions] Resuming VNC desktop on new runtime...");
-      await this.resumeDesktopAfterRemoteUpdate();
+    } finally {
+      this.rollbackProtectedVersion = null;
     }
   }
 
@@ -2212,6 +2864,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
         this.versionsDir,
         `.cli-bak-${version}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
       );
+      let sameFsStageChowned = false;
       try {
         const movedSameFs = await fs
           .rename(unpackDir, sameFsStage)
@@ -2224,6 +2877,7 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           await fs.chmod(sameFsStage, 0o755).catch(() => undefined);
         }
         await this.chownToCoderIfRoot(sameFsStage);
+        sameFsStageChowned = true;
 
         if (signal?.aborted) {
           throw new Error("Download aborted");
@@ -2244,8 +2898,12 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
           throw renameErr;
         }
       } finally {
-        await fs.rm(sameFsStage, { recursive: true, force: true }).catch(() => undefined);
-        await fs.rm(previousSlotBackup, { recursive: true, force: true }).catch(() => undefined);
+        if (sameFsStageChowned) {
+          await this.removePathAsCoderOrDirect(sameFsStage).catch(() => undefined);
+        } else {
+          await fs.rm(sameFsStage, { recursive: true, force: true }).catch(() => undefined);
+        }
+        await this.removePathAsCoderOrDirect(previousSlotBackup).catch(() => undefined);
       }
       await this.syncInstalledRuntimePins().catch(() => undefined);
       taskCtx?.log(
@@ -2271,15 +2929,22 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
    */
   private async createCleanDesktopServerLauncher(unpackedRoot: string): Promise<void> {
     const optRoot = path.join(unpackedRoot, "opt");
+    const optRootStat = await fs.lstat(optRoot).catch(() => null);
+    if (!optRootStat || optRootStat.isSymbolicLink() || !optRootStat.isDirectory()) {
+      throw new Error("Unpacked .deb does not contain a valid opt directory");
+    }
     let appDir: string | null = null;
     let exeName = "t3code";
 
     const entries = await fs.readdir(optRoot, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
       const dir = path.join(optRoot, entry.name);
+      const dirStat = await fs.lstat(dir).catch(() => null);
+      if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
       for (const candidateExe of ["t3code", "t3-code", "t3-code-nightly"]) {
-        if (await fileExists(path.join(dir, candidateExe))) {
+        const exeStat = await fs.lstat(path.join(dir, candidateExe)).catch(() => null);
+        if (exeStat && !exeStat.isSymbolicLink() && exeStat.isFile()) {
           appDir = dir;
           exeName = candidateExe;
           break;
@@ -2291,7 +2956,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       throw new Error("Unpacked .deb does not contain an executable under opt/*");
     }
 
-    const hasServerAsar = await fileExists(path.join(appDir, "resources", "server.asar"));
+    const serverAsarStat = await fs
+      .lstat(path.join(appDir, "resources", "server.asar"))
+      .catch(() => null);
+    const hasServerAsar = Boolean(serverAsarStat && !serverAsarStat.isSymbolicLink());
     const asarName = hasServerAsar ? "server.asar" : "app.asar";
     const relApp = path.posix.join("opt", path.basename(appDir));
     const relExe = path.posix.join(relApp, exeName);
@@ -2310,29 +2978,59 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   }
 
   private async isFullDebSlotComplete(slotDir: string, expectedVersion: string): Promise<boolean> {
+    const slotStat = await fs.lstat(slotDir).catch(() => null);
+    if (!slotStat || slotStat.isSymbolicLink() || !slotStat.isDirectory()) {
+      return false;
+    }
     const markerPath = path.join(slotDir, ".install-complete");
     const launcherPath = path.join(slotDir, "t3-server-launcher");
     const optDir = path.join(slotDir, "opt");
+    const [markerStat, launcherStat, optStat] = await Promise.all([
+      fs.lstat(markerPath).catch(() => null),
+      fs.lstat(launcherPath).catch(() => null),
+      fs.lstat(optDir).catch(() => null),
+    ]);
     if (
-      !(await fileExists(markerPath)) ||
-      !(await fileExists(launcherPath)) ||
-      !(await fileExists(optDir))
+      !markerStat ||
+      markerStat.isSymbolicLink() ||
+      !markerStat.isFile() ||
+      !launcherStat ||
+      launcherStat.isSymbolicLink() ||
+      !launcherStat.isFile() ||
+      !optStat ||
+      optStat.isSymbolicLink() ||
+      !optStat.isDirectory()
     ) {
       return false;
     }
-    const marker = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim();
+    const marker = (await readRegularFileBoundedNoFollow(markerPath, 256))?.trim();
     if (marker !== expectedVersion) return false;
     const t3Entry = path.join(slotDir, "t3");
-    if (!(await fileExists(t3Entry))) {
-      const body = await fs.readFile(launcherPath, "utf8");
-      await writeFileAtomic(t3Entry, body, 0o755);
-      await this.chownItemToCoderIfRoot(t3Entry);
+    const t3Stat = await fs.lstat(t3Entry).catch(() => null);
+    if (t3Stat) {
+      if (t3Stat.isSymbolicLink() || !t3Stat.isFile()) {
+        return false;
+      }
+      return true;
     }
+    const body = await readRegularFileBoundedNoFollow(launcherPath, 65_536);
+    if (body === null) return false;
+    await writeFileAtomic(t3Entry, body, 0o755);
+    await this.chownItemToCoderIfRoot(t3Entry);
     return true;
   }
 
   private async listInstalledVersions(activeVersion: string | null) {
+    return this.listInstalledVersionSlots(activeVersion, { computeSizes: true });
+  }
+
+  private async listInstalledVersionSlots(
+    activeVersion: string | null,
+    opts?: { readonly computeSizes?: boolean },
+  ) {
     try {
+      const safeHierarchy = await this.ensureSafeRuntimeHierarchy(false).catch(() => false);
+      if (!safeHierarchy) return [];
       const entries = await fs.readdir(this.versionsDir, { withFileTypes: true });
       const results: Array<{
         version: string;
@@ -2342,27 +3040,38 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
       }> = [];
 
       for (const entry of entries) {
-        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
+        if (!isExactServiceVersion(entry.name)) continue;
         const verDir = path.join(this.versionsDir, entry.name);
+        const verStat = await fs.lstat(verDir).catch(() => null);
+        if (!verStat || verStat.isSymbolicLink() || !verStat.isDirectory()) continue;
+
         const marker = path.join(verDir, ".install-complete");
-        if (!(await fileExists(marker))) continue;
-        if (
-          this.gatewayEnv.T3GW_VARIANT === "full" &&
-          entry.name !== activeVersion &&
-          !(await fileExists(path.join(verDir, "t3-server-launcher")))
-        ) {
-          continue;
+        const markerStat = await fs.lstat(marker).catch(() => null);
+        if (!markerStat || markerStat.isSymbolicLink() || !markerStat.isFile()) continue;
+        const markerText = (await readRegularFileBoundedNoFollow(marker, 256))?.trim();
+        if (markerText !== entry.name) continue;
+
+        if (this.gatewayEnv.T3GW_VARIANT === "full" && entry.name !== activeVersion) {
+          const launcherStat = await fs
+            .lstat(path.join(verDir, "t3-server-launcher"))
+            .catch(() => null);
+          if (!launcherStat || launcherStat.isSymbolicLink() || !launcherStat.isFile()) {
+            continue;
+          }
         }
-        const stat = await fs.stat(marker);
-        const sizeBytes = await this.estimateDirSize(verDir, 6);
+        const sizeMb =
+          opts?.computeSizes !== false
+            ? Math.max(1, Math.round((await this.estimateDirSize(verDir, 6)) / (1024 * 1024)))
+            : 0;
         results.push({
           version: entry.name,
-          installedAt: stat.mtime.toISOString(),
-          sizeMb: Math.max(1, Math.round(sizeBytes / (1024 * 1024))),
+          installedAt: markerStat.mtime.toISOString(),
+          sizeMb,
           active: entry.name === activeVersion,
         });
       }
-      return results.sort((a, b) => b.installedAt.localeCompare(a.installedAt));
+      return results.sort(compareInstalledVersionEntriesDesc);
     } catch {
       return [];
     }
@@ -2374,11 +3083,13 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     try {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       for (const e of entries) {
+        if (e.isSymbolicLink()) continue;
         const full = path.join(dir, e.name);
-        if (e.isFile()) {
-          const st = await fs.stat(full);
+        const st = await fs.lstat(full).catch(() => null);
+        if (!st || st.isSymbolicLink()) continue;
+        if (st.isFile()) {
           total += st.size;
-        } else if (e.isDirectory()) {
+        } else if (st.isDirectory()) {
           total += await this.estimateDirSize(full, depth - 1);
         }
       }
@@ -2389,9 +3100,14 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
   }
 
   private async readCurrentLinkedVersion(): Promise<string | null> {
-    const target = await this.readSymlinkRaw(this.currentLinkPath);
-    if (!target) return null;
-    return path.basename(target);
+    const rawTarget = await this.readSymlinkRaw(this.currentLinkPath);
+    if (!rawTarget) return null;
+    const resolved = path.resolve(path.dirname(this.currentLinkPath), rawTarget);
+    if (path.dirname(resolved) !== path.resolve(this.versionsDir)) {
+      return null;
+    }
+    const base = path.basename(resolved);
+    return isExactServiceVersion(base) ? base : null;
   }
 
   private async readSymlinkRaw(linkPath: string): Promise<string | null> {

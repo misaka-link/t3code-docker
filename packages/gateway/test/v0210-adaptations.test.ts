@@ -170,7 +170,7 @@ describe("v0.2.10 Adaptations: waitsForMigrations, Online SQLite Pre-Backup, IPC
   });
 
   it("1. Encodes & decodes waitsForMigrations: true and advertises it to spawned Protocol 4 children (PR #59972)", async () => {
-    expect(SUITE_VERSION).toBe("0.2.10");
+    expect(SUITE_VERSION).toBe("0.2.11");
 
     const encodedWith = encodeServiceLauncherContext({
       protocol: SERVICE_LAUNCHER_PROTOCOL,

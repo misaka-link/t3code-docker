@@ -35,7 +35,7 @@ RUN pnpm build && pnpm prune --prod
 FROM ${NODE_IMAGE} AS base-dev
 
 ARG TARGETARCH
-ARG SUITE_VERSION=0.2.10
+ARG SUITE_VERSION=0.2.11
 LABEL org.opencontainers.image.version="${SUITE_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 

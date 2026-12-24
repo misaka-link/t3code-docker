@@ -1,4 +1,10 @@
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from "react";
+import type {
+  ButtonHTMLAttributes,
+  InputHTMLAttributes,
+  ReactNode,
+  SelectHTMLAttributes,
+  TextareaHTMLAttributes,
+} from "react";
 import { Globe, Moon, Sun, Monitor } from "lucide-react";
 import { useUiPreferences } from "../i18n/context";
 
@@ -44,6 +50,17 @@ export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
     <input
       data-slot="input"
       className={`h-8 w-full rounded-[var(--control-radius)] bg-[var(--background)] border border-[var(--border)] px-3 text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:border-[var(--accent)] transition-colors ${className}`}
+      {...rest}
+    />
+  );
+}
+
+export function Textarea(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  const { className = "", ...rest } = props;
+  return (
+    <textarea
+      data-slot="textarea"
+      className={`w-full rounded-[var(--control-radius)] bg-[var(--background)] border border-[var(--border)] px-3 py-2 text-xs font-mono text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:border-[var(--accent)] transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${className}`}
       {...rest}
     />
   );

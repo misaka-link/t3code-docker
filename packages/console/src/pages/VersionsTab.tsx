@@ -6,6 +6,12 @@ import { ApiError, gatewayApi } from "../lib/api";
 import { useGlobalTasks } from "../lib/global-tasks";
 import { Badge, Button, Select } from "../components/ui";
 
+const RETENTION_PRESETS = [1, 2, 3, 5, 10, 0] as const;
+
+function formatMb(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
 export function VersionsTab(props: { readonly onVersionChanged: () => Promise<void> }) {
   const { onVersionChanged } = props;
   const { t } = useUiPreferences();
@@ -25,6 +31,8 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
   const [loading, setLoading] = useState(true);
   const [channelBusy, setChannelBusy] = useState(false);
   const [linkedPolicyBusy, setLinkedPolicyBusy] = useState(false);
+  const [retentionBusy, setRetentionBusy] = useState(false);
+  const [pruningInactive, setPruningInactive] = useState(false);
   const [removingVer, setRemovingVer] = useState<string | null>(null);
   const [switchingVer, setSwitchingVer] = useState<string | null>(null);
   const [pendingSwitchTarget, setPendingSwitchTarget] = useState<{
@@ -36,6 +44,8 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
   const wasSwitchingRef = useRef(false);
   const targetVerRef = useRef<string | null>(null);
   const trackedTaskIdRef = useRef<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const activeLoadsRef = useRef(0);
   const progressRef = useRef<HTMLElement | null>(null);
   const taskHelpersRef = useRef({
     activeTask,
@@ -48,38 +58,52 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     trackTask,
   };
 
+  const applyOverview = useCallback(
+    (next: VersionsOverview) => {
+      setData(next);
+      if (next.activeTask?.status === "running") {
+        trackedTaskIdRef.current = next.activeTask.id;
+        if (
+          taskHelpersRef.current.getRunningTaskForDomain("versions")?.id !== next.activeTask.id
+        ) {
+          taskHelpersRef.current.trackTask(next.activeTask, { autoExpand: false });
+        }
+      }
+      if (next.switching && next.switchProgress) {
+        setSwitchingVer(next.switchProgress.targetVersion);
+        targetVerRef.current = next.switchProgress.targetVersion;
+        setVersionSwitchProgress(next.switchProgress);
+      } else {
+        setVersionSwitchProgress(null);
+        if (next.lastOperationError) {
+          setError(next.lastOperationError);
+        }
+      }
+    },
+    [setVersionSwitchProgress],
+  );
+
   const load = useCallback(
     async (refresh = false) => {
+      const seq = ++requestSeqRef.current;
+      activeLoadsRef.current += 1;
       setLoading(true);
       setError(null);
       try {
         const next = await gatewayApi.getVersions(refresh);
-        setData(next);
-        if (next.activeTask?.status === "running") {
-          trackedTaskIdRef.current = next.activeTask.id;
-          if (
-            taskHelpersRef.current.getRunningTaskForDomain("versions")?.id !== next.activeTask.id
-          ) {
-            taskHelpersRef.current.trackTask(next.activeTask, { autoExpand: false });
-          }
-        }
-        if (next.switching && next.switchProgress) {
-          setSwitchingVer(next.switchProgress.targetVersion);
-          targetVerRef.current = next.switchProgress.targetVersion;
-          setVersionSwitchProgress(next.switchProgress);
-        } else {
-          setVersionSwitchProgress(null);
-          if (next.lastOperationError) {
-            setError(next.lastOperationError);
-          }
-        }
+        if (seq !== requestSeqRef.current) return;
+        applyOverview(next);
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : t.common.error);
       } finally {
-        setLoading(false);
+        activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
+        if (activeLoadsRef.current === 0) {
+          setLoading(false);
+        }
       }
     },
-    [setVersionSwitchProgress, t.common.error],
+    [applyOverview, t.common.error],
   );
 
   useEffect(() => {
@@ -119,9 +143,10 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
       if (cancelled || inFlight) return;
       inFlight = true;
       void (async () => {
+        const seq = ++requestSeqRef.current;
         try {
           const latest = await gatewayApi.getVersions(false);
-          if (cancelled) return;
+          if (cancelled || seq !== requestSeqRef.current) return;
           pollFailures = 0;
           setData(latest);
 
@@ -176,10 +201,12 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
             }
           }
         } catch {
+          if (cancelled || seq !== requestSeqRef.current) return;
           pollFailures += 1;
           if (pollFailures >= 8 && !cancelled) {
             cancelled = true;
             clearInterval(timer);
+            requestSeqRef.current += 1;
             setSwitchingVer(null);
             setVersionSwitchProgress(null);
             setData((prev) => (prev ? { ...prev, switching: false, switchProgress: null } : prev));
@@ -220,6 +247,19 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     }
   };
 
+  const handleConflictError = async (err: ApiError) => {
+    if (err.activeTaskId) {
+      trackedTaskIdRef.current = err.activeTaskId;
+      await attachToTaskById(err.activeTaskId, { autoExpand: true });
+      showToast({ tone: "info", title: t.tasks.taskConflictHint });
+    } else {
+      const msg = err.message || t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    }
+    void load(false);
+  };
+
   const handleLinkedPolicyChange = async (mode: PreSwitchSnapshotMode) => {
     setLinkedPolicyBusy(true);
     setError(null);
@@ -228,6 +268,7 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         linkedUpdateSnapshotMode: mode,
         revokeAllSessions: false,
       });
+      requestSeqRef.current += 1;
       setData((prev) => (prev ? { ...prev, linkedUpdateSnapshotMode: mode } : prev));
       showToast({ tone: "success", title: t.versions.linkedSnapshotPolicySaved });
     } catch (err) {
@@ -236,6 +277,43 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
       showToast({ tone: "error", title: msg });
     } finally {
       setLinkedPolicyBusy(false);
+    }
+  };
+
+  const handleRetentionChange = async (nextLimit: number) => {
+    if (!Number.isInteger(nextLimit) || nextLimit < 0) return;
+    if (nextLimit > 0 && data && data.installedVersions.length > nextLimit) {
+      const excessCount = data.installedVersions.length - nextLimit;
+      const ok = await confirm({
+        title: t.versions.confirmRetentionTrimTitle,
+        description: t.versions.confirmRetentionTrimDesc
+          .replace("{limit}", String(nextLimit))
+          .replace("{count}", String(excessCount)),
+        confirmLabel: t.common.confirm,
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+
+    setRetentionBusy(true);
+    setError(null);
+    try {
+      await gatewayApi.updateGatewaySettings({
+        maxRetainedVersions: nextLimit,
+        revokeAllSessions: false,
+      });
+      const seq = ++requestSeqRef.current;
+      const refreshed = await gatewayApi.getVersions(false);
+      if (seq === requestSeqRef.current) {
+        applyOverview(refreshed);
+      }
+      showToast({ tone: "success", title: t.versions.retentionPolicySaved });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      setError(msg);
+      showToast({ tone: "error", title: msg });
+    } finally {
+      setRetentionBusy(false);
     }
   };
 
@@ -260,6 +338,7 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         createSnapshotBeforeSwitch: selectedSnapshotMode !== "none",
         async: true,
       });
+      requestSeqRef.current += 1;
       setData(next);
       if (next.activeTask) {
         trackedTaskIdRef.current = next.activeTask.id;
@@ -300,11 +379,8 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
       setSwitchingVer(null);
       setVersionSwitchProgress(null);
       wasSwitchingRef.current = false;
-      if (err instanceof ApiError && err.status === 409 && err.activeTaskId) {
-        trackedTaskIdRef.current = err.activeTaskId;
-        await attachToTaskById(err.activeTaskId, { autoExpand: true });
-        showToast({ tone: "info", title: t.tasks.taskConflictHint });
-        void load(false);
+      if (err instanceof ApiError && err.status === 409) {
+        await handleConflictError(err);
       } else {
         const msg = err instanceof Error ? err.message : t.common.error;
         setError(msg);
@@ -325,21 +401,88 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
     setRemovingVer(version);
     setError(null);
     try {
-      setData(await gatewayApi.deleteVersion(version));
+      const next = await gatewayApi.deleteVersion(version);
+      requestSeqRef.current += 1;
+      setData(next);
       showToast({ tone: "success", title: `${t.common.delete} v${version}` });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t.common.error;
-      setError(msg);
-      showToast({ tone: "error", title: msg });
+      if (err instanceof ApiError && err.status === 409) {
+        await handleConflictError(err);
+      } else {
+        const msg = err instanceof Error ? err.message : t.common.error;
+        setError(msg);
+        showToast({ tone: "error", title: msg });
+      }
     } finally {
       setRemovingVer(null);
     }
   };
 
+  const inactiveVersions = (data?.installedVersions ?? []).filter((v) => !v.active);
+  const inactiveTotalMb = inactiveVersions.reduce((sum, v) => sum + v.sizeMb, 0);
+  const currentRetentionLimit = data?.maxRetainedVersions ?? 3;
+  const hasCustomRetentionLimit = !RETENTION_PRESETS.some((preset) => preset === currentRetentionLimit);
+
+  const formatRetentionOption = (limit: number) => {
+    if (limit === 0) return t.versions.retentionOptionUnlimited;
+    if (limit === 1) return t.versions.retentionOptionOnlyActive;
+    if (limit === 3) return t.versions.retentionOptionDefaultN.replace("{count}", "3");
+    return t.versions.retentionOptionKeepN.replace("{count}", String(limit));
+  };
+
+  const handlePruneInactive = async () => {
+    if (inactiveVersions.length === 0) return;
+    const ok = await confirm({
+      title: t.versions.confirmPruneInactiveTitle,
+      description: t.versions.confirmPruneInactiveDesc
+        .replace("{count}", String(inactiveVersions.length))
+        .replace("{sizeMb}", formatMb(inactiveTotalMb))
+        .replace("{active}", data?.activeVersion ? `v${data.activeVersion}` : "—"),
+      confirmLabel: t.versions.confirmPruneInactiveBtn,
+      tone: "danger",
+    });
+    if (!ok) return;
+
+    setPruningInactive(true);
+    setError(null);
+    try {
+      const res = await gatewayApi.pruneInactiveVersions();
+      requestSeqRef.current += 1;
+      setData(res.overview);
+      if (res.deletedVersions.length > 0) {
+        showToast({
+          tone: "success",
+          title: t.versions.pruneInactiveSuccess
+            .replace("{count}", String(res.deletedVersions.length))
+            .replace("{sizeMb}", formatMb(res.freedMb)),
+        });
+      } else {
+        showToast({
+          tone: "info",
+          title: t.versions.pruneInactiveEmpty,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await handleConflictError(err);
+      } else {
+        const msg = err instanceof Error ? err.message : t.common.error;
+        setError(msg);
+        showToast({ tone: "error", title: msg });
+      }
+    } finally {
+      setPruningInactive(false);
+    }
+  };
+
   const isBusy =
+    loading ||
     Boolean(data?.switching) ||
     switchingVer !== null ||
     channelBusy ||
+    linkedPolicyBusy ||
+    retentionBusy ||
+    pruningInactive ||
     removingVer !== null;
   const prog = data?.switchProgress ?? null;
 
@@ -439,31 +582,93 @@ export function VersionsTab(props: { readonly onVersionChanged: () => Promise<vo
         </section>
       )}
 
-      <section className="t3-card p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-0.5 min-w-0 flex-1">
-          <div className="text-xs font-medium">{t.versions.linkedSnapshotPolicyTitle}</div>
-          <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
-            {t.versions.linkedSnapshotPolicyDesc}
-          </p>
+      <section className="t3-card divide-y divide-[var(--border)]">
+        <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="text-xs font-medium">{t.versions.linkedSnapshotPolicyTitle}</div>
+            <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+              {t.versions.linkedSnapshotPolicyDesc}
+            </p>
+          </div>
+          <Select
+            aria-label={t.versions.linkedSnapshotPolicyTitle}
+            value={data?.linkedUpdateSnapshotMode ?? "none"}
+            disabled={!data || isBusy}
+            onChange={(e) =>
+              void handleLinkedPolicyChange(e.target.value as PreSwitchSnapshotMode)
+            }
+          >
+            <option value="none">{t.versions.confirmSwitchOptionNoneTitle}</option>
+            <option value="config">{t.versions.confirmSwitchOptionConfigTitle}</option>
+            <option value="full">{t.versions.confirmSwitchOptionFullTitle}</option>
+          </Select>
         </div>
-        <Select
-          aria-label={t.versions.linkedSnapshotPolicyTitle}
-          value={data?.linkedUpdateSnapshotMode ?? "none"}
-          disabled={!data || isBusy || linkedPolicyBusy}
-          onChange={(e) =>
-            void handleLinkedPolicyChange(e.target.value as PreSwitchSnapshotMode)
-          }
-        >
-          <option value="none">{t.versions.confirmSwitchOptionNoneTitle}</option>
-          <option value="config">{t.versions.confirmSwitchOptionConfigTitle}</option>
-          <option value="full">{t.versions.confirmSwitchOptionFullTitle}</option>
-        </Select>
+
+        <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="text-xs font-medium">{t.versions.retentionPolicyTitle}</div>
+            <p className="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+              {t.versions.retentionPolicyDesc}
+            </p>
+          </div>
+          <Select
+            aria-label={t.versions.retentionPolicyTitle}
+            value={String(currentRetentionLimit)}
+            disabled={!data || isBusy}
+            onChange={(e) => void handleRetentionChange(Number(e.target.value))}
+          >
+            {RETENTION_PRESETS.map((limit) => (
+              <option key={limit} value={String(limit)}>
+                {formatRetentionOption(limit)}
+              </option>
+            ))}
+            {hasCustomRetentionLimit && (
+              <option value={String(currentRetentionLimit)}>
+                {formatRetentionOption(currentRetentionLimit)}
+              </option>
+            )}
+          </Select>
+        </div>
       </section>
 
       <section className="t3-card p-5 space-y-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-          {t.versions.installedSection}
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+              {t.versions.installedSection}
+            </h3>
+            {data && data.installedVersions.length > 0 && (
+              <Badge tone="neutral">
+                <span className="font-mono">
+                  {currentRetentionLimit > 0
+                    ? `${data.installedVersions.length}/${currentRetentionLimit}`
+                    : String(data.installedVersions.length)}
+                </span>
+              </Badge>
+            )}
+          </div>
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={!data || inactiveVersions.length === 0 || isBusy}
+            onClick={() => void handlePruneInactive()}
+          >
+            {pruningInactive ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Trash2 className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {pruningInactive
+                ? t.versions.pruningInactiveBtn
+                : inactiveVersions.length > 0
+                  ? t.versions.pruneInactiveBtnWithStats
+                      .replace("{count}", String(inactiveVersions.length))
+                      .replace("{sizeMb}", formatMb(inactiveTotalMb))
+                  : t.versions.pruneInactiveBtn}
+            </span>
+          </Button>
+        </div>
         {loading && !data ? (
           <div className="py-4 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

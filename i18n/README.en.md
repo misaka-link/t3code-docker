@@ -7,7 +7,7 @@
 Turnkey production Docker suite for official [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 1:1 T3-styled Web Admin Security Gateway · Zero-Patch Hot Updates · T3 Connect Control · On-Demand VNC Desktop, up in one command.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.10-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.11-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -27,8 +27,9 @@ Built with **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CS
 | | |
 |---|---|
 | **1:1 T3-Styled Web Admin** | Matches official T3 Code aesthetics on a single port (`:3080`) serving WebUI (`/`), Admin Console (`/admin`), and VNC Desktop (`/vnc`) with **2 GiB direct/Tailscale file attachment proxy support** (Docker bridge `X-Forwarded-For` normalization & `95s` keep-alive), hot-reloadable paths, bilingual UI (`zh-CN` / `en-US`), and Light/Dark/System themes |
-| **Security Gate & Zero-Duplicate Pairing** | First-boot setup wizard (`scrypt` hashing + IP rate limiting); `T3AuthBridge` checks native `t3_session_*` cookies with Singleflight locks so signing in once enters WebUI seamlessly without accumulating zombie sessions |
-| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, `waitsForMigrations: true` large-DB preflight compatibility `#59972`, and `migrating` heartbeats for >30m SQLite upgrades) for one-click **Update everything** from Desktop/Mobile clients (background zero-downtime `.deb` pre-staging for upstream `stageLatest()` + VNC Desktop sync on `:latest`, zero-downtime online SQLite trial pre-backup before stopping the server `#60023` / `#63498` / `#63687` with `node:sqlite` exclusive-lock / WAL folding, post-commit discard `#54316` & `.retained`-preserving atomic rollback restore), live SSE streaming task logs (`TaskDrawer`), pre-switch confirmation dialog (default no backup, selectable `none` / `config` / `full`), and persistent linked self-update snapshot policy (`LINKED_UPDATE_SNAPSHOT_MODE`, default `none`) |
+| **Security Gate & Zero-Duplicate Pairing** | First-boot setup wizard (`scrypt` hashing + IP rate limiting); `T3AuthBridge` checks native `t3_session_*` cookies with Singleflight locks so signing in once enters WebUI seamlessly without accumulating zombie sessions; Console adds **active session idle duration & device metadata tracking**, **multi-select bulk revoke**, **one-click idle session pruning**, and configurable **auto-prune** (`SESSION_AUTO_PRUNE_DAYS`, default off, runs every 6h while preserving online sessions, T3 Connect devices & VNC Desktop) |
+| **Native Client Passthrough & IP Firewall** | Opt-in **T3 Native Client & Linked Environment Direct Passthrough** (`ALLOW_NATIVE_CLIENT_PASSTHROUGH`, default `false`) unlocks direct LAN / Tailscale / trusted HTTPS connections from T3 Desktop (`Add route`), T3 Mobile, `app.t3.codes`, and Linked Environments (`Peer Links`) across HTTP APIs & WebSockets (`/ws`, `/ws/voice`, `/api/preview/tunnel`, `/api/preview-stream/ws`) with cross-origin cookie-stripping CSWSH defense while keeping `adminPath`, `vncPath`, and `/_t3gw/*` strictly behind gateway password auth; paired with **Unified Real Client IP Resolution** (`TRUST_PROXY`, `CLIENT_IP_HEADER`, `TRUSTED_PROXIES` with right-to-left hop peeling, trusted-peer anti-spoofing, and live detected-IP diagnostics in the Console) and **Gateway IP Allowlist & Denylist** (`IP_ACCESS_ENABLED`, `IP_WHITELIST_SCOPE`, `IP_ALLOWLIST`, `IP_DENYLIST` supporting IPv4/IPv6/CIDR across HTTP & WebSockets, deny-first evaluation, server-side self-lockout prevention `SELF_LOCKOUT_PREVENTED`, loopback safeguard, and `IP_ACCESS_ENABLED=false` emergency recovery override) |
+| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, `waitsForMigrations: true` large-DB preflight compatibility `#59972`, and `migrating` heartbeats for >30m SQLite upgrades) for one-click **Update everything** from Desktop/Mobile clients (background zero-downtime `.deb` pre-staging for upstream `stageLatest()` + VNC Desktop sync on `:latest`, zero-downtime online SQLite trial pre-backup before stopping the server `#60023` / `#63498` / `#63687` with `node:sqlite` exclusive-lock / WAL folding, post-commit discard `#54316` & `.retained`-preserving atomic rollback restore), live SSE streaming task logs (`TaskDrawer`), pre-switch confirmation dialog (default no backup, selectable `none` / `config` / `full`), persistent linked self-update snapshot policy (`LINKED_UPDATE_SNAPSHOT_MODE`, default `none`), configurable **Max Retained Versions** (`MAX_RETAINED_VERSIONS`, default `3`, `0` = unlimited, auto-pruning oldest inactive slots), and one-click **Clean Inactive Versions** |
 | **T3 Connect Visual Control** | Zero-sign-in email host enrollment (`t3 connect --for <email>`) & headless Device-Code modal, `/admin` **External Agent Remote MCP (`t3 mcp url`)** card with one-click Claude Code / Codex OAuth 2.1 commands & direct passthrough gate (`/connect-agent` approval stays gateway-protected), credential-preserving tunnel toggle, live reachability/protocol (`QUIC` / `HTTP2`) diagnostics, Live Activities toggle, and device approvals |
 | **On-Demand Hibernating VNC Desktop** | `:latest` hibernates at **0 MB RAM** by default; wakes with T3 Desktop attached to the running `t3 serve` (closing desktop never interrupts agents) plus headed Chromium for `localhost` OAuth flows |
 | **3-Way Browser Engine Switch** | Defaults to T3 built-in headless `preview_*` with zero overhead; switchable to lazy-waking `@t3-docker/desktop-browser-mcp` or standalone headless `@playwright/mcp` |
@@ -64,8 +65,8 @@ Registry: `ghcr.io/misaka-link/t3code-docker` ([GHCR Package](https://github.com
 
 | Variant | Floating Tag | Pinned Tags | Alias | Architectures |
 |---|---|---|---|---|
-| Full Desktop | `:latest` | `:0.2.10` · `:v0.2.10` | — | `linux/amd64` · `linux/arm64` |
-| Headless | `:headless` | `:0.2.10-headless` · `:v0.2.10-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| Full Desktop | `:latest` | `:0.2.11` · `:v0.2.11` | — | `linux/amd64` · `linux/arm64` |
+| Headless | `:headless` | `:0.2.11-headless` · `:v0.2.11-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 docker pull ghcr.io/misaka-link/t3code-docker:latest
@@ -190,17 +191,26 @@ docker run -d \
 | `RELEASE_CHANNEL` | `stable` | Update channel (`stable` / `nightly`) |
 | `RELEASE_BASE_URL` | *(empty)* | Optional custom T3 release mirror URL (also accepts `T3CODE_RELEASE_BASE_URL`; shared by Version Hub & linked `selfUpdate`) |
 | `LINKED_UPDATE_SNAPSHOT_MODE` | `none` | Pre-update `/data/snapshots` archive policy for in-app linked updates: `none` (default) / `config` (lightweight) / `full` (with SQLite DB); hot-editable in console |
+| `MAX_RETAINED_VERSIONS` | `3` | Maximum installed version slots retained locally (default `3`, `0` = unlimited; automatically prunes oldest inactive slots while always preserving the active version; hot-editable in console) |
+| `SESSION_AUTO_PRUNE_DAYS` | `0` *(off)* | Auto-prune offline T3 client sessions idle for at least N days (`1`–`365`, `0` disables; runs every 6h and immediately when enabled or lowered while preserving online sessions, T3 Connect devices & VNC Desktop; hot-editable in console) |
 | `VERSIONS_MIN_FREE_MB` | `1536` | Minimum free disk space required before version installs |
 | `PUID` / `PGID` | `1000` / `1000` | Worker `coder` UID/GID; set to `0` / `0` for root worker mode |
 | `TZ` | `Asia/Shanghai` | Container timezone |
 | `T3_PREINSTALL` | `core` | First-boot Agent CLI preinstall strategy (`core` / `all` / `none`) |
 | `DESKTOP_WIDTH` / `DESKTOP_HEIGHT` | `1920` / `1080` | Default VNC resolution (`:latest` only) |
 | `DESKTOP_IDLE_MINUTES` | `30` | Idle auto-hibernate timeout in minutes (`0` disables) |
-| `TRUST_PROXY` | `0` | Set to `1` behind Nginx / Caddy / Cloudflare Tunnel |
+| `TRUST_PROXY` | `0` | Set to `1` behind Nginx / Caddy / Cloudflare Tunnel (paired with `CLIENT_IP_HEADER` & `TRUSTED_PROXIES` for real client IP resolution) |
 | `PUBLIC_URL` | *(empty)* | External base URL (e.g. `https://t3.example.com`) |
+| `CLIENT_IP_HEADER` | *(empty, default `auto`)* | Header mode when `TRUST_PROXY=true`: `auto` / `x-forwarded-for` / `x-real-ip` / `cf-connecting-ip` / `true-client-ip`, with right-to-left hop peeling & anti-spoofing |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated trusted reverse-proxy IPs/CIDRs when `TRUST_PROXY=true` (empty defaults to loopback + RFC1918/ULA private bridges, with live detected-IP diagnostics in Console) |
 | `ALLOW_PUBLIC_WEBHOOKS` | *(empty, off by default)* | Leave empty to control via Admin UI; set to `1` to force-allow `/api/hooks/:hookId/:token` (verified by T3 token) |
 | `ALLOW_GUEST_SHARING` | *(empty, off by default)* | Leave empty to control via Admin UI; set to `1` to force-allow `/api/guest/*`, `/guest/*` & `/share/*` (verified by T3 share token) |
 | `ALLOW_EXTERNAL_MCP` | *(empty, off by default)* | Leave empty to control via Admin UI; set to `1` to force-allow `/mcp`, `/.well-known/oauth-*` & `/oauth/mcp/*` OAuth 2.1 endpoints for external coding agents (`/connect-agent` approval stays gateway-protected) |
+| `ALLOW_NATIVE_CLIENT_PASSTHROUGH` | *(empty, off by default)* | Leave empty to control via Admin UI; enables direct LAN / Tailscale / trusted HTTPS passthrough for T3 Desktop (`Add route`), T3 Mobile, `app.t3.codes` & Linked Environments (`Peer Links`) across HTTP APIs & WebSockets (`/ws`, `/ws/voice`, `/api/preview/tunnel`, `/api/preview-stream/ws`) with cross-origin cookie-stripping CSWSH defense while keeping `adminPath`, `vncPath` & `/_t3gw/*` strictly gated |
+| `IP_ACCESS_ENABLED` | *(empty, off by default)* | Leave empty to control via Admin UI; enables gateway IPv4/IPv6/CIDR allowlist/denylist across HTTP & WebSockets with server-side `SELF_LOCKOUT_PREVENTED` & loopback safeguard. Set explicitly to `false` as an emergency recovery override if locked out |
+| `IP_WHITELIST_SCOPE` | *(empty, default `all`)* | Allowlist enforcement scope: `all` (all routes) or `passthrough` (unauthenticated passthrough routes only; denylist always applies globally) |
+| `IP_ALLOWLIST` | *(empty)* | Comma-separated IPv4/IPv6/CIDR allowlist (e.g. `192.168.1.0/24,100.64.0.0/10`); leave empty to manage via Admin UI |
+| `IP_DENYLIST` | *(empty)* | Comma-separated IPv4/IPv6/CIDR denylist; always evaluated before allowlist |
 | `DISABLE_TELEMETRY` | `true` *(telemetry off by default)* | Disables T3 & Antigravity telemetry by default via `T3CODE_TELEMETRY_TIER=off`; leave empty to control via UI, set `0` (or enable in Admin UI) to unlock T3's native 3-tier telemetry (`Off` / `Minimal` / `Full`), or `1` to force off |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | *(empty)* | Outbound proxy injected into worker plane only |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` | Proxy bypass list |
@@ -331,7 +341,7 @@ services:
 
 ### Reverse Proxy & Public Domain
 
-When running behind Nginx, Caddy, or Cloudflare Tunnel, set `TRUST_PROXY=1` and `PUBLIC_URL=https://t3.example.com`, and forward `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, plus WebSocket `Upgrade` / `Connection` headers.
+When running behind Nginx, Caddy, or Cloudflare Tunnel, set `TRUST_PROXY=1` and `PUBLIC_URL=https://t3.example.com` (optionally tune `CLIENT_IP_HEADER` and `TRUSTED_PROXIES`), and forward `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, plus WebSocket `Upgrade` / `Connection` headers. To allow direct connections from T3 Desktop (`Add route`), T3 Mobile, `app.t3.codes`, or Linked Environments (`Peer Links`) over LAN, Tailscale, or trusted HTTPS, enable **Native Client Passthrough** in the Admin Console (or set `ALLOW_NATIVE_CLIENT_PASSTHROUGH=1`) and optionally pair it with the gateway **IP Allowlist / Denylist** (`IP_ACCESS_ENABLED=false` provides an emergency recovery override if locked out).
 
 ### ARM64 Hosts
 

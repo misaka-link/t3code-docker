@@ -10,6 +10,11 @@ import {
   THEME_MODES,
   type BrowserEngineMode,
 } from "./constants.js";
+import {
+  canonicalizeIpOrCidr,
+  isValidIpOrCidr,
+  parseIpOrCidrListInput,
+} from "./ip-utils.js";
 
 export function normalizeRoutePath(raw: string): string {
   const trimmed = raw.trim();
@@ -98,6 +103,35 @@ export const ReleaseBaseUrlSchema = z
     { message: "Release base URL must be empty or a valid http(s) URL." },
   );
 
+export const ClientIpHeaderModeSchema = z.enum([
+  "auto",
+  "x-forwarded-for",
+  "x-real-ip",
+  "cf-connecting-ip",
+  "true-client-ip",
+]);
+export type ClientIpHeaderMode = z.infer<typeof ClientIpHeaderModeSchema>;
+
+export const IpAccessScopeSchema = z.enum(["all", "passthrough"]);
+export type IpAccessScope = z.infer<typeof IpAccessScopeSchema>;
+
+export const IpOrCidrSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine((v) => isValidIpOrCidr(v), "Must be a valid IPv4/IPv6 address or CIDR range")
+  .transform((v) => canonicalizeIpOrCidr(v) ?? v);
+
+export const IpAccessControlConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  whitelistScope: IpAccessScopeSchema.default("all"),
+  alwaysAllowLoopback: z.boolean().default(true),
+  allowlist: z.array(IpOrCidrSchema).max(256).default([]),
+  denylist: z.array(IpOrCidrSchema).max(256).default([]),
+});
+export type IpAccessControlConfig = z.infer<typeof IpAccessControlConfigSchema>;
+
 const BaseGatewayPersistedConfigSchema = z.object({
   adminPath: CustomRoutePathSchema.default("/admin"),
   vncPath: CustomRoutePathSchema.default("/vnc"),
@@ -108,9 +142,15 @@ const BaseGatewayPersistedConfigSchema = z.object({
   allowPublicWebhooks: z.boolean().default(false),
   allowGuestSharing: z.boolean().default(false),
   allowExternalMcp: z.boolean().default(false),
+  allowNativeClientPassthrough: z.boolean().default(false),
+  clientIpHeader: ClientIpHeaderModeSchema.default("auto"),
+  trustedProxies: z.array(IpOrCidrSchema).max(64).default([]),
+  ipAccessControl: IpAccessControlConfigSchema.default({}),
   releaseChannel: z.enum(RELEASE_CHANNELS).default("stable"),
   releaseBaseUrl: ReleaseBaseUrlSchema.default(""),
   linkedUpdateSnapshotMode: z.enum(PRE_SWITCH_SNAPSHOT_MODES).default("none"),
+  maxRetainedVersions: z.number().int().min(0).max(50).default(3),
+  sessionAutoPruneDays: z.number().int().min(0).max(365).default(0),
   autoSyncClientConfig: z.boolean().default(true),
   desktop: DesktopConfigSchema.default({}),
   workerEnv: WorkerEnvConfigSchema.default({}),
@@ -147,6 +187,25 @@ const booleanFromEnv = z
     return undefined;
   });
 
+const ipOrCidrListFromEnv = (envName: string, maxItems: number) =>
+  emptyToUndefined(
+    z.string().superRefine((val, ctx) => {
+      const parsed = parseIpOrCidrListInput(val);
+      if (parsed.invalid.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${envName} contains invalid IP/CIDR entries: ${parsed.invalid.slice(0, 5).join(", ")}`,
+        });
+      }
+      if (parsed.valid.length > maxItems) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${envName} exceeds maximum of ${maxItems} entries (got ${parsed.valid.length}).`,
+        });
+      }
+    }),
+  );
+
 export const GatewayEnvSchema = z.object({
   PROXY_PORT: z.coerce.number().int().min(1).max(65535).default(3080),
   PROXY_HOST: z.string().default("0.0.0.0"),
@@ -164,11 +223,20 @@ export const GatewayEnvSchema = z.object({
   RELEASE_BASE_URL: emptyToUndefined(ReleaseBaseUrlSchema),
   T3CODE_RELEASE_BASE_URL: emptyToUndefined(ReleaseBaseUrlSchema),
   LINKED_UPDATE_SNAPSHOT_MODE: emptyToUndefined(z.enum(PRE_SWITCH_SNAPSHOT_MODES)),
+  MAX_RETAINED_VERSIONS: emptyToUndefined(z.coerce.number().int().min(0).max(50)),
+  SESSION_AUTO_PRUNE_DAYS: emptyToUndefined(z.coerce.number().int().min(0).max(365)),
   TRUST_PROXY: booleanFromEnv,
   PUBLIC_URL: emptyToUndefined(z.string()),
   ALLOW_PUBLIC_WEBHOOKS: booleanFromEnv,
   ALLOW_GUEST_SHARING: booleanFromEnv,
   ALLOW_EXTERNAL_MCP: booleanFromEnv,
+  ALLOW_NATIVE_CLIENT_PASSTHROUGH: booleanFromEnv,
+  CLIENT_IP_HEADER: emptyToUndefined(ClientIpHeaderModeSchema),
+  TRUSTED_PROXIES: ipOrCidrListFromEnv("TRUSTED_PROXIES", 64),
+  IP_ACCESS_ENABLED: booleanFromEnv,
+  IP_WHITELIST_SCOPE: emptyToUndefined(IpAccessScopeSchema),
+  IP_ALLOWLIST: ipOrCidrListFromEnv("IP_ALLOWLIST", 256),
+  IP_DENYLIST: ipOrCidrListFromEnv("IP_DENYLIST", 256),
   T3GW_VARIANT: z.enum(IMAGE_VARIANTS).default("full"),
   T3GW_DATA_DIR: z.string().default("/data/gateway"),
   T3CODE_HOME: z.string().default("/data/t3"),

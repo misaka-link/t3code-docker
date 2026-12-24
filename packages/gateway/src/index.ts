@@ -114,6 +114,15 @@ async function bootstrap(): Promise<void> {
   });
   await supervisor.start();
   versionHub.startBackgroundPrestageLoop();
+  authBridge.startSessionAutoPruneLoop({
+    shouldRun: () =>
+      supervisor.getState() === "healthy" &&
+      supervisor.getUptimeSeconds() >= 90 &&
+      !supervisor.isRemoteUpdateInFlight() &&
+      !versionHub.isBusy() &&
+      !snapshotService.isBusy(),
+    log: (line) => supervisor.logs.push("system", line),
+  });
   providerService.startBackgroundPreinstallIfNeeded();
 
   // 6. Graceful shutdown on SIGTERM / SIGINT
@@ -123,6 +132,7 @@ async function bootstrap(): Promise<void> {
     shuttingDown = true;
     process.stdout.write(`[t3-gateway] Received ${signal}; shutting down gracefully...\n`);
     versionHub.stopBackgroundPrestageLoop();
+    authBridge.stopSessionAutoPruneLoop();
     taskManager.cancelAllOnShutdown();
     await Promise.allSettled([
       app.close(),

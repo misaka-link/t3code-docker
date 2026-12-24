@@ -9,8 +9,11 @@ import {
   type PreSwitchSnapshotMode,
 } from "./constants.js";
 import {
+  ClientIpHeaderModeSchema,
   CustomRoutePathSchema,
   DesktopConfigSchema,
+  IpAccessControlConfigSchema,
+  IpOrCidrSchema,
   ReleaseBaseUrlSchema,
   WorkerEnvConfigSchema,
 } from "./config.schema.js";
@@ -185,6 +188,7 @@ export const PreSwitchSnapshotModeEnum = z.enum(PRE_SWITCH_SNAPSHOT_MODES);
 export const VersionsOverviewSchema = z.object({
   channel: z.enum(RELEASE_CHANNELS),
   linkedUpdateSnapshotMode: PreSwitchSnapshotModeEnum.default("none"),
+  maxRetainedVersions: z.number().int().min(0).max(50).default(3),
   activeVersion: z.string().nullable(),
   installedVersions: z.array(
     z.object({
@@ -213,6 +217,14 @@ export const InstallVersionRequestSchema = z.object({
   async: z.boolean().optional(),
 });
 export type InstallVersionRequest = z.infer<typeof InstallVersionRequestSchema>;
+
+export const PruneVersionsResponseSchema = z.object({
+  ok: z.boolean(),
+  deletedVersions: z.array(z.string()),
+  freedMb: z.number().nonnegative(),
+  overview: VersionsOverviewSchema,
+});
+export type PruneVersionsResponse = z.infer<typeof PruneVersionsResponseSchema>;
 
 /**
  * Resolves the effective pre-switch snapshot scope from either the explicit 3-way
@@ -450,6 +462,163 @@ export const RestoreSnapshotRequestSchema = z.object({
 });
 export type RestoreSnapshotRequest = z.infer<typeof RestoreSnapshotRequestSchema>;
 
+export const ClientIpSourceSchema = z.enum([
+  "socket",
+  "socket-untrusted-peer",
+  "x-forwarded-for",
+  "x-real-ip",
+  "cf-connecting-ip",
+  "true-client-ip",
+]);
+export type ClientIpSource = z.infer<typeof ClientIpSourceSchema>;
+
+export const T3ClientSessionSchema = z.object({
+  id: z.string(),
+  label: z.string().optional(),
+  subject: z.string().optional(),
+  method: z.string().optional(),
+  connected: z.boolean().optional(),
+  createdAt: z.string().optional(),
+  lastConnectedAt: z.string().nullable().optional(),
+  expiresAt: z.string().optional(),
+  client: z
+    .object({
+      ipAddress: z.string().optional(),
+      deviceType: z.string().optional(),
+      os: z.string().optional(),
+      browser: z.string().optional(),
+    })
+    .optional(),
+});
+export type T3ClientSession = z.infer<typeof T3ClientSessionSchema>;
+
+export const BulkRevokeSessionsRequestSchema = z.object({
+  sessionIds: z.array(z.string().trim().min(1).max(128)).min(1).max(200),
+});
+export type BulkRevokeSessionsRequest = z.infer<typeof BulkRevokeSessionsRequestSchema>;
+
+export const PruneIdleSessionsRequestSchema = z.object({
+  idleDays: z.number().int().min(1).max(365),
+  includeCloudConnect: z.boolean().default(false),
+});
+export type PruneIdleSessionsRequest = z.infer<typeof PruneIdleSessionsRequestSchema>;
+
+export const RevokeSessionsResultSchema = z.object({
+  ok: z.boolean(),
+  revokedIds: z.array(z.string()),
+  failedIds: z.array(z.string()),
+  skippedCount: z.number().int().nonnegative(),
+  remainingCount: z.number().int().nonnegative().optional(),
+  serverTimeMs: z.number().int().nonnegative().optional(),
+  sessions: z.array(T3ClientSessionSchema),
+});
+export type RevokeSessionsResult = z.infer<typeof RevokeSessionsResultSchema>;
+
+export const SESSION_VNC_DESKTOP_LABEL = "gw-vnc-desktop";
+const DAY_MS = 86_400_000;
+
+/**
+ * Returns the epoch millisecond timestamp of a session's last observed activity
+ * (`Math.max(lastConnectedAt, createdAt)` when both are valid so clock skew never makes
+ * last activity look older than issuance), or `null` if unknown.
+ */
+export function getSessionLastActivityMs(
+  session: Pick<T3ClientSession, "lastConnectedAt" | "createdAt">,
+): number | null {
+  const parseIso = (val: string | null | undefined): number | null => {
+    if (typeof val !== "string" || val.trim() === "") return null;
+    const ms = Date.parse(val);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const lastMs = parseIso(session.lastConnectedAt);
+  const createdMs = parseIso(session.createdAt);
+  if (lastMs !== null && createdMs !== null) {
+    return Math.max(lastMs, createdMs);
+  }
+  return lastMs ?? createdMs;
+}
+
+/**
+ * Shared deterministic selector for idle session pruning used by both Gateway backend and Console UI.
+ * Fail-closed when presence/activity telemetry is absent (`connected !== false` or
+ * `lastConnectedAt === undefined`, e.g. legacy T3 versions), never selecting online sessions.
+ * Protects `subject === "cloud-connect"` (unless `includeCloudConnect: true`) because revoking a
+ * T3 Connect device session also revokes that device's trust, and protects `gw-vnc-desktop` when
+ * `protectVncDesktop: true`.
+ */
+export function selectIdleSessionsToPrune<
+  T extends Pick<
+    T3ClientSession,
+    "id" | "label" | "subject" | "connected" | "lastConnectedAt" | "createdAt"
+  >,
+>(params: {
+  readonly sessions: readonly T[];
+  readonly idleDays: number;
+  readonly nowMs?: number;
+  readonly includeCloudConnect?: boolean;
+  readonly protectVncDesktop?: boolean;
+}): {
+  readonly candidates: T[];
+  readonly skippedOnlineCount: number;
+  readonly skippedProtectedCount: number;
+} {
+  if (!Number.isFinite(params.idleDays) || params.idleDays <= 0) {
+    return { candidates: [], skippedOnlineCount: 0, skippedProtectedCount: 0 };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const cutoffMs = nowMs - params.idleDays * DAY_MS;
+  const candidates: T[] = [];
+  let skippedOnlineCount = 0;
+  let skippedProtectedCount = 0;
+
+  for (const session of params.sessions) {
+    if (session.connected === true) {
+      skippedOnlineCount += 1;
+      continue;
+    }
+    // Fail closed when presence/activity telemetry is missing (older T3 versions omit both fields)
+    if (session.connected !== false || session.lastConnectedAt === undefined) {
+      skippedProtectedCount += 1;
+      continue;
+    }
+    if (!params.includeCloudConnect && session.subject === "cloud-connect") {
+      skippedProtectedCount += 1;
+      continue;
+    }
+    if (params.protectVncDesktop && session.label === SESSION_VNC_DESKTOP_LABEL) {
+      skippedProtectedCount += 1;
+      continue;
+    }
+    const lastMs = getSessionLastActivityMs(session);
+    if (lastMs === null) {
+      skippedProtectedCount += 1;
+      continue;
+    }
+    if (lastMs <= cutoffMs) {
+      candidates.push(session);
+    }
+  }
+
+  return { candidates, skippedOnlineCount, skippedProtectedCount };
+}
+
+export const ClientNetworkDiagnosticsSchema = z.object({
+  resolvedIp: z.string(),
+  peerIp: z.string(),
+  source: ClientIpSourceSchema,
+  trustedPeer: z.boolean(),
+  trustProxy: z.boolean(),
+  clientIpHeader: ClientIpHeaderModeSchema,
+  trustedProxiesCount: z.number().int().nonnegative(),
+  xForwardedFor: z.string().nullable(),
+  xRealIp: z.string().nullable(),
+  cfConnectingIp: z.string().nullable(),
+  trueClientIp: z.string().nullable(),
+  xForwardedProto: z.string().nullable(),
+  xForwardedHost: z.string().nullable(),
+});
+export type ClientNetworkDiagnostics = z.infer<typeof ClientNetworkDiagnosticsSchema>;
+
 export const UpdateGatewaySettingsRequestSchema = z.object({
   adminPath: CustomRoutePathSchema.optional(),
   vncPath: CustomRoutePathSchema.optional(),
@@ -461,9 +630,15 @@ export const UpdateGatewaySettingsRequestSchema = z.object({
   allowPublicWebhooks: z.boolean().optional(),
   allowGuestSharing: z.boolean().optional(),
   allowExternalMcp: z.boolean().optional(),
+  allowNativeClientPassthrough: z.boolean().optional(),
+  clientIpHeader: ClientIpHeaderModeSchema.optional(),
+  trustedProxies: z.array(IpOrCidrSchema).max(64).optional(),
+  ipAccessControl: IpAccessControlConfigSchema.partial().optional(),
   releaseChannel: z.enum(RELEASE_CHANNELS).optional(),
   releaseBaseUrl: ReleaseBaseUrlSchema.optional(),
   linkedUpdateSnapshotMode: PreSwitchSnapshotModeEnum.optional(),
+  maxRetainedVersions: z.number().int().min(0).max(50).optional(),
+  sessionAutoPruneDays: z.number().int().min(0).max(365).optional(),
   newPassword: z.string().min(6).max(128).optional(),
   revokeAllSessions: z.boolean().default(false),
 });

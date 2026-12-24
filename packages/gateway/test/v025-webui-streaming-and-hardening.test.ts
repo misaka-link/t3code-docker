@@ -149,7 +149,7 @@ describe("v0.2.5 WebUI Streaming Tasks, Toolchain Fixes & Security Hardening", (
 
   describe("1. Log sanitization, ANSI/OSC stripping, CR folding & streaming decoder", () => {
     it("redacts proxy credentials, auth headers, signed query tokens, customVars secrets, and strips ANSI/OSC", async () => {
-      expect(SUITE_VERSION).toBe("0.2.10");
+      expect(SUITE_VERSION).toBe("0.2.11");
 
       const dirty =
         "\x1b]8;;https://example.com\x07\x1b[32mFetching\x1b[0m http://alice:s3cr3tPass@proxy.local:8080 " +
@@ -585,13 +585,17 @@ describe("v0.2.5 WebUI Streaming Tasks, Toolchain Fixes & Security Hardening", (
       expect(disk.allowGuestSharing).toBe(true);
       expect(disk.allowPublicWebhooks).toBe(true);
 
-      // Multi-hop comma-separated and uppercase X-Forwarded-Proto
+      // Multi-hop comma-separated and uppercase X-Forwarded-Proto (rightmost trusted proxy hop wins)
       const mkReq = (protoHeader: string | undefined, protocol = "http") =>
-        ({ headers: protoHeader ? { "x-forwarded-proto": protoHeader } : {}, protocol }) as unknown as import("fastify").FastifyRequest;
+        ({
+          headers: protoHeader ? { "x-forwarded-proto": protoHeader } : {},
+          protocol,
+          socket: { remoteAddress: "127.0.0.1" },
+        }) as unknown as import("fastify").FastifyRequest;
 
-      expect(isSecureRequest(mkReq("https, http"), true)).toBe(true);
+      expect(isSecureRequest(mkReq("http, https"), true)).toBe(true);
       expect(isSecureRequest(mkReq("HTTPS"), true)).toBe(true);
-      expect(isSecureRequest(mkReq("http, https"), true)).toBe(false);
+      expect(isSecureRequest(mkReq("https, http"), true)).toBe(false);
       expect(isSecureRequest(mkReq("https"), false)).toBe(false);
       expect(isSecureRequest(mkReq(undefined, "https"), false)).toBe(true);
     });
