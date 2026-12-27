@@ -132,6 +132,16 @@ export const IpAccessControlConfigSchema = z.object({
 });
 export type IpAccessControlConfig = z.infer<typeof IpAccessControlConfigSchema>;
 
+export const DiskAutoCleanupConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  intervalHours: z.number().int().min(6).max(720).default(24),
+  snapshotKeepCount: z.number().int().min(1).max(50).default(2),
+  scratchMinAgeDays: z.number().int().min(1).max(365).default(1),
+  logMinAgeDays: z.number().int().min(1).max(365).default(7),
+  includeOldSnapshots: z.boolean().default(false),
+});
+export type DiskAutoCleanupConfig = z.infer<typeof DiskAutoCleanupConfigSchema>;
+
 const BaseGatewayPersistedConfigSchema = z.object({
   adminPath: CustomRoutePathSchema.default("/admin"),
   vncPath: CustomRoutePathSchema.default("/vnc"),
@@ -151,6 +161,7 @@ const BaseGatewayPersistedConfigSchema = z.object({
   linkedUpdateSnapshotMode: z.enum(PRE_SWITCH_SNAPSHOT_MODES).default("none"),
   maxRetainedVersions: z.number().int().min(0).max(50).default(3),
   sessionAutoPruneDays: z.number().int().min(0).max(365).default(0),
+  diskCleanup: DiskAutoCleanupConfigSchema.default({}),
   autoSyncClientConfig: z.boolean().default(true),
   desktop: DesktopConfigSchema.default({}),
   workerEnv: WorkerEnvConfigSchema.default({}),
@@ -225,6 +236,12 @@ export const GatewayEnvSchema = z.object({
   LINKED_UPDATE_SNAPSHOT_MODE: emptyToUndefined(z.enum(PRE_SWITCH_SNAPSHOT_MODES)),
   MAX_RETAINED_VERSIONS: emptyToUndefined(z.coerce.number().int().min(0).max(50)),
   SESSION_AUTO_PRUNE_DAYS: emptyToUndefined(z.coerce.number().int().min(0).max(365)),
+  DISK_AUTO_CLEANUP_ENABLED: booleanFromEnv,
+  DISK_AUTO_CLEANUP_INTERVAL_HOURS: emptyToUndefined(z.coerce.number().int().min(6).max(720)),
+  DISK_SNAPSHOT_KEEP_COUNT: emptyToUndefined(z.coerce.number().int().min(1).max(50)),
+  DISK_SCRATCH_MIN_AGE_DAYS: emptyToUndefined(z.coerce.number().int().min(1).max(365)),
+  DISK_LOG_MIN_AGE_DAYS: emptyToUndefined(z.coerce.number().int().min(1).max(365)),
+  DISK_AUTO_CLEANUP_SNAPSHOTS: booleanFromEnv,
   TRUST_PROXY: booleanFromEnv,
   PUBLIC_URL: emptyToUndefined(z.string()),
   ALLOW_PUBLIC_WEBHOOKS: booleanFromEnv,

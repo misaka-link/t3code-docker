@@ -10,11 +10,12 @@ import { readJsonWithSchema, writeFileAtomic } from "../utils/atomic-fs.js";
 
 export type GatewayPersistedConfigPatch = Omit<
   Partial<GatewayPersistedConfig>,
-  "desktop" | "workerEnv" | "ipAccessControl"
+  "desktop" | "workerEnv" | "ipAccessControl" | "diskCleanup"
 > & {
   readonly desktop?: Partial<GatewayPersistedConfig["desktop"]> | undefined;
   readonly workerEnv?: Partial<GatewayPersistedConfig["workerEnv"]> | undefined;
   readonly ipAccessControl?: Partial<GatewayPersistedConfig["ipAccessControl"]> | undefined;
+  readonly diskCleanup?: Partial<GatewayPersistedConfig["diskCleanup"]> | undefined;
 };
 
 function mergeDefined<T extends Record<string, unknown>>(base: T, patch?: Partial<T>): T {
@@ -122,6 +123,27 @@ export class ConfigStore {
       ...(this.env.SESSION_AUTO_PRUNE_DAYS !== undefined
         ? { sessionAutoPruneDays: this.env.SESSION_AUTO_PRUNE_DAYS }
         : {}),
+      diskCleanup: {
+        ...base.diskCleanup,
+        ...(this.env.DISK_AUTO_CLEANUP_ENABLED !== undefined
+          ? { enabled: this.env.DISK_AUTO_CLEANUP_ENABLED }
+          : {}),
+        ...(this.env.DISK_AUTO_CLEANUP_INTERVAL_HOURS !== undefined
+          ? { intervalHours: this.env.DISK_AUTO_CLEANUP_INTERVAL_HOURS }
+          : {}),
+        ...(this.env.DISK_SNAPSHOT_KEEP_COUNT !== undefined
+          ? { snapshotKeepCount: this.env.DISK_SNAPSHOT_KEEP_COUNT }
+          : {}),
+        ...(this.env.DISK_SCRATCH_MIN_AGE_DAYS !== undefined
+          ? { scratchMinAgeDays: this.env.DISK_SCRATCH_MIN_AGE_DAYS }
+          : {}),
+        ...(this.env.DISK_LOG_MIN_AGE_DAYS !== undefined
+          ? { logMinAgeDays: this.env.DISK_LOG_MIN_AGE_DAYS }
+          : {}),
+        ...(this.env.DISK_AUTO_CLEANUP_SNAPSHOTS !== undefined
+          ? { includeOldSnapshots: this.env.DISK_AUTO_CLEANUP_SNAPSHOTS }
+          : {}),
+      },
       ...(this.env.RELEASE_BASE_URL || this.env.T3CODE_RELEASE_BASE_URL
         ? { releaseBaseUrl: this.env.RELEASE_BASE_URL ?? this.env.T3CODE_RELEASE_BASE_URL ?? "" }
         : {}),
@@ -197,6 +219,7 @@ export class ConfigStore {
         desktop: mergeDefined(prev.desktop, patch.desktop),
         workerEnv: mergeDefined(prev.workerEnv, patch.workerEnv),
         ipAccessControl: mergeDefined(prev.ipAccessControl, patch.ipAccessControl),
+        diskCleanup: mergeDefined(prev.diskCleanup, patch.diskCleanup),
       };
 
       const validated = GatewayPersistedConfigSchema.parse(candidate);

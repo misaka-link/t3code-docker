@@ -7,7 +7,7 @@
 Turnkey production Docker suite for official [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)<br>
 1:1 T3-styled Web Admin Security Gateway · Zero-Patch Hot Updates · T3 Connect Control · On-Demand VNC Desktop, up in one command.
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.11-111827?style=flat-square)](../package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.12-111827?style=flat-square)](../package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -29,18 +29,19 @@ Built with **100% TypeScript (`strict: true`) + Fastify + React 19 + Tailwind CS
 | **1:1 T3-Styled Web Admin** | Matches official T3 Code aesthetics on a single port (`:3080`) serving WebUI (`/`), Admin Console (`/admin`), and VNC Desktop (`/vnc`) with **2 GiB direct/Tailscale file attachment proxy support** (Docker bridge `X-Forwarded-For` normalization & `95s` keep-alive), hot-reloadable paths, bilingual UI (`zh-CN` / `en-US`), and Light/Dark/System themes |
 | **Security Gate & Zero-Duplicate Pairing** | First-boot setup wizard (`scrypt` hashing + IP rate limiting); `T3AuthBridge` checks native `t3_session_*` cookies with Singleflight locks so signing in once enters WebUI seamlessly without accumulating zombie sessions; Console adds **active session idle duration & device metadata tracking**, **multi-select bulk revoke**, **one-click idle session pruning**, and configurable **auto-prune** (`SESSION_AUTO_PRUNE_DAYS`, default off, runs every 6h while preserving online sessions, T3 Connect devices & VNC Desktop) |
 | **Native Client Passthrough & IP Firewall** | Opt-in **T3 Native Client & Linked Environment Direct Passthrough** (`ALLOW_NATIVE_CLIENT_PASSTHROUGH`, default `false`) unlocks direct LAN / Tailscale / trusted HTTPS connections from T3 Desktop (`Add route`), T3 Mobile, `app.t3.codes`, and Linked Environments (`Peer Links`) across HTTP APIs & WebSockets (`/ws`, `/ws/voice`, `/api/preview/tunnel`, `/api/preview-stream/ws`) with cross-origin cookie-stripping CSWSH defense while keeping `adminPath`, `vncPath`, and `/_t3gw/*` strictly behind gateway password auth; paired with **Unified Real Client IP Resolution** (`TRUST_PROXY`, `CLIENT_IP_HEADER`, `TRUSTED_PROXIES` with right-to-left hop peeling, trusted-peer anti-spoofing, and live detected-IP diagnostics in the Console) and **Gateway IP Allowlist & Denylist** (`IP_ACCESS_ENABLED`, `IP_WHITELIST_SCOPE`, `IP_ALLOWLIST`, `IP_DENYLIST` supporting IPv4/IPv6/CIDR across HTTP & WebSockets, deny-first evaluation, server-side self-lockout prevention `SELF_LOCKOUT_PREVENTED`, loopback safeguard, and `IP_ACCESS_ENABLED=false` emergency recovery override) |
-| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, `waitsForMigrations: true` large-DB preflight compatibility `#59972`, and `migrating` heartbeats for >30m SQLite upgrades) for one-click **Update everything** from Desktop/Mobile clients (background zero-downtime `.deb` pre-staging for upstream `stageLatest()` + VNC Desktop sync on `:latest`, zero-downtime online SQLite trial pre-backup before stopping the server `#60023` / `#63498` / `#63687` with `node:sqlite` exclusive-lock / WAL folding, post-commit discard `#54316` & `.retained`-preserving atomic rollback restore), live SSE streaming task logs (`TaskDrawer`), pre-switch confirmation dialog (default no backup, selectable `none` / `config` / `full`), persistent linked self-update snapshot policy (`LINKED_UPDATE_SNAPSHOT_MODE`, default `none`), configurable **Max Retained Versions** (`MAX_RETAINED_VERSIONS`, default `3`, `0` = unlimited, auto-pruning oldest inactive slots), and one-click **Clean Inactive Versions** |
+| **Zero-Patch Hot & Linked Updates** | Full upstream **Service Launcher Protocol 4** (`selfUpdate: "boot-service"`, `waitsForMigrations: true` large-DB & safe-rollback preflight compatibility `#59972` / `#60715` (compatible through `v0.1.19-nightly`), and `migrating` heartbeats for >30m SQLite upgrades) for one-click **Update everything** from Desktop/Mobile clients (background zero-downtime `.deb` pre-staging for upstream `stageLatest()` + VNC Desktop sync on `:latest`, zero-downtime online SQLite trial pre-backup before stopping the server `#60023` / `#63498` / `#63687` with `node:sqlite` exclusive-lock / WAL folding, post-commit discard `#54316` & `.retained`-preserving atomic rollback restore), live SSE streaming task logs (`TaskDrawer`), pre-switch confirmation dialog (default no backup, selectable `none` / `config` / `full`), persistent linked self-update snapshot policy (`LINKED_UPDATE_SNAPSHOT_MODE`, default `none`), configurable **Max Retained Versions** (`MAX_RETAINED_VERSIONS`, default `3`, `0` = unlimited, auto-pruning oldest inactive slots), and one-click **Clean Inactive Versions** |
 | **T3 Connect Visual Control** | Zero-sign-in email host enrollment (`t3 connect --for <email>`) & headless Device-Code modal, `/admin` **External Agent Remote MCP (`t3 mcp url`)** card with one-click Claude Code / Codex OAuth 2.1 commands & direct passthrough gate (`/connect-agent` approval stays gateway-protected), credential-preserving tunnel toggle, live reachability/protocol (`QUIC` / `HTTP2`) diagnostics, Live Activities toggle, and device approvals |
 | **On-Demand Hibernating VNC Desktop** | `:latest` hibernates at **0 MB RAM** by default; wakes with T3 Desktop attached to the running `t3 serve` (closing desktop never interrupts agents) plus headed Chromium for `localhost` OAuth flows |
 | **3-Way Browser Engine Switch** | Defaults to T3 built-in headless `preview_*` with zero overhead; switchable to lazy-waking `@t3-docker/desktop-browser-mcp` or standalone headless `@playwright/mcp` |
-| **Full Dev Base & Dual Permission Modes** | Both variants share full toolchains (`build-essential`, `git`/`gh`, `Node 22`, `Python3 + uv`, `mise`, `1Password CLI`, built-in **ACP Registry (`npx`/`uvx`/binary), Muse Code & Kiro provider detection**, `libvulkan1` local speech runtime, Noto Color Emoji, CJK & 13 UTF-8 locales incl. `sv`); defaults to dual-UID isolation and also supports [Root-Permission Compose](#root-permission-container-orchestration) |
+| **Full Dev Base & Dual Permission Modes** | Both variants share full toolchains (`build-essential`, `git`/`gh`, `Node 22`, `Python3 + uv`, `mise`, `1Password CLI`, first-class one-click **GitHub Copilot CLI** (`copilot` / `@github/copilot`) install/upgrade/probe in the Console **Agents & Toolchains** tab (aligning with upstream T3 Code `v0.1.18+`'s built-in `CopilotDriver`) plus **ACP Registry (`npx`/`uvx`/binary), Muse Code & Kiro provider detection**, `libvulkan1` local speech runtime, Noto Color Emoji, CJK & 13 UTF-8 locales incl. `sv`); defaults to dual-UID isolation and also supports [Root-Permission Compose](#root-permission-container-orchestration) |
 | **Safe Snapshots & Config Sync** | Concurrent-safe online SQLite & custom **Workflows (`$T3CODE_HOME/workflows`)** backups (aggressively slimmed to exclude `server-browser/profiles`, `providers/**` caches/builtin assets/transient logs & `.system_generated` dumps, speech/ONNX models, worktrees & process ledgers, plus a **2 MiB per-file non-destructive guard** in `config` mode), Zip-Slip validation, maintenance-locked restores, and Desktop-to-Web UI preference sync (incl. `t3code:voice-cleanup-grant:v1`, `t3code:voice-raw-audio:v1`, and `t3code:last-invoked-script-by-project`) |
+| **Storage & Disk Cleanup** | Dedicated **Storage & Disk Cleanup** tab in `/admin` scanning `/data`, `/home/coder`, `/workspace` & root volume usage plus directory breakdowns across **3 groups / 8 categories** — safe package/tool caches (`pkg_caches`, `updater_and_temp`, `codex_tmp_backups`, `old_managed_tools`), old snapshot retention (`old_snapshots`, keeping latest `2` by default), historical Antigravity `brain/*/scratch` & rotated provider/ACP logs (`antigravity_scratch`, `rotated_logs`), and opt-in V8/browser caches (`v8_browser_caches`); includes live **SSE streaming task logs (`TaskDrawer`)**, active-process blocking, symlink containment & privilege-drop safety protections, and opt-in scheduled auto-cleanup via `DISK_*` env vars |
 
 ---
 
 ## Image Variants
 
-Both variants are built natively for `linux/amd64` + `linux/arm64` via GitHub Actions (with dynamic upstream `T3_VERSION` cache-busting that auto-refreshes the baked T3 Code seed while keeping the `base-dev` layer cache 100% intact) and share an **identical full-featured development base**, differing only in the on-demand VNC desktop and GUI apps:
+Both variants are built natively for `linux/amd64` + `linux/arm64` via GitHub Actions (default baked upstream T3 Code stable version **`v0.1.18`**, compatible through **`v0.1.19-nightly`**, with dynamic upstream `T3_VERSION` cache-busting that auto-refreshes the baked T3 Code seed while keeping the `base-dev` layer cache 100% intact) and share an **identical full-featured development base**, differing only in the on-demand VNC desktop and GUI apps:
 
 | | **Full Desktop** | **Headless** |
 |---|:---:|:---:|
@@ -65,8 +66,8 @@ Registry: `ghcr.io/misaka-link/t3code-docker` ([GHCR Package](https://github.com
 
 | Variant | Floating Tag | Pinned Tags | Alias | Architectures |
 |---|---|---|---|---|
-| Full Desktop | `:latest` | `:0.2.11` · `:v0.2.11` | — | `linux/amd64` · `linux/arm64` |
-| Headless | `:headless` | `:0.2.11-headless` · `:v0.2.11-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| Full Desktop | `:latest` | `:0.2.12` · `:v0.2.12` | — | `linux/amd64` · `linux/arm64` |
+| Headless | `:headless` | `:0.2.12-headless` · `:v0.2.12-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 docker pull ghcr.io/misaka-link/t3code-docker:latest
@@ -171,7 +172,7 @@ docker run -d \
 | Entrypoint | URL | Notes |
 |---|---|---|
 | T3 Code WebUI | `http://<host-ip>:3080/` | Official T3 Code workspace |
-| Web Admin Console | `http://<host-ip>:3080/admin` | Engine status, updates, T3 Connect, Providers, Snapshots & Security |
+| Web Admin Console | `http://<host-ip>:3080/admin` | Engine status, updates, T3 Connect, Providers, Snapshots, Storage & Cleanup & Security |
 | First-Boot Setup | `http://<host-ip>:3080/` or `/admin` | Shown automatically when `AUTH_TOKEN` is unset |
 | On-Demand VNC Desktop | `http://<host-ip>:3080/vnc` | `:latest` only (`404` on `:headless`) |
 
@@ -184,7 +185,7 @@ docker run -d \
 | `PROXY_PORT` / `PROXY_HOST` | `3080` / `0.0.0.0` | Unified port & bind address for WebUI, Admin, and VNC |
 | `AUTH_TOKEN` | *(empty)* | Initial admin password; empty triggers setup wizard |
 | `SESSION_SECRET` | *(auto-generated)* | Cookie signing secret persisted under `/data/gateway` |
-| `ADMIN_PATH` | `/admin` | Admin console path (hot-editable in UI) |
+| `ADMIN_PATH` | `/admin` | Admin console path (hot-editable in UI; protected by `RESERVED_ROUTE_PREFIXES` including upstream `T3 Code Wrapped` `/wrapped`) |
 | `VNC_PATH` | `/vnc` | VNC desktop path (hot-editable in UI, `:latest` only) |
 | `ENVIRONMENT_LABEL` | `T3 Code Docker` | Display name shown in T3 Code & T3 Connect |
 | `DEFAULT_LOCALE` | `zh-CN` | Initial UI locale (`zh-CN` / `en-US`) |
@@ -193,6 +194,12 @@ docker run -d \
 | `LINKED_UPDATE_SNAPSHOT_MODE` | `none` | Pre-update `/data/snapshots` archive policy for in-app linked updates: `none` (default) / `config` (lightweight) / `full` (with SQLite DB); hot-editable in console |
 | `MAX_RETAINED_VERSIONS` | `3` | Maximum installed version slots retained locally (default `3`, `0` = unlimited; automatically prunes oldest inactive slots while always preserving the active version; hot-editable in console) |
 | `SESSION_AUTO_PRUNE_DAYS` | `0` *(off)* | Auto-prune offline T3 client sessions idle for at least N days (`1`–`365`, `0` disables; runs every 6h and immediately when enabled or lowered while preserving online sessions, T3 Connect devices & VNC Desktop; hot-editable in console) |
+| `DISK_AUTO_CLEANUP_ENABLED` | `false` *(off)* | Enable periodic background disk cleanup for the 6 safe categories (package/tool caches, updater temps, Codex backups, old managed tools, expired Antigravity scratch & rotated logs; skips V8/browser caches; hot-editable in console) |
+| `DISK_AUTO_CLEANUP_INTERVAL_HOURS` | `24` | Interval in hours between automatic disk cleanup runs (`6`–`720`; hot-editable in console) |
+| `DISK_SNAPSHOT_KEEP_COUNT` | `2` | Number of newest snapshots to retain when pruning old snapshots (`1`–`50` for auto-cleanup, `0`–`50` for manual runs; hot-editable in console) |
+| `DISK_SCRATCH_MIN_AGE_DAYS` | `1` | Protect Antigravity `brain/*/scratch` directories modified within the last N days (`1`–`365`; hot-editable in console) |
+| `DISK_LOG_MIN_AGE_DAYS` | `7` | Protect provider & ACP logs modified within the last N days (`1`–`365`; hot-editable in console) |
+| `DISK_AUTO_CLEANUP_SNAPSHOTS` | `false` *(off)* | Also prune old snapshots beyond `DISK_SNAPSHOT_KEEP_COUNT` during scheduled auto-cleanup (hot-editable in console) |
 | `VERSIONS_MIN_FREE_MB` | `1536` | Minimum free disk space required before version installs |
 | `PUID` / `PGID` | `1000` / `1000` | Worker `coder` UID/GID; set to `0` / `0` for root worker mode |
 | `TZ` | `Asia/Shanghai` | Container timezone |

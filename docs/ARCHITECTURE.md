@@ -101,7 +101,7 @@ flowchart TB
 | **主工作区（兜底）** | `/` 及其余路径 | 原生保持 | 通过网关会话校验后，全双工反向代理（HTTP + WebSocket Upgrade，`keepAliveTimeout: 95s` / `headersTimeout: 100s`）至 `127.0.0.1:3773`（T3 Code 官方 WebUI），并精确归一化 Docker 网桥回环与 Tailscale Serve 的 `X-Forwarded-For` 以完整放行直连 **2 GiB 大附件流式上传**。此外支持按需开启四类细粒度直通门禁：`allowPublicWebhooks`（`/api/hooks/*`）、`allowGuestSharing`（`/api/guest/*`、`/guest/*`、`/share/*`）、**`allowExternalMcp` / `ALLOW_EXTERNAL_MCP`**（放行外部 Agent OAuth 2.1 远程 MCP 端点 `/mcp`、`/.well-known/oauth-*`、`/oauth/mcp/*`，同时强制保留 `/connect-agent` 浏览器审批页在网关会话保护之下）以及 **`allowNativeClientPassthrough` / `ALLOW_NATIVE_CLIENT_PASSTHROUGH`**（默认关闭；放行 T3 Desktop `Add route`、T3 Mobile、`app.t3.codes` 与联动环境 `Peer Links` 经局域网、Tailscale 或受信任 HTTPS 反代直连 HTTP API 与 WebSocket `/ws`、`/ws/voice`、`/api/preview/tunnel`、`/api/preview-stream/ws`，并自动剥离跨源 Cookie 防御 CSWSH，同时始终将 `adminPath`、`vncPath` 与 `/_t3gw/*` 严格锁死在网关口令认证之后）。 |
 
 > [!IMPORTANT]
-> **保留路由冲突校验**：Zod 配置校验器禁止将 `ADMIN_PATH` 或 `VNC_PATH` 设置为 `/`、`/pair`、`/api`、`/mcp`、`/.well-known`、`/assets`、`/_t3gw`、`/ws`、`/oauth`、`/settings`、`/guest`、`/share`、`/threads`、`/projects`、`/workflows`、`/connect`、`/connect-agent`、`/approve-agent`、`/welcome`、`/issues`、`/pull-requests`、`/usage`、`/draft`、`/linked`、`/new` 或两者相同的值，防止遮蔽 T3 Code WebUI 核心路由。
+> **保留路由冲突校验（`RESERVED_ROUTE_PREFIXES`）**：Zod 配置校验器禁止将 `ADMIN_PATH` 或 `VNC_PATH` 设置为 `/`、`/pair`、`/api`、`/mcp`、`/.well-known`、`/assets`、`/_t3gw`、`/ws`、`/oauth`、`/settings`、`/guest`、`/share`、`/connect`、`/connect-agent`、`/approve-agent`、`/welcome`、`/wrapped`（上游 `T3 Code Wrapped`）、`/threads`、`/projects`、`/workflows`、`/issues`、`/pull-requests`、`/usage`、`/draft`、`/linked`、`/new` 或两者相同的值，防止遮蔽 T3 Code WebUI 核心路由。
 
 ### 3.2 `T3AuthBridge` 零重复签发（幂等配对与会话复用）
 
@@ -155,7 +155,7 @@ sequenceDiagram
 
 ### 4.1 `T3ProcessSupervisor`（核心进程守护与 Protocol 4 联动状态机）
 - **明确状态机**：`stopped` → `starting` → `healthy` → `restarting` | `updating` | `maintenance`（供快照还原与 `t3 doctor` 独占停服锁使用）→ `degraded`（异常崩溃指数退避自愈重启：`1s -> 2s -> 4s -> 10s`）。
-- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级），显式声明 `waitsForMigrations: true` 适配上游大库迁移预检（PR `#59972`），并支持 `migrating` 长耗时数据库迁移心跳续租（保障 >30 分钟大库 SQLite 升级不被启动超时误杀）。停服切换前先在旧服在线运行期间完成零停机在线 SQLite 试运行预备份（对齐 PR `#60023` / `#63498` / `#63687`，缩短切服停机窗口），权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离（基于 `node:sqlite` 独占锁与 WAL 折叠实现并发安全快照及原子回滚还原），同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed` 并立即原子销毁试运行 SQLite 临时备份（对齐上游 PR `#54316` 空间释放语义），若在提交前超时或崩溃则自动回滚数据库（同时将故障库转存为 `.retained` 保留副本防丢数据）与版本软链。
+- **Service Launcher Protocol 4 原生受管协议**：通过 Node IPC（fd 3）与 `T3_SERVICE_LAUNCHER_CONTEXT`（`protocol: 4`）托管 `t3 --mode web`，使上游原生暴露 `serverSelfUpdate: "boot-service"`（支持外部桌面/手机客户端一键 **Update everything** 联动升级），显式声明 `waitsForMigrations: true` 适配上游大库迁移与安全回滚预检（PR `#59972` / `#60715`，兼容至 `v0.1.19-nightly`），并支持 `migrating` 长耗时数据库迁移心跳续租（保障 >30 分钟大库 SQLite 升级不被启动超时误杀）。停服切换前先在旧服在线运行期间完成零停机在线 SQLite 试运行预备份（对齐 PR `#60023` / `#63498` / `#63687`，缩短切服停机窗口），权威状态文件 `/data/gateway/supervisor/service-state.json`（`0600`）与试运行 SQLite 备份在 `root` 控制平面物理隔离（基于 `node:sqlite` 独占锁与 WAL 折叠实现并发安全快照及原子回滚还原），同时向 `/data/t3/runtime/service-state.json` 镜像只读副本以保持上游热切换期间 T3 Connect 隧道不断连；新版完成迁移发送 `prepared` 后原子提交 `committed` 并立即原子销毁试运行 SQLite 临时备份（对齐上游 PR `#54316` 空间释放语义），若在提交前超时或崩溃则自动回滚数据库（同时将故障库转存为 `.retained` 保留副本防丢数据）与版本软链。
 - **就绪与健康探针**：轮询 `GET http://127.0.0.1:3773/.well-known/t3/environment`，同步提取 `environmentId` 与精确的 `sessionCookieName`。
 - **可观测性**：内置固定容量环形日志缓冲（RingBuffer 2000 行）+ `/_t3gw/api/supervisor/logs/stream` SSE 实时流推送；集成一键运行 `t3 doctor --fix` 数据库空间回收。
 
@@ -215,7 +215,7 @@ sequenceDiagram
   - 提供独立危险操作「彻底退出并清除账号授权（`t3 connect logout`）」。
 
 ### 4.6 `ProviderToolchainService`（Agent 生态与 `mise` 工具链）
-- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、**`ACP Registry`**（Kimi / Copilot / Devin 等）、`Pi`、`Kiro`、`Muse Code`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK、`ACP Registry`（统计 `$T3CODE_HOME/caches/acp-registry/package-installs` 与 `$T3CODE_HOME/tools/<agentId>` 下已安装的 `npx`/`uvx`/二进制受管 Agent）以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
+- **全生态 Agent CLI 与内置驱动管理**：内置 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、`Cursor`、**`GitHub Copilot`**（`copilot` / `@github/copilot`，对齐上游 T3 Code `v0.1.18+` 原生内置 `CopilotDriver`，在控制台「Agents 与工具链」页签作为一等公民支持一键安装/升级/卸载与版本探测）、**`ACP Registry`**（Kimi / Devin 等）、`Pi`、`Kiro`、`Muse Code`、`fx` 清单。自动识别 T3 内置的 `Cursor` SDK、`ACP Registry`（统计 `$T3CODE_HOME/caches/acp-registry/package-installs` 与 `$T3CODE_HOME/tools/<agentId>` 下已安装的 `npx`/`uvx`/二进制受管 Agent）以及 `$T3CODE_HOME/tools/codex` / `$T3CODE_HOME/tools/antigravity-acp` 原生托管运行时（含符号链接越界防护），同时支持 npm 包安装于持久化卷 `/data/providers`（`T3_PREINSTALL=core|none|all`）及控制台一键安装、升级、卸载与版本探测。
 - **工作平面出站代理隔离注入**：统一管理出站代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`），仅向 `coder` 工作平面注入并与网关凭据严格物理隔离。
 - **`mise` 多语言工具链面板**：基于底座内置的 `mise` 与 `uv`，在控制台提供 `Go`、`Rust`、`Bun`、`Deno`、`glab` (GitLab)、`fj` (Forgejo)、`gt` (Gitea)、`1password-cli` (`op`) 的状态查看与按需一键持久化安装。
 
@@ -227,6 +227,30 @@ sequenceDiagram
   - 归档导入前严格执行安全扫描：校验 `manifest.json` 版本与 SHA256、拒绝任何含 `..` 或绝对路径或越界软链的条目（防 Zip-Slip）、限制最大条目数与解压总大小；
   - 执行还原时强制获取 `T3ProcessSupervisor` 的 `maintenance` 独占锁，平滑停止 `t3 serve` 与桌面客户端，基于 `node:sqlite` 独占锁与 WAL 折叠清理残留 `-wal`/`-shm` 后原子替换（必要时保留 `.retained` 现场备份），最后重新拉起服务并过健康探针；
   - 支持 Desktop 与 Web 环境 UI 偏好一键同步（涵盖语音清理授权 `t3code:voice-cleanup-grant:v1`、原始录音开关 `t3code:voice-raw-audio:v1` 与项目最近调用脚本 `t3code:last-invoked-script-by-project` 等键值）。
+
+### 4.8 `DiskCleanupService`（存储空间洞察、3 组 / 8 类安全清理与定时巡检）
+- **卷空间与目录分布扫描（`GET /_t3gw/api/v1/storage/scan`）**：
+  - 采集 `/data`（`data`）、`/home/coder`（`home`）、`/workspace`（`workspace`）与根文件系统（`root`）容量并按底层设备 ID 通过 `sameDeviceAs` 自动去重，同时统计核心数据目录占用分布；
+  - 逐类计算可释放字节数（`reclaimableBytes`）、目标数（`itemCount`）、保护跳过数（`skippedCount`）、样例条目（`samples`）、保护说明（`protectedNote`）与实时拦截原因（`blockedReason`）。
+- **三大清理分组（`caches` / `snapshots` / `logs_and_temp`）与八大分类**：
+  - **安全包/工具与临时缓存（默认勾选、`safe`）**：
+    1. `pkg_caches` — npm / pnpm / uv / pip / mise 等包管理器与下载缓存；
+    2. `updater_and_temp` — 更新器暂存目录与残留临时包；
+    3. `codex_tmp_backups` — Codex 运行产生的临时备份文件；
+    4. `old_managed_tools` — 未被当前激活环境引用的旧版受管工具目录；
+  - **历史快照保留裁剪（默认不勾选、`caution`）**：
+    5. `old_snapshots` — 位于 `/data/snapshots` 中超出 `snapshotKeepCount`（默认保留最新 `2` 份；自动清理允许 `1..50`，手动清理允许 `0..50`）的历史归档；
+  - **历史 Antigravity Scratch 与轮转日志（默认勾选、`safe`）**：
+    6. `antigravity_scratch` — 超过 `scratchMinAgeDays`（默认 `1` 天，范围 `1..365`）未修改的 Antigravity `brain/*/scratch` 历史临时目录；
+    7. `rotated_logs` — 已轮转的 T3 服务端追踪日志（`server.trace.ndjson.2+`，始终保留当前活动日志与 `.1`），以及超过 `logMinAgeDays`（默认 `7` 天，范围 `1..365`）未修改的 Provider 与 ACP 历史日志；
+  - **可选 V8 / 浏览器缓存（默认不勾选、`caution`）**：
+    8. `v8_browser_caches` — V8 字节码与无头/桌面浏览器缓存（清理后首次启动会按需重建，永不纳入定时自动清理）。
+- **多层安全防呆与实时 SSE 日志流（`POST /_t3gw/api/v1/storage/cleanup`）**：
+  - **活跃进程保护（Active-Process Guard）**：扫描与清理前检测是否存在运行中的版本更新、快照任务、浏览器或受管工具进程占用相应路径，冲突时以 `blockedReason` 拦截或跳过正在使用的目录；
+  - **符号链接与路径越界防护（Symlink Containment）**：所有待删目标必须通过真实路径边界校验，绝不跟随跨目录符号链接，物理隔离 `/data/gateway` 凭据目录与 `/workspace` 用户代码区；
+  - **降权安全删除（Privilege-Drop Safety）**：控制平面（`root`）清理工作平面目录（`/home/coder`、`/data/t3`）时统一以 `coder`（`PUID:PGID`）降权执行，旧快照清理经由 `SnapshotService` 仅作用于 `/data/snapshots`（`/data/providers` 仅参与目录占用统计而不执行删除），杜绝以特权身份误删非受管文件；
+  - **SSE 异步流式日志**：支持以 `async: true` 接入后台任务域 `"storage"`，通过 `TaskDrawer` 实时流式推送逐类扫描与清理进度及释放字节数汇总；
+  - **可配置定时自动清理**：由 `DiskAutoCleanupConfigSchema` 与 `DISK_AUTO_CLEANUP_ENABLED`（默认 `false`）、`DISK_AUTO_CLEANUP_INTERVAL_HOURS`（默认 `24`，`6..720`）、`DISK_SNAPSHOT_KEEP_COUNT`（默认 `2`，`1..50`）、`DISK_SCRATCH_MIN_AGE_DAYS`（默认 `1`，`1..365`）、`DISK_LOG_MIN_AGE_DAYS`（默认 `7`，`1..365`）、`DISK_AUTO_CLEANUP_SNAPSHOTS`（默认 `false`）驱动；定时巡检默认仅执行 `DISK_CLEANUP_AUTO_SAFE_CATEGORIES`（6 个安全类别），仅当显式启用 `DISK_AUTO_CLEANUP_SNAPSHOTS` 时追加裁剪超出保留上限的旧快照。
 
 ---
 
@@ -266,9 +290,9 @@ flowchart LR
 ```
 
 - **GitHub Actions 自动编译与 GHCR 发布地址**（[查看 GitHub Container Registry 镜像主页](https://github.com/misaka-link/t3code-docker/pkgs/container/t3code-docker)）：
-  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.11` / `:v0.2.11`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
-  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless`，如 `:0.2.11-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
-  - **动态上游种子缓存击穿（Dynamic `T3_VERSION` Cache-Busting）**：CI 在构建前动态查询 `pingdotgg/t3code` 最新稳定版标签并作为 `T3_VERSION` 构建参数仅注入 `headless` 与 `full` 末级阶段，既保证上游发版时自动刷新内置 T3 Code 种子层，又使共享 `base-dev` 满血底座层缓存 100% 无损复用。
+  - `ghcr.io/misaka-link/t3code-docker:latest`（及版本标签 `:<ver>` / `:v<ver>`，如 `:0.2.12` / `:v0.2.12`）→ 指向 `full`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - `ghcr.io/misaka-link/t3code-docker:headless` / `ghcr.io/misaka-link/t3code-docker:slim`（及 `:<ver>-headless` / `:v<ver>-headless`，如 `:0.2.12-headless` / `:v0.2.12-headless`）→ 指向 `headless`（`linux/amd64` + `linux/arm64` 原生双架构 Manifest）；
+  - **默认预置上游版本与动态种子缓存击穿（Dynamic `T3_VERSION` Cache-Busting）**：GHCR 镜像默认预置上游稳定版 T3 Code **`v0.1.18`**（兼容至 **`v0.1.19-nightly`**，含 `#60715` 基于 `waitsForMigrations: true` 的安全回滚预检）；CI 在构建前动态查询 `pingdotgg/t3code` 最新稳定版标签并作为 `T3_VERSION` 构建参数仅注入 `headless` 与 `full` 末级阶段，既保证上游发版时自动刷新内置 T3 Code 种子层，又使共享 `base-dev` 满血底座层缓存 100% 无损复用。
 
 ### 6.2 标准持久化数据卷规划
 
@@ -308,6 +332,12 @@ services:
       LINKED_UPDATE_SNAPSHOT_MODE: ""
       MAX_RETAINED_VERSIONS: ""    # 留空默认 3，0 不限制
       SESSION_AUTO_PRUNE_DAYS: ""  # 留空默认 0 关闭，支持 1~365 天
+      DISK_AUTO_CLEANUP_ENABLED: ""        # 留空默认 false 关闭
+      DISK_AUTO_CLEANUP_INTERVAL_HOURS: "" # 留空默认 24，支持 6~720
+      DISK_SNAPSHOT_KEEP_COUNT: ""         # 留空默认 2，支持 1~50
+      DISK_SCRATCH_MIN_AGE_DAYS: ""        # 留空默认 1，支持 1~365
+      DISK_LOG_MIN_AGE_DAYS: ""            # 留空默认 7，支持 1~365
+      DISK_AUTO_CLEANUP_SNAPSHOTS: ""      # 留空默认 false 关闭
       PUID: "1000"
       PGID: "1000"
       TZ: "Asia/Shanghai"
@@ -443,6 +473,7 @@ t3code-docker/
 │   │   │   ├── connect/               # T3ConnectService（设备码流解析、unlink/link 开关、设备审批）
 │   │   │   ├── providers/             # ProviderToolchainService（Agent CLI、浏览器 MCP、mise 工具链）
 │   │   │   ├── snapshots/             # SnapshotService（SQLite 安全备份、归档安全校验与停服还原）
+│   │   │   ├── storage/               # DiskCleanupService（卷空间巡检、3 组/8 类安全清理、降权防逃逸与定时清理）
 │   │   │   └── routes/                # 按领域拆分的 `/_t3gw/api/*` 路由控制器
 │   │   └── test/                      # 网关各模块单元与集成测试
 │   └── console/                       # @t3-docker/console：T3 风格 Web 控制台与门禁页
@@ -460,7 +491,8 @@ t3code-docker/
 │               ├── ProvidersPage.tsx  # Agent CLI 一键管理、浏览器 MCP、mise 工具链
 │               ├── ConnectPage.tsx    # T3 Connect 开关/设备码绑定/设备审批、扫码配对与网关安全路径
 │               ├── DesktopPage.tsx    # VNC 桌面启停、分辨率、自动休眠与浏览器控制
-│               └── SnapshotsPage.tsx  # 快照创建、导出导入、配置/全量安全还原
+│               ├── SnapshotsPage.tsx  # 快照创建、导出导入、配置/全量安全还原
+│               └── StorageTab.tsx     # 「存储与清理」卷空间/目录分析、3 组/8 类勾选清理与定时自动清理策略
 ├── docker/
 │   ├── Dockerfile                     # 多阶段构建（gateway-builder -> base-dev -> headless / full）
 │   ├── entrypoint.sh                  # 极简权限初始化、销毁敏感 env、降权启动网关
@@ -502,7 +534,7 @@ t3code-docker/
   - `DELETE /_t3gw/api/v1/access/sessions/:id` — 吊销指定 T3 会话
   - `POST /_t3gw/api/v1/access/sessions/revoke-batch` — 批量吊销选中的多个 T3 客户端会话并返回最新会话列表
   - `POST /_t3gw/api/v1/access/sessions/prune-idle` — 一键清理连续闲置达到指定天数（`idleDays`）的离线会话（默认保留在线会话与 T3 Connect 设备）
-  - `PUT  /_t3gw/api/v1/settings` — 热更新网关口令、`adminPath`、`vncPath`、`trustProxy`、`clientIpHeader`、`trustedProxies`、`allowPublicWebhooks`、`allowGuestSharing`、`allowExternalMcp`、`allowNativeClientPassthrough`、`ipAccessControl`（含服务端 `SELF_LOCKOUT_PREVENTED` 自锁校验与实时检测 IP 诊断）、`linkedUpdateSnapshotMode`、`maxRetainedVersions`（调低时即时触发旧版本裁剪）、`sessionAutoPruneDays`（开启或下调时即时触发闲置会话清理并按 6 小时周期后台巡检）及默认语言
+  - `PUT  /_t3gw/api/v1/settings` — 热更新网关口令、`adminPath`、`vncPath`、`trustProxy`、`clientIpHeader`、`trustedProxies`、`allowPublicWebhooks`、`allowGuestSharing`、`allowExternalMcp`、`allowNativeClientPassthrough`、`ipAccessControl`（含服务端 `SELF_LOCKOUT_PREVENTED` 自锁校验与实时检测 IP 诊断）、`linkedUpdateSnapshotMode`、`maxRetainedVersions`（调低时即时触发旧版本裁剪）、`sessionAutoPruneDays`（开启或下调时即时触发闲置会话清理并按 6 小时周期后台巡检）、`diskCleanup`（定时磁盘自动清理开关、巡检周期、快照保留数、Scratch/日志保护天数与旧快照自动裁剪策略）及默认语言
 - **虚拟桌面管控 (`/desktop`)**
   - `GET  /_t3gw/api/v1/desktop/status` — 休眠/运行状态、分辨率、活跃连接数、剩余自动休眠倒计时
   - `POST /_t3gw/api/v1/desktop/action` — `start | stop | restart | launch-t3-desktop | launch-chromium`
@@ -516,6 +548,9 @@ t3code-docker/
   - `POST /_t3gw/api/v1/snapshots` — 创建新快照
   - `POST /_t3gw/api/v1/snapshots/:id/restore` — 执行安全停服还原（支持选择 `config-only` 或 `full`）
   - `POST /_t3gw/api/v1/snapshots/import` & `GET /_t3gw/api/v1/snapshots/:id/export` — 归档上传校验导入与下载导出
+- **存储与磁盘清理 (`/storage`)**
+  - `GET  /_t3gw/api/v1/storage/scan` — 扫描卷空间占用（`data`/`home`/`workspace`/`root`）、目录体积分布与 3 组 / 8 类可清理目标及活跃进程拦截状态（支持查询参数 `snapshotKeepCount`、`scratchMinAgeDays`、`logMinAgeDays`）
+  - `POST /_t3gw/api/v1/storage/cleanup` — 按选定分类执行同步或异步（`async: true`，推送 SSE 实时任务日志流至 `TaskDrawer`）安全磁盘清理，返回总释放字节数、删除/跳过/失败计数与各分类明细
 
 ---
 

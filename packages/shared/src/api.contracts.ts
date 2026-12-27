@@ -12,6 +12,7 @@ import {
   ClientIpHeaderModeSchema,
   CustomRoutePathSchema,
   DesktopConfigSchema,
+  DiskAutoCleanupConfigSchema,
   IpAccessControlConfigSchema,
   IpOrCidrSchema,
   ReleaseBaseUrlSchema,
@@ -103,6 +104,7 @@ export const BackgroundTaskDomainEnum = z.enum([
   "versions",
   "connect",
   "desktop",
+  "storage",
 ]);
 export type BackgroundTaskDomain = z.infer<typeof BackgroundTaskDomainEnum>;
 
@@ -639,6 +641,7 @@ export const UpdateGatewaySettingsRequestSchema = z.object({
   linkedUpdateSnapshotMode: PreSwitchSnapshotModeEnum.optional(),
   maxRetainedVersions: z.number().int().min(0).max(50).optional(),
   sessionAutoPruneDays: z.number().int().min(0).max(365).optional(),
+  diskCleanup: DiskAutoCleanupConfigSchema.partial().optional(),
   newPassword: z.string().min(6).max(128).optional(),
   revokeAllSessions: z.boolean().default(false),
 });
@@ -677,3 +680,122 @@ export const ClientSyncPushRequestSchema = z.object({
   autoSyncOnLogin: z.boolean().optional(),
 });
 export type ClientSyncPushRequest = z.infer<typeof ClientSyncPushRequestSchema>;
+
+// ---------------------------------------------------------------------------
+// Storage Inspection & Disk Cleanup Contracts
+// ---------------------------------------------------------------------------
+
+export const DiskCleanupCategoryIdEnum = z.enum([
+  "pkg_caches",
+  "updater_and_temp",
+  "codex_tmp_backups",
+  "old_managed_tools",
+  "old_snapshots",
+  "antigravity_scratch",
+  "rotated_logs",
+  "v8_browser_caches",
+]);
+export type DiskCleanupCategoryId = z.infer<typeof DiskCleanupCategoryIdEnum>;
+
+export const DISK_CLEANUP_AUTO_SAFE_CATEGORIES: readonly DiskCleanupCategoryId[] = [
+  "pkg_caches",
+  "updater_and_temp",
+  "codex_tmp_backups",
+  "old_managed_tools",
+  "antigravity_scratch",
+  "rotated_logs",
+];
+
+export const DiskCleanupGroupEnum = z.enum(["caches", "snapshots", "logs_and_temp"]);
+export type DiskCleanupGroup = z.infer<typeof DiskCleanupGroupEnum>;
+
+export const DiskCleanupRiskEnum = z.enum(["safe", "caution"]);
+export type DiskCleanupRisk = z.infer<typeof DiskCleanupRiskEnum>;
+
+export const DiskCleanupScanOptionsSchema = z.object({
+  snapshotKeepCount: z.coerce.number().int().min(0).max(50).default(2),
+  scratchMinAgeDays: z.coerce.number().int().min(1).max(365).default(1),
+  logMinAgeDays: z.coerce.number().int().min(1).max(365).default(7),
+});
+export type DiskCleanupScanOptions = z.infer<typeof DiskCleanupScanOptionsSchema>;
+
+export const DiskVolumeUsageSchema = z.object({
+  id: z.enum(["data", "home", "workspace", "root"]),
+  mountPath: z.string(),
+  totalBytes: z.number().nonnegative(),
+  usedBytes: z.number().nonnegative(),
+  freeBytes: z.number().nonnegative(),
+  usedPercent: z.number().min(0).max(100),
+  sameDeviceAs: z.string().optional(),
+});
+export type DiskVolumeUsage = z.infer<typeof DiskVolumeUsageSchema>;
+
+export const DiskDirectoryBreakdownSchema = z.object({
+  id: z.string(),
+  path: z.string(),
+  sizeBytes: z.number().nonnegative(),
+});
+export type DiskDirectoryBreakdown = z.infer<typeof DiskDirectoryBreakdownSchema>;
+
+export const DiskCleanupSampleItemSchema = z.object({
+  path: z.string(),
+  sizeBytes: z.number().nonnegative(),
+  mtimeIso: z.string().nullable().optional(),
+});
+export type DiskCleanupSampleItem = z.infer<typeof DiskCleanupSampleItemSchema>;
+
+export const DiskCleanupCategoryReportSchema = z.object({
+  id: DiskCleanupCategoryIdEnum,
+  group: DiskCleanupGroupEnum,
+  risk: DiskCleanupRiskEnum,
+  defaultSelected: z.boolean(),
+  reclaimableBytes: z.number().nonnegative(),
+  itemCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  blockedReason: z.string().nullable(),
+  protectedNote: z.string().nullable().optional(),
+  samples: z.array(DiskCleanupSampleItemSchema),
+});
+export type DiskCleanupCategoryReport = z.infer<typeof DiskCleanupCategoryReportSchema>;
+
+export const DiskCleanupReportResponseSchema = z.object({
+  scannedAt: z.string(),
+  durationMs: z.number().nonnegative(),
+  options: DiskCleanupScanOptionsSchema,
+  volumes: z.array(DiskVolumeUsageSchema),
+  breakdown: z.array(DiskDirectoryBreakdownSchema),
+  totalReclaimableBytes: z.number().nonnegative(),
+  defaultSelectedReclaimableBytes: z.number().nonnegative(),
+  categories: z.array(DiskCleanupCategoryReportSchema),
+  autoCleanup: DiskAutoCleanupConfigSchema,
+});
+export type DiskCleanupReportResponse = z.infer<typeof DiskCleanupReportResponseSchema>;
+
+export const DiskCleanupRunRequestSchema = z.object({
+  categories: z.array(DiskCleanupCategoryIdEnum).min(1).max(16),
+  snapshotKeepCount: z.number().int().min(0).max(50).default(2),
+  scratchMinAgeDays: z.number().int().min(1).max(365).default(1),
+  logMinAgeDays: z.number().int().min(1).max(365).default(7),
+  async: z.boolean().optional(),
+});
+export type DiskCleanupRunRequest = z.infer<typeof DiskCleanupRunRequestSchema>;
+
+export const DiskCleanupCategoryResultSchema = z.object({
+  id: DiskCleanupCategoryIdEnum,
+  deletedCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  freedBytes: z.number().nonnegative(),
+  errors: z.array(z.string()),
+});
+export type DiskCleanupCategoryResult = z.infer<typeof DiskCleanupCategoryResultSchema>;
+
+export const DiskCleanupRunResultSchema = z.object({
+  startedAt: z.string(),
+  finishedAt: z.string(),
+  totalFreedBytes: z.number().nonnegative(),
+  totalDeletedCount: z.number().int().nonnegative(),
+  totalFailedCount: z.number().int().nonnegative(),
+  categories: z.array(DiskCleanupCategoryResultSchema),
+});
+export type DiskCleanupRunResult = z.infer<typeof DiskCleanupRunResultSchema>;

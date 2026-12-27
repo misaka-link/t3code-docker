@@ -10,6 +10,7 @@ import { GatewayAuthService } from "./security/auth-service.js";
 import { consumeAndScrubProcessSecrets } from "./security/env-sanitizer.js";
 import { extractRuntimeSecrets } from "./security/log-sanitizer.js";
 import { SnapshotService } from "./snapshots/snapshot-service.js";
+import { DiskCleanupService } from "./storage/disk-cleanup-service.js";
 import { T3ProcessSupervisor } from "./supervisor/t3-supervisor.js";
 import { ClientSyncService } from "./sync/client-sync-service.js";
 import { OperationTaskManager } from "./tasks/operation-task-manager.js";
@@ -76,6 +77,15 @@ async function bootstrap(): Promise<void> {
     supervisor,
     desktopSupervisor,
   );
+  const diskCleanupService = new DiskCleanupService({
+    gatewayEnv,
+    configStore,
+    supervisor,
+    snapshotService,
+    versionHub,
+    desktopSupervisor,
+    taskManager,
+  });
   await providerService.init();
   await desktopSupervisor.syncLocaleFromGateway(configStore.get().locale).catch(() => undefined);
 
@@ -91,6 +101,7 @@ async function bootstrap(): Promise<void> {
     connectService,
     providerService,
     snapshotService,
+    diskCleanupService,
     clientSyncService,
     taskManager,
   });
@@ -123,6 +134,17 @@ async function bootstrap(): Promise<void> {
       !snapshotService.isBusy(),
     log: (line) => supervisor.logs.push("system", line),
   });
+  diskCleanupService.startAutoCleanupLoop({
+    shouldRun: () =>
+      supervisor.getState() === "healthy" &&
+      supervisor.getUptimeSeconds() >= 90 &&
+      !supervisor.isRemoteUpdateInFlight() &&
+      !versionHub.isBusy() &&
+      !snapshotService.isBusy() &&
+      !taskManager.getActiveTask("packages") &&
+      !taskManager.getActiveTask("snapshot"),
+    log: (line) => supervisor.logs.push("system", line),
+  });
   providerService.startBackgroundPreinstallIfNeeded();
 
   // 6. Graceful shutdown on SIGTERM / SIGINT
@@ -133,6 +155,7 @@ async function bootstrap(): Promise<void> {
     process.stdout.write(`[t3-gateway] Received ${signal}; shutting down gracefully...\n`);
     versionHub.stopBackgroundPrestageLoop();
     authBridge.stopSessionAutoPruneLoop();
+    diskCleanupService.stopAutoCleanupLoop();
     taskManager.cancelAllOnShutdown();
     await Promise.allSettled([
       app.close(),

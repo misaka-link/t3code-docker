@@ -7,7 +7,7 @@
 专为官方 [T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code) 打造的开箱即用容器化套件<br>
 1:1 同源 Web Admin 安全网关 · 官方原版零补丁热更新 · T3 Connect 管控 · 按需休眠 VNC 桌面，一条命令启动。
 
-[![Suite](https://img.shields.io/badge/Suite-v0.2.11-111827?style=flat-square)](package.json)
+[![Suite](https://img.shields.io/badge/Suite-v0.2.12-111827?style=flat-square)](package.json)
 [![CI & Multi-Arch Build](https://img.shields.io/github/actions/workflow/status/misaka-link/t3code-docker/docker-build.yml?branch=main&style=flat-square&label=CI%20%26%20Build)](https://github.com/misaka-link/t3code-docker/actions/workflows/docker-build.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-22_LTS-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Debian](https://img.shields.io/badge/Debian-13_Trixie-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -29,18 +29,19 @@
 | **1:1 同源 Web Admin** | 复刻 T3 Code 官方视觉规范；单端口（默认 `:3080`）统一承载 WebUI（`/`）、管理控制台（`/admin`）与虚拟桌面（`/vnc`），支持 **2 GiB 大附件直连/Tailscale 上传透传**（自动净化 Docker 网桥 `X-Forwarded-For` 与 `95s` Keep-Alive）、免重启热修改路径、中英双语（默认 `zh-CN`）及深浅色主题 |
 | **安全门禁与零重复签发** | 首次访问自动进入初始化设密向导（`scrypt` 哈希 + IP 防爆破限流）；`T3AuthBridge` 基于原生 `t3_session_*` 检测与 Singleflight 互斥锁，实现输一次网关口令直进 WebUI 且绝不堆积重复会话；控制台支持 **活跃会话闲置时长与设备信息追踪**、**多选批量吊销**、**一键清理闲置会话** 及可配置 **长期闲置会话自动清理**（`SESSION_AUTO_PRUNE_DAYS`，默认关闭，每 6 小时巡检且始终保留在线会话、T3 Connect 设备与 VNC Desktop） |
 | **原生客户端直连与 IP 门禁** | 可选开启 **T3 原生客户端与联动环境直通**（`ALLOW_NATIVE_CLIENT_PASSTHROUGH`，默认关闭），支持 T3 Desktop（`Add route`）、T3 Mobile、`app.t3.codes` 与联动环境（`Peer Links`）经局域网、Tailscale 或受信任 HTTPS 反代直连 HTTP API 与 WebSocket（`/ws`、`/ws/voice`、`/api/preview/tunnel`、`/api/preview-stream/ws`），并内置跨源 Cookie 剥离（CSWSH 防御），同时始终将管理后台（`adminPath`）、`vncPath` 与 `/_t3gw/*` 锁死在网关口令之后；配套 **统一真实客户端 IP 解析**（`TRUST_PROXY` / `CLIENT_IP_HEADER` / `TRUSTED_PROXIES` 右向左逐跳剥离、可信代理防伪造与控制台实时 IP 诊断）与 **网关级 IP 黑白名单**（`IP_ACCESS_ENABLED` / `IP_WHITELIST_SCOPE` / `IP_ALLOWLIST` / `IP_DENYLIST`，全覆盖 HTTP & WebSocket、IPv4/IPv6/CIDR、黑名单优先、服务端防自锁 `SELF_LOCKOUT_PREVENTED`、回环保护与 `IP_ACCESS_ENABLED=false` 应急恢复） |
-| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`，声明 `waitsForMigrations: true` 适配大库迁移预检 `#59972` 并支持 `migrating` 长迁移心跳保障 >30 分钟 SQLite 升级），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像响应上游 `stageLatest()` 后台零停机预解包 `.deb` 并同步重启 VNC 桌面；停服前先行完成零停机在线 SQLite 试运行预备份 `#60023` / `#63498` / `#63687`，附带 `node:sqlite` 独占锁 / WAL 折叠、`committed` 原子清理 `#54316` 与保留 `.retained` 现场备份的原子回滚还原），内置实时 SSE 任务日志抽屉（`TaskDrawer`）、切换前确认弹窗（默认不备份，可选不备份 / 仅配置 / 全量快照）、持久化联动自更新快照策略（`LINKED_UPDATE_SNAPSHOT_MODE`，默认 `none`），以及可配置的 **本地历史版本保留上限**（`MAX_RETAINED_VERSIONS`，默认保留最新 `3` 个版本、`0` 表示不限制，自动清理最旧非激活槽位）与 **一键清理其他版本** |
+| **原版热更新与跨端联动升级** | 完整实现上游 **Service Launcher Protocol 4**（`selfUpdate: "boot-service"`，声明 `waitsForMigrations: true` 适配大库迁移与安全回滚预检 `#59972` / `#60715`（兼容至 `v0.1.19-nightly`）并支持 `migrating` 长迁移心跳保障 >30 分钟 SQLite 升级），支持从桌面/手机客户端一键 **Update everything** 联动升级容器（`full` 镜像响应上游 `stageLatest()` 后台零停机预解包 `.deb` 并同步重启 VNC 桌面；停服前先行完成零停机在线 SQLite 试运行预备份 `#60023` / `#63498` / `#63687`，附带 `node:sqlite` 独占锁 / WAL 折叠、`committed` 原子清理 `#54316` 与保留 `.retained` 现场备份的原子回滚还原），内置实时 SSE 任务日志抽屉（`TaskDrawer`）、切换前确认弹窗（默认不备份，可选不备份 / 仅配置 / 全量快照）、持久化联动自更新快照策略（`LINKED_UPDATE_SNAPSHOT_MODE`，默认 `none`），以及可配置的 **本地历史版本保留上限**（`MAX_RETAINED_VERSIONS`，默认保留最新 `3` 个版本、`0` 表示不限制，自动清理最旧非激活槽位）与 **一键清理其他版本** |
 | **T3 Connect 可视化管控** | 同时支持 **免本机登录按邮箱发起接入请求 (`t3 connect --for <email>`)** 与无头设备码（Device-Code）绑定，内置 **外部 Agent 远程 OAuth 2.1 MCP (`t3 mcp url`)** 接入卡片与门禁开关（一键复制 Claude Code / Codex 接入命令，审批页 `/connect-agent` 仍受网关口令保护），支持保留授权免重登随时开/关云隧道、连通性（QUIC/HTTP2）诊断、手机端实时进度推送与接入设备审批 |
 | **按需休眠 VNC 桌面** | `:latest` 镜像内置默认 **0 MB 内存休眠**的虚拟桌面，唤醒后支持 T3 官方桌面版客户端模式挂载运行中的 `t3 serve`（双端实时同步、关桌面不断任务）与有头 Chromium（闭环 `localhost` OAuth 登录） |
 | **三选一浏览器引擎** | 默认使用 T3 原生内置无头 `preview_*` 流式浏览器零额外开销；可按需切换至 `@t3-docker/desktop-browser-mcp`（有头桌面懒唤醒）或独立无头 `@playwright/mcp` |
-| **满血底座与双模式权限** | 双镜像共享完整编译链（`build-essential`、`git`/`gh`、`Node 22`、`Python3 + uv`、`mise`、`1Password CLI (op)`、**ACP Registry (`npx`/`uvx`/二进制) 与 Muse Code / Kiro 等多 Provider 探测**、`libvulkan1` 本地语音合成支持、全彩 `Noto Color Emoji` 与中日韩及 `sv` 等 13 语系 Locale）；默认双 UID 安全隔离，亦支持 [Root 权限编排启动](#root-权限启动容器编排) |
+| **满血底座与双模式权限** | 双镜像共享完整编译链（`build-essential`、`git`/`gh`、`Node 22`、`Python3 + uv`、`mise`、`1Password CLI (op)`、**控制台「Agents 与工具链」一等公民一键安装/升级/探测 GitHub Copilot CLI (`copilot` / `@github/copilot`，对齐上游 T3 Code `v0.1.18+` 原生 `CopilotDriver`) 及 ACP Registry (`npx`/`uvx`/二进制) / Muse Code / Kiro 等多 Provider 探测**、`libvulkan1` 本地语音合成支持、全彩 `Noto Color Emoji` 与中日韩及 `sv` 等 13 语系 Locale）；默认双 UID 安全隔离，亦支持 [Root 权限编排启动](#root-权限启动容器编排) |
 | **安全快照与配置同步** | 支持并发安全的 SQLite 在线一致性快照与自定义 **Workflows (`$T3CODE_HOME/workflows`)** 备份还原（深度瘦身自动排除 `server-browser/profiles`、`providers/**` 缓存/内置资产/临时日志与 `.system_generated` 聊天转储、语音/ONNX 模型、worktree 与瞬态进程台账；`config` 轻量模式更内置 **2 MiB 单文件兜底上限**与非破坏性还原）、Zip-Slip 归档校验、停服原子还原，以及 Desktop 与 Web 环境 UI 偏好同步（含 `t3code:voice-cleanup-grant:v1`、`t3code:voice-raw-audio:v1`、`t3code:last-invoked-script-by-project` 等语音与项目脚本记忆键） |
+| **存储空间与磁盘清理** | 控制台新增 **「存储与清理」** 页签，实时扫描 `/data`、`/home/coder`、`/workspace` 与根挂载卷空间及主要目录占用分布；内置 **3 大清理分组 / 8 类目标**——**安全包与工具缓存**（`pkg_caches`、`updater_and_temp`、`codex_tmp_backups`、`old_managed_tools`）、**历史快照保留裁剪**（`old_snapshots`，按 `DISK_SNAPSHOT_KEEP_COUNT` 默认保留最新 `2` 份）、**历史 Antigravity Scratch 与轮转日志**（`antigravity_scratch` 默认保护近 `1` 天、`rotated_logs` 默认保护近 `7` 天）及**可选 V8 / 浏览器缓存**（`v8_browser_caches`，谨慎项默认不勾选）；支持 **SSE 实时任务日志抽屉（`TaskDrawer`）**、**活跃进程占用拦截**、**符号链接防越界校验**与**降权安全删除（Privilege-Drop）**，并可通过 `DISK_AUTO_CLEANUP_*` 开启周期性安全自动清理 |
 
 ---
 
 ## 镜像选型
 
-两款镜像由 GitHub Actions 原生 `linux/amd64` + `linux/arm64` 双架构自动构建（CI 动态解析上游最新稳定版 `T3_VERSION` 精准击穿末级种子层缓存自动刷新内置 T3 Code，同时 100% 复用 `base-dev` 底座缓存），共享 **100% 一致的满血研发与编译底座**，唯一差异仅为是否搭载按需虚拟桌面与有头 GUI 组件：
+两款镜像由 GitHub Actions 原生 `linux/amd64` + `linux/arm64` 双架构自动构建（GHCR 镜像默认预置上游稳定版 T3 Code **`v0.1.18`** 并兼容至 **`v0.1.19-nightly`**；CI 动态解析上游最新稳定版 `T3_VERSION` 精准击穿末级种子层缓存自动刷新内置 T3 Code，同时 100% 复用 `base-dev` 底座缓存），共享 **100% 一致的满血研发与编译底座**，唯一差异仅为是否搭载按需虚拟桌面与有头 GUI 组件：
 
 | | **完整桌面版** | **无桌面版** |
 |---|:---:|:---:|
@@ -65,8 +66,8 @@
 
 | 变体 | 浮动标签 | 版本锁定标签 | 别名 | 架构 |
 |---|---|---|---|---|
-| 完整桌面版 | `:latest` | `:0.2.11` · `:v0.2.11` | — | `linux/amd64` · `linux/arm64` |
-| 无桌面版 | `:headless` | `:0.2.11-headless` · `:v0.2.11-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
+| 完整桌面版 | `:latest` | `:0.2.12` · `:v0.2.12` | — | `linux/amd64` · `linux/arm64` |
+| 无桌面版 | `:headless` | `:0.2.12-headless` · `:v0.2.12-headless` | `:slim` | `linux/amd64` · `linux/arm64` |
 
 ```bash
 # 完整桌面版（默认）
@@ -159,6 +160,12 @@ services:
       LINKED_UPDATE_SNAPSHOT_MODE: ""     # 联动自更新前快照策略: none（默认）| config | full
       MAX_RETAINED_VERSIONS: ""           # 本地历史版本保留上限（留空默认 3，0 不限制）
       SESSION_AUTO_PRUNE_DAYS: ""         # 闲置 T3 客户端会话自动清理天数（留空默认 0 关闭，支持 1~365）
+      DISK_AUTO_CLEANUP_ENABLED: ""       # 定时磁盘自动清理（留空默认 false 关闭，仅清理 6 个安全类别）
+      DISK_AUTO_CLEANUP_INTERVAL_HOURS: "" # 定时磁盘清理间隔小时数（留空默认 24，支持 6~720）
+      DISK_SNAPSHOT_KEEP_COUNT: ""        # 快照清理保留最新份数（留空默认 2，支持 1~50）
+      DISK_SCRATCH_MIN_AGE_DAYS: ""       # 保护近 N 天 Antigravity brain/*/scratch（留空默认 1，支持 1~365）
+      DISK_LOG_MIN_AGE_DAYS: ""           # 保护近 N 天 Provider & ACP 日志（留空默认 7，支持 1~365）
+      DISK_AUTO_CLEANUP_SNAPSHOTS: ""     # 定时自动清理是否同时裁剪旧快照（留空默认 false 关闭）
       PUID: "1000"                        # 工作用户 coder 的 UID（设为 0 可切换 Root 身份）
       PGID: "1000"                        # 工作用户 coder 的 GID（设为 0 可切换 Root 身份）
       TZ: "Asia/Shanghai"
@@ -287,7 +294,7 @@ docker run -d \
 | 入口 | 地址 | 说明 |
 |---|---|---|
 | T3 Code Web 工作区 | `http://<主机IP>:3080/` | 官方 T3 Code Web 交互界面 |
-| Web Admin 控制台 | `http://<主机IP>:3080/admin` | 核心状态、版本更新、T3 Connect、Providers、快照与安全设置 |
+| Web Admin 控制台 | `http://<主机IP>:3080/admin` | 核心状态、版本更新、T3 Connect、Providers、快照、存储与清理及安全设置 |
 | 首次初始化设密 | `http://<主机IP>:3080/` 或 `/admin` | 未设置 `AUTH_TOKEN` 时自动进入初始化向导 |
 | 按需 VNC 虚拟桌面 | `http://<主机IP>:3080/vnc` | 仅 `:latest` 完整版可用，`:headless` 下返回 `404` |
 
@@ -300,7 +307,7 @@ docker run -d \
 | `PROXY_PORT` / `PROXY_HOST` | `3080` / `0.0.0.0` | 单一统一对外监听端口与绑定地址（WebUI、Admin 与 VNC 共用） |
 | `AUTH_TOKEN` | *(空)* | 初始访问口令；留空则首次访问进入设密向导，读取后立即从网关内存 env 销毁 |
 | `SESSION_SECRET` | *(留空自动生成)* | 网关管理员 Cookie 签名密钥，持久化保存于 `/data/gateway` |
-| `ADMIN_PATH` | `/admin` | 管理控制台路径（支持后台免重启热修改） |
+| `ADMIN_PATH` | `/admin` | 管理控制台路径（支持后台免重启热修改，内置 `RESERVED_ROUTE_PREFIXES` 冲突保护，含上游 `T3 Code Wrapped` 路由 `/wrapped` 等） |
 | `VNC_PATH` | `/vnc` | 虚拟桌面路径（支持后台免重启热修改，仅 `:latest` 生效） |
 | `ENVIRONMENT_LABEL` | `T3 Code Docker` | T3 环境实例显示名称（亦兼容 `T3CODE_ENVIRONMENT_LABEL`） |
 | `DEFAULT_LOCALE` | `zh-CN` | 首次启动默认界面语言（`zh-CN` / `en-US`） |
@@ -309,6 +316,12 @@ docker run -d \
 | `LINKED_UPDATE_SNAPSHOT_MODE` | `none` | 联动自更新前是否额外保存 `/data/snapshots` 归档：`none`（默认不备份）/ `config`（轻量配置）/ `full`（全量含会话库），亦可在后台热修改 |
 | `MAX_RETAINED_VERSIONS` | `3` | 本地已安装版本槽位最多保留数量（默认保留最新 `3` 个版本，`0` 表示不限制，自动淘汰最旧非激活版本且始终保留当前激活版本；留空由管理后台热修改） |
 | `SESSION_AUTO_PRUNE_DAYS` | `0` *(关闭)* | 长期闲置 T3 客户端会话自动清理阈值天数（支持 `1~365`，`0` 为关闭；每 6 小时巡检并在开启或下调阈值时立即清理，始终保留在线会话、T3 Connect 设备与 VNC Desktop；留空由管理后台热修改） |
+| `DISK_AUTO_CLEANUP_ENABLED` | `false` *(关闭)* | 开启后台周期性安全磁盘自动清理（仅清理 6 类安全目标：包/工具缓存、更新临时文件、Codex 备份、旧受管工具、过期 Antigravity scratch 与轮转日志，不触碰 V8/浏览器缓存；留空由管理后台「存储与清理」热修改） |
+| `DISK_AUTO_CLEANUP_INTERVAL_HOURS` | `24` | 自动磁盘清理巡检间隔小时数（支持 `6~720`，留空由管理后台热修改） |
+| `DISK_SNAPSHOT_KEEP_COUNT` | `2` | 清理旧快照时保留的最新归档数量（自动清理支持 `1~50`，手动清理支持 `0~50`，留空由管理后台热修改） |
+| `DISK_SCRATCH_MIN_AGE_DAYS` | `1` | 保护最近 N 天内修改过的 Antigravity `brain/*/scratch` 临时目录（支持 `1~365`，留空由管理后台热修改） |
+| `DISK_LOG_MIN_AGE_DAYS` | `7` | 保护最近 N 天内修改过的 Provider 与 ACP 轮转日志（支持 `1~365`，留空由管理后台热修改） |
+| `DISK_AUTO_CLEANUP_SNAPSHOTS` | `false` *(关闭)* | 定时自动清理时是否同步按 `DISK_SNAPSHOT_KEEP_COUNT` 裁剪超出上限的历史快照（留空由管理后台热修改） |
 | `VERSIONS_MIN_FREE_MB` | `1536` | 安装新版本前最低剩余磁盘空间阈值（MB） |
 | `PUID` / `PGID` | `1000` / `1000` | 工作平面 `coder` 用户 UID/GID；设为 `0` / `0` 即以 Root 身份运行工作平面 |
 | `TZ` | `Asia/Shanghai` | 容器与日志时区 |

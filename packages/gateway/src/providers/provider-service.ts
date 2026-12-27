@@ -66,6 +66,7 @@ export class ProviderToolchainService {
   private readonly desktopWakeTokenPath: string;
   private desktopWakeToken = "";
   private readonly taskManager: OperationTaskManager;
+  private externalBusyCheck: (() => boolean) | null = null;
 
   public constructor(
     private readonly gatewayEnv: GatewayEnv,
@@ -85,6 +86,10 @@ export class ProviderToolchainService {
 
   public getTaskManager(): OperationTaskManager {
     return this.taskManager;
+  }
+
+  public setExternalBusyCheck(check: (() => boolean) | null): void {
+    this.externalBusyCheck = check;
   }
 
   public async init(): Promise<void> {
@@ -273,6 +278,15 @@ export class ProviderToolchainService {
       },
       initialPhase: input.action === "uninstall" ? "removing" : "installing",
       cancellable: false,
+      guard: () => {
+        if (this.externalBusyCheck?.()) {
+          throw createHttpError(
+            "A disk cleanup task is currently running. Please wait until it completes.",
+            409,
+            { code: "STORAGE_CLEANUP_IN_PROGRESS" },
+          );
+        }
+      },
       run: async (ctx) => {
         const isolatedCwd = await this.resolveIsolatedWorkerCwd();
         const secrets = () => extractRuntimeSecrets(this.configStore.get());

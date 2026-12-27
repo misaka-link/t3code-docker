@@ -9,10 +9,32 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import type { DiskCleanupCategoryId } from "@t3-docker/shared";
 import { useUiPreferences } from "../i18n/context";
+import type { TranslationDict } from "../i18n/zh-CN";
 import { useGlobalTasks } from "../lib/global-tasks";
 import { Badge, Button } from "./ui";
 import { LogStreamView } from "./LogStreamView";
+
+function formatTaskPhaseLabel(
+  phase: string | null | undefined,
+  t: TranslationDict,
+): string {
+  if (!phase) return "";
+  if (phase.startsWith("cleaning:")) {
+    const catId = phase.slice("cleaning:".length);
+    const categories = t.storage.categories as Partial<
+      Record<DiskCleanupCategoryId, { readonly title: string }>
+    >;
+    const catTitle =
+      catId && Object.prototype.hasOwnProperty.call(categories, catId)
+        ? categories[catId as DiskCleanupCategoryId]?.title
+        : undefined;
+    return `${t.tasks.phases.cleaning} · ${catTitle ?? catId}`;
+  }
+  const phases = t.tasks.phases as Record<string, string>;
+  return Object.prototype.hasOwnProperty.call(phases, phase) ? phases[phase]! : phase;
+}
 
 function formatElapsed(startedAtIso: string, finishedAtIso: string | null, nowMs: number): string {
   const start = Date.parse(startedAtIso);
@@ -56,11 +78,7 @@ export function TaskDrawer(props: {
     return null;
   }
 
-  const phaseLabel = (() => {
-    if (!activeTask?.phase) return "";
-    const phases = t.tasks.phases as Record<string, string>;
-    return phases[activeTask.phase] ?? activeTask.phase;
-  })();
+  const phaseLabel = formatTaskPhaseLabel(activeTask?.phase, t);
 
   const statusTone =
     activeTask?.status === "succeeded"
@@ -103,7 +121,7 @@ export function TaskDrawer(props: {
         </div>
       )}
 
-      {/* Active Background Task Drawer (Packages / Doctor / Snapshots) */}
+      {/* Active Background Task Drawer (Packages / Doctor / Snapshots / Storage) */}
       {activeTask && (
         <div>
           <div
@@ -129,6 +147,11 @@ export function TaskDrawer(props: {
               <Terminal className="h-3.5 w-3.5 text-[var(--muted-foreground)] hidden sm:block shrink-0" />
               <span className="font-medium truncate">{activeTask.title}</span>
               <Badge tone={statusTone}>{statusText}</Badge>
+              {activeTask.status === "running" && activeTask.percent != null && (
+                <Badge tone="info">
+                  <span className="font-mono">{Math.round(activeTask.percent)}%</span>
+                </Badge>
+              )}
               {phaseLabel && activeTask.status === "running" && (
                 <span className="text-[11px] text-[var(--muted-foreground)] hidden md:inline truncate">
                   {phaseLabel}

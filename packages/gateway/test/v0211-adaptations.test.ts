@@ -262,7 +262,7 @@ describe("v0.2.11 Adaptations: Unified Real Client IP, Gateway IP Allowlist/Deny
   }
 
   it("1. Resolves real client IP anti-spoof safely across all proxy modes and fixes trustProxy=false CF-Connecting-IP spoof", () => {
-    expect(SUITE_VERSION).toBe("0.2.11");
+    expect(SUITE_VERSION).toBe("0.2.12");
 
     // trustProxy=false strictly uses raw socket IP and ignores all forwarded headers
     expect(

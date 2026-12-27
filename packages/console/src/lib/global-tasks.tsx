@@ -89,6 +89,7 @@ export function GlobalTasksProvider(props: {
     versions: 0,
     connect: 0,
     desktop: 0,
+    storage: 0,
   });
 
   // Toast state
@@ -613,7 +614,7 @@ export function GlobalTasksProvider(props: {
               <h3 id="t3gw-confirm-title" className="text-sm font-semibold tracking-tight">
                 {confirmState.opts.title}
               </h3>
-              <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              <p className="text-xs text-[var(--muted-foreground)] leading-relaxed whitespace-pre-line">
                 {confirmState.opts.description}
               </p>
             </div>

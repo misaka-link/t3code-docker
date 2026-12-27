@@ -331,6 +331,7 @@ export class SnapshotService {
   private readonly snapshotsDir: string;
   private mutex: Promise<void> = Promise.resolve();
   private busy = false;
+  private activeExports = 0;
   private externalBusyCheck?: () => boolean;
 
   public constructor(
@@ -347,7 +348,7 @@ export class SnapshotService {
   }
 
   public isBusy(): boolean {
-    return this.busy;
+    return this.busy || this.activeExports > 0;
   }
 
   public async listSnapshots(): Promise<SnapshotItem[]> {
@@ -734,6 +735,53 @@ export class SnapshotService {
       await fs.rm(archivePath, { force: true }).catch(() => undefined);
       return existed;
     });
+  }
+
+  public async openExportStream(id: string): Promise<{
+    readonly stream: fsSync.ReadStream;
+    readonly filename: string;
+    readonly sizeBytes: number;
+  } | null> {
+    if (!SAFE_SNAPSHOT_ID_RE.test(id)) {
+      return null;
+    }
+    const filename = `${id}.tar.gz`;
+    const archivePath = path.join(this.snapshotsDir, filename);
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(archivePath, "r");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        return null;
+      }
+      throw err;
+    }
+
+    try {
+      const st = await handle.stat();
+      if (!st.isFile()) {
+        await handle.close().catch(() => undefined);
+        return null;
+      }
+      const stream = handle.createReadStream({ autoClose: true });
+      this.activeExports += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.activeExports = Math.max(0, this.activeExports - 1);
+      };
+      stream.once("close", release);
+      stream.once("error", release);
+      return {
+        stream,
+        filename,
+        sizeBytes: st.size,
+      };
+    } catch (err) {
+      await handle.close().catch(() => undefined);
+      throw err;
+    }
   }
 
   public async resolveExportPath(id: string): Promise<string | null> {

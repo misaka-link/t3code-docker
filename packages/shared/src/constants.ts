@@ -1,4 +1,4 @@
-export const SUITE_VERSION = "0.2.11";
+export const SUITE_VERSION = "0.2.12";
 
 export const GATEWAY_INTERNAL_PREFIX = "/_t3gw" as const;
 export const GATEWAY_API_PREFIX = "/_t3gw/api/v1" as const;
@@ -25,6 +25,7 @@ export const RESERVED_ROUTE_PREFIXES = [
   "/connect-agent",
   "/approve-agent",
   "/welcome",
+  "/wrapped",
   "/threads",
   "/projects",
   "/workflows",
@@ -169,8 +170,16 @@ export const AGENT_PROVIDER_CATALOG: readonly AgentProviderCatalogItem[] = [
     defaultPreinstall: false,
   },
   {
+    id: "copilot",
+    name: "GitHub Copilot",
+    binary: "copilot",
+    npmPackage: "@github/copilot",
+    installHint: "Settings → Providers → GitHub Copilot (or `copilot login`)",
+    defaultPreinstall: false,
+  },
+  {
     id: "acpRegistry",
-    name: "ACP Registry (Kimi / Copilot / Devin / …)",
+    name: "ACP Registry (Kimi / Devin / …)",
     binary: "acp-registry",
     managedByT3: true,
     installHint: "Built into T3 Code >= 0.1.16 (Settings → Providers → ACP Registry)",

@@ -1026,6 +1026,10 @@ export class VersionHubService implements RemoteSelfUpdateCoordinator {
     return this.switching;
   }
 
+  public isBackgroundPrestaging(): boolean {
+    return this.backgroundPrestaging;
+  }
+
   public isBusy(): boolean {
     return (
       this.switching ||

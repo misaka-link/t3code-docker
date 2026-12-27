@@ -1,13 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
   AGENT_PROVIDER_CATALOG,
+  BackgroundTaskDomainEnum,
   CHROMIUM_SUPPORTED_LOCALES,
   ClientIpHeaderModeSchema,
   ClientIpSourceSchema,
   ClientNetworkDiagnosticsSchema,
   CustomRoutePathSchema,
   DEFAULT_TRUSTED_PROXY_CIDRS,
+  DISK_CLEANUP_AUTO_SAFE_CATEGORIES,
   DesktopConfigSchema,
+  DiskAutoCleanupConfigSchema,
+  DiskCleanupCategoryIdEnum,
+  DiskCleanupGroupEnum,
+  DiskCleanupReportResponseSchema,
+  DiskCleanupRiskEnum,
+  DiskCleanupRunRequestSchema,
+  DiskCleanupRunResultSchema,
+  DiskCleanupScanOptionsSchema,
   GatewayEnvSchema,
   GatewayPersistedConfigSchema,
   IpAccessControlConfigSchema,
@@ -158,7 +168,24 @@ describe("@t3-docker/shared route and config schemas", () => {
     expect(agy?.alternateBinaries).toContain("agy");
 
     const agentIds = AGENT_PROVIDER_CATALOG.map((item) => item.id);
-    expect(agentIds).toEqual(expect.arrayContaining(["kiro", "muse", "fx"]));
+    expect(agentIds).toEqual(expect.arrayContaining(["kiro", "muse", "fx", "copilot"]));
+
+    const copilot = AGENT_PROVIDER_CATALOG.find((item) => item.id === "copilot");
+    expect(copilot?.binary).toBe("copilot");
+    expect(copilot?.npmPackage).toBe("@github/copilot");
+    expect(copilot?.defaultPreinstall).toBe(false);
+
+    expect(isReservedRoutePath("/wrapped")).toBe(true);
+    expect(isReservedRoutePath("/wrapped/2026")).toBe(true);
+    expect(CustomRoutePathSchema.safeParse("/wrapped").success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ ADMIN_PATH: "/wrapped" }).success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ VNC_PATH: "/wrapped/2026" }).success).toBe(false);
+    expect(UpdateGatewaySettingsRequestSchema.safeParse({ adminPath: "/wrapped" }).success).toBe(
+      false,
+    );
+    expect(
+      UpdateGatewaySettingsRequestSchema.safeParse({ vncPath: "/wrapped/2026" }).success,
+    ).toBe(false);
 
     const op = MISE_TOOL_CATALOG.find((item) => item.id === "1password");
     expect(op?.category).toBe("secret");
@@ -166,8 +193,8 @@ describe("@t3-docker/shared route and config schemas", () => {
     expect(op?.miseSpec).toBe("1password-cli@latest");
   });
 
-  it("exposes v0.2.11 suite version and preset CIDR constants", () => {
-    expect(SUITE_VERSION).toBe("0.2.11");
+  it("exposes v0.2.12 suite version and preset CIDR constants", () => {
+    expect(SUITE_VERSION).toBe("0.2.12");
     expect(DEFAULT_TRUSTED_PROXY_CIDRS).toEqual([
       "127.0.0.0/8",
       "::1/128",
@@ -683,5 +710,295 @@ describe("@t3-docker/shared v0.2.11 network & IP access schemas", () => {
       "stale-never-connected",
       "stale-vnc",
     ]);
+  });
+});
+
+describe("@t3-docker/shared storage & disk cleanup schemas", () => {
+  it("provides safe diskCleanup defaults and validates field bounds in persisted & update schemas", () => {
+    const defaults = GatewayPersistedConfigSchema.parse({}).diskCleanup;
+    expect(defaults).toEqual({
+      enabled: false,
+      intervalHours: 24,
+      snapshotKeepCount: 2,
+      scratchMinAgeDays: 1,
+      logMinAgeDays: 7,
+      includeOldSnapshots: false,
+    });
+
+    // Boundary acceptance
+    expect(
+      DiskAutoCleanupConfigSchema.parse({
+        enabled: true,
+        intervalHours: 6,
+        snapshotKeepCount: 1,
+        scratchMinAgeDays: 1,
+        logMinAgeDays: 1,
+        includeOldSnapshots: true,
+      }),
+    ).toEqual({
+      enabled: true,
+      intervalHours: 6,
+      snapshotKeepCount: 1,
+      scratchMinAgeDays: 1,
+      logMinAgeDays: 1,
+      includeOldSnapshots: true,
+    });
+
+    expect(
+      DiskAutoCleanupConfigSchema.parse({
+        intervalHours: 720,
+        snapshotKeepCount: 50,
+        scratchMinAgeDays: 365,
+        logMinAgeDays: 365,
+      }),
+    ).toEqual({
+      enabled: false,
+      intervalHours: 720,
+      snapshotKeepCount: 50,
+      scratchMinAgeDays: 365,
+      logMinAgeDays: 365,
+      includeOldSnapshots: false,
+    });
+
+    // Out-of-bounds & non-integer rejections
+    expect(DiskAutoCleanupConfigSchema.safeParse({ intervalHours: 5 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ intervalHours: 721 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ intervalHours: 12.5 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ snapshotKeepCount: 0 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ snapshotKeepCount: 51 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ scratchMinAgeDays: 0 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ scratchMinAgeDays: 366 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ logMinAgeDays: 0 }).success).toBe(false);
+    expect(DiskAutoCleanupConfigSchema.safeParse({ logMinAgeDays: 366 }).success).toBe(false);
+
+    // Partial update preserves omitted fields as undefined
+    const patch = UpdateGatewaySettingsRequestSchema.parse({
+      diskCleanup: {
+        enabled: true,
+        intervalHours: 48,
+        includeOldSnapshots: true,
+      },
+    });
+    expect(patch.diskCleanup).toEqual({
+      enabled: true,
+      intervalHours: 48,
+      includeOldSnapshots: true,
+    });
+    expect(patch.diskCleanup?.snapshotKeepCount).toBeUndefined();
+    expect(patch.diskCleanup?.scratchMinAgeDays).toBeUndefined();
+    expect(patch.diskCleanup?.logMinAgeDays).toBeUndefined();
+  });
+
+  it("parses and validates DISK_* environment variables in GatewayEnvSchema", () => {
+    const emptyEnv = GatewayEnvSchema.parse({
+      DISK_AUTO_CLEANUP_ENABLED: "",
+      DISK_AUTO_CLEANUP_INTERVAL_HOURS: "",
+      DISK_SNAPSHOT_KEEP_COUNT: "",
+      DISK_SCRATCH_MIN_AGE_DAYS: "",
+      DISK_LOG_MIN_AGE_DAYS: "",
+      DISK_AUTO_CLEANUP_SNAPSHOTS: "",
+    });
+    expect(emptyEnv.DISK_AUTO_CLEANUP_ENABLED).toBeUndefined();
+    expect(emptyEnv.DISK_AUTO_CLEANUP_INTERVAL_HOURS).toBeUndefined();
+    expect(emptyEnv.DISK_SNAPSHOT_KEEP_COUNT).toBeUndefined();
+    expect(emptyEnv.DISK_SCRATCH_MIN_AGE_DAYS).toBeUndefined();
+    expect(emptyEnv.DISK_LOG_MIN_AGE_DAYS).toBeUndefined();
+    expect(emptyEnv.DISK_AUTO_CLEANUP_SNAPSHOTS).toBeUndefined();
+
+    const populatedEnv = GatewayEnvSchema.parse({
+      DISK_AUTO_CLEANUP_ENABLED: "true",
+      DISK_AUTO_CLEANUP_INTERVAL_HOURS: "12",
+      DISK_SNAPSHOT_KEEP_COUNT: "5",
+      DISK_SCRATCH_MIN_AGE_DAYS: "3",
+      DISK_LOG_MIN_AGE_DAYS: "14",
+      DISK_AUTO_CLEANUP_SNAPSHOTS: "1",
+    });
+    expect(populatedEnv.DISK_AUTO_CLEANUP_ENABLED).toBe(true);
+    expect(populatedEnv.DISK_AUTO_CLEANUP_INTERVAL_HOURS).toBe(12);
+    expect(populatedEnv.DISK_SNAPSHOT_KEEP_COUNT).toBe(5);
+    expect(populatedEnv.DISK_SCRATCH_MIN_AGE_DAYS).toBe(3);
+    expect(populatedEnv.DISK_LOG_MIN_AGE_DAYS).toBe(14);
+    expect(populatedEnv.DISK_AUTO_CLEANUP_SNAPSHOTS).toBe(true);
+
+    const disabledEnv = GatewayEnvSchema.parse({
+      DISK_AUTO_CLEANUP_ENABLED: "0",
+      DISK_AUTO_CLEANUP_SNAPSHOTS: "false",
+    });
+    expect(disabledEnv.DISK_AUTO_CLEANUP_ENABLED).toBe(false);
+    expect(disabledEnv.DISK_AUTO_CLEANUP_SNAPSHOTS).toBe(false);
+
+    // Bounds enforcement on env vars
+    expect(GatewayEnvSchema.safeParse({ DISK_AUTO_CLEANUP_INTERVAL_HOURS: "5" }).success).toBe(
+      false,
+    );
+    expect(GatewayEnvSchema.safeParse({ DISK_AUTO_CLEANUP_INTERVAL_HOURS: "721" }).success).toBe(
+      false,
+    );
+    expect(GatewayEnvSchema.safeParse({ DISK_SNAPSHOT_KEEP_COUNT: "0" }).success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ DISK_SNAPSHOT_KEEP_COUNT: "51" }).success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ DISK_SCRATCH_MIN_AGE_DAYS: "0" }).success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ DISK_SCRATCH_MIN_AGE_DAYS: "366" }).success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ DISK_LOG_MIN_AGE_DAYS: "0" }).success).toBe(false);
+    expect(GatewayEnvSchema.safeParse({ DISK_LOG_MIN_AGE_DAYS: "366" }).success).toBe(false);
+  });
+
+  it("validates DiskCleanupScanOptionsSchema, DiskCleanupRunRequestSchema, categories, and report/result contracts", () => {
+    expect(BackgroundTaskDomainEnum.parse("storage")).toBe("storage");
+    expect(DiskCleanupGroupEnum.options).toEqual(["caches", "snapshots", "logs_and_temp"]);
+    expect(DiskCleanupRiskEnum.options).toEqual(["safe", "caution"]);
+    expect(DiskCleanupCategoryIdEnum.options).toEqual([
+      "pkg_caches",
+      "updater_and_temp",
+      "codex_tmp_backups",
+      "old_managed_tools",
+      "old_snapshots",
+      "antigravity_scratch",
+      "rotated_logs",
+      "v8_browser_caches",
+    ]);
+    expect(DISK_CLEANUP_AUTO_SAFE_CATEGORIES).toEqual([
+      "pkg_caches",
+      "updater_and_temp",
+      "codex_tmp_backups",
+      "old_managed_tools",
+      "antigravity_scratch",
+      "rotated_logs",
+    ]);
+    expect(DISK_CLEANUP_AUTO_SAFE_CATEGORIES).not.toContain("old_snapshots");
+    expect(DISK_CLEANUP_AUTO_SAFE_CATEGORIES).not.toContain("v8_browser_caches");
+
+    // Scan options defaults, query coercion, and bounds (manual scan allows snapshotKeepCount = 0)
+    expect(DiskCleanupScanOptionsSchema.parse({})).toEqual({
+      snapshotKeepCount: 2,
+      scratchMinAgeDays: 1,
+      logMinAgeDays: 7,
+    });
+    expect(
+      DiskCleanupScanOptionsSchema.parse({
+        snapshotKeepCount: "0",
+        scratchMinAgeDays: "3",
+        logMinAgeDays: "30",
+      }),
+    ).toEqual({
+      snapshotKeepCount: 0,
+      scratchMinAgeDays: 3,
+      logMinAgeDays: 30,
+    });
+    expect(DiskCleanupScanOptionsSchema.safeParse({ snapshotKeepCount: -1 }).success).toBe(false);
+    expect(DiskCleanupScanOptionsSchema.safeParse({ snapshotKeepCount: 51 }).success).toBe(false);
+    expect(DiskCleanupScanOptionsSchema.safeParse({ scratchMinAgeDays: 0 }).success).toBe(false);
+    expect(DiskCleanupScanOptionsSchema.safeParse({ scratchMinAgeDays: 366 }).success).toBe(false);
+    expect(DiskCleanupScanOptionsSchema.safeParse({ logMinAgeDays: 0 }).success).toBe(false);
+    expect(DiskCleanupScanOptionsSchema.safeParse({ logMinAgeDays: 366 }).success).toBe(false);
+
+    // Cleanup run request defaults, validation, and rejections
+    expect(
+      DiskCleanupRunRequestSchema.parse({
+        categories: ["pkg_caches", "rotated_logs"],
+        async: true,
+      }),
+    ).toEqual({
+      categories: ["pkg_caches", "rotated_logs"],
+      snapshotKeepCount: 2,
+      scratchMinAgeDays: 1,
+      logMinAgeDays: 7,
+      async: true,
+    });
+    expect(
+      DiskCleanupRunRequestSchema.parse({
+        categories: ["old_snapshots"],
+        snapshotKeepCount: 0,
+        scratchMinAgeDays: 365,
+        logMinAgeDays: 365,
+      }).snapshotKeepCount,
+    ).toBe(0);
+    expect(DiskCleanupRunRequestSchema.safeParse({ categories: [] }).success).toBe(false);
+    expect(
+      DiskCleanupRunRequestSchema.safeParse({ categories: ["nonexistent_category"] }).success,
+    ).toBe(false);
+    expect(
+      DiskCleanupRunRequestSchema.safeParse({
+        categories: Array.from({ length: 17 }, () => "pkg_caches"),
+      }).success,
+    ).toBe(false);
+    expect(
+      DiskCleanupRunRequestSchema.safeParse({
+        categories: ["pkg_caches"],
+        snapshotKeepCount: -1,
+      }).success,
+    ).toBe(false);
+    expect(
+      DiskCleanupRunRequestSchema.safeParse({
+        categories: ["pkg_caches"],
+        snapshotKeepCount: 51,
+      }).success,
+    ).toBe(false);
+    expect(
+      DiskCleanupRunRequestSchema.safeParse({
+        categories: ["antigravity_scratch"],
+        scratchMinAgeDays: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      DiskCleanupRunRequestSchema.safeParse({
+        categories: ["rotated_logs"],
+        logMinAgeDays: 366,
+      }).success,
+    ).toBe(false);
+
+    // Report and result contract smoke checks
+    const report = DiskCleanupReportResponseSchema.parse({
+      scannedAt: "2026-12-24T12:00:00.000Z",
+      durationMs: 42,
+      options: {},
+      volumes: [
+        {
+          id: "data",
+          mountPath: "/data",
+          totalBytes: 100_000_000_000,
+          usedBytes: 40_000_000_000,
+          freeBytes: 60_000_000_000,
+          usedPercent: 40,
+        },
+      ],
+      breakdown: [{ id: "t3_home", path: "/data/t3", sizeBytes: 1_500_000_000 }],
+      totalReclaimableBytes: 512_000_000,
+      defaultSelectedReclaimableBytes: 256_000_000,
+      categories: [
+        {
+          id: "pkg_caches",
+          group: "caches",
+          risk: "safe",
+          defaultSelected: true,
+          reclaimableBytes: 256_000_000,
+          itemCount: 4,
+          skippedCount: 0,
+          blockedReason: null,
+          samples: [{ path: "/home/coder/.cache/uv", sizeBytes: 256_000_000, mtimeIso: null }],
+        },
+      ],
+      autoCleanup: {},
+    });
+    expect(report.options.snapshotKeepCount).toBe(2);
+    expect(report.autoCleanup.enabled).toBe(false);
+
+    const runResult = DiskCleanupRunResultSchema.parse({
+      startedAt: "2026-12-24T12:01:00.000Z",
+      finishedAt: "2026-12-24T12:01:02.000Z",
+      totalFreedBytes: 256_000_000,
+      totalDeletedCount: 4,
+      totalFailedCount: 0,
+      categories: [
+        {
+          id: "pkg_caches",
+          deletedCount: 4,
+          skippedCount: 0,
+          failedCount: 0,
+          freedBytes: 256_000_000,
+          errors: [],
+        },
+      ],
+    });
+    expect(runResult.totalFreedBytes).toBe(256_000_000);
   });
 });

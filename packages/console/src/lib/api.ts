@@ -11,6 +11,10 @@ import {
   type ConnectStatus,
   type DesktopConfig,
   type DesktopStatus,
+  type DiskCleanupReportResponse,
+  type DiskCleanupRunRequest,
+  type DiskCleanupRunResult,
+  type DiskCleanupScanOptions,
   type GatewayPersistedConfig,
   type ProvidersOverview,
   type PruneVersionsResponse,
@@ -402,5 +406,38 @@ export const gatewayApi = {
       xhr.onerror = () => reject(new ApiError("Network error during upload", 0));
       xhr.onabort = () => reject(new ApiError("Upload aborted", 0));
       xhr.send(fd);
+    }),
+
+  scanStorage: (opts?: Partial<DiskCleanupScanOptions>) => {
+    const qs = new URLSearchParams();
+    if (opts?.snapshotKeepCount !== undefined) {
+      qs.set("snapshotKeepCount", String(opts.snapshotKeepCount));
+    }
+    if (opts?.scratchMinAgeDays !== undefined) {
+      qs.set("scratchMinAgeDays", String(opts.scratchMinAgeDays));
+    }
+    if (opts?.logMinAgeDays !== undefined) {
+      qs.set("logMinAgeDays", String(opts.logMinAgeDays));
+    }
+    const suffix = qs.toString();
+    return requestJson<DiskCleanupReportResponse>(
+      `/storage/scan${suffix ? `?${suffix}` : ""}`,
+    );
+  },
+
+  runDiskCleanup: (input: DiskCleanupRunRequest) =>
+    requestJson<{
+      ok: boolean;
+      result: DiskCleanupRunResult;
+      report: DiskCleanupReportResponse;
+    }>("/storage/cleanup", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  runDiskCleanupAsync: (input: Omit<DiskCleanupRunRequest, "async">) =>
+    requestJson<AsyncTaskAcceptedResponse>("/storage/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ ...input, async: true }),
     }),
 };

@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowLeft,
   Cpu,
+  HardDrive,
   Layers,
   Loader2,
   LogOut,
@@ -27,8 +28,9 @@ import { ConnectAccessTab } from "./pages/ConnectAccessTab";
 import { DesktopTab } from "./pages/DesktopTab";
 import { ProvidersTab } from "./pages/ProvidersTab";
 import { SnapshotsTab } from "./pages/SnapshotsTab";
+import { StorageTab } from "./pages/StorageTab";
 
-type TabId = "overview" | "versions" | "connect" | "desktop" | "providers" | "snapshots";
+type TabId = "overview" | "versions" | "connect" | "desktop" | "providers" | "snapshots" | "storage";
 
 function isSafeRelativeNextUrl(nextUrl: string | null): nextUrl is string {
   if (!nextUrl) return false;
@@ -120,6 +122,7 @@ function ConsoleShellInner(props: {
     },
     { id: "providers", label: t.nav.providers, icon: Cpu },
     { id: "snapshots", label: t.nav.snapshots, icon: Archive },
+    { id: "storage", label: t.nav.storage, icon: HardDrive },
   ];
 
   const persistPref = (patch: {
@@ -292,6 +295,7 @@ function ConsoleShellInner(props: {
                 onRefreshBootstrap={props.onRefreshBootstrap}
               />
             )}
+            {activeTab === "storage" && <StorageTab onRefreshStatus={refreshSupervisor} />}
           </main>
         </div>
 

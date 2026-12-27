@@ -15,6 +15,8 @@ import {
   CreateSnapshotRequestSchema,
   DesktopActionRequestSchema,
   DesktopConfigSchema,
+  DiskCleanupRunRequestSchema,
+  DiskCleanupScanOptionsSchema,
   GATEWAY_API_PREFIX,
   InstallVersionRequestSchema,
   LoginRequestSchema,
@@ -52,9 +54,10 @@ import {
   resolveRealClientIp,
 } from "../security/client-ip.js";
 import type { SnapshotService } from "../snapshots/snapshot-service.js";
+import { DiskCleanupService } from "../storage/disk-cleanup-service.js";
 import type { T3ProcessSupervisor } from "../supervisor/t3-supervisor.js";
 import { ClientSyncService } from "../sync/client-sync-service.js";
-import type { OperationTaskManager } from "../tasks/operation-task-manager.js";
+import { createHttpError, type OperationTaskManager } from "../tasks/operation-task-manager.js";
 import type { VersionHubService } from "../versions/version-hub.js";
 import { SseConnectionTracker, openSseStream, parseLastEventId } from "./sse-stream.js";
 
@@ -69,6 +72,7 @@ export interface GatewayServices {
   readonly connectService: T3ConnectService;
   readonly providerService: ProviderToolchainService;
   readonly snapshotService: SnapshotService;
+  readonly diskCleanupService?: DiskCleanupService;
   readonly clientSyncService?: ClientSyncService;
   readonly taskManager?: OperationTaskManager;
   readonly sseTracker?: SseConnectionTracker;
@@ -180,10 +184,23 @@ export function registerGatewayApiRoutes(
     new ClientSyncService(gatewayEnv, configStore, supervisor, desktopSupervisor);
   const taskManager = services.taskManager ?? providerService.getTaskManager();
   versionHub.setTaskManager(taskManager);
+  const diskCleanupService =
+    services.diskCleanupService ??
+    new DiskCleanupService({
+      gatewayEnv,
+      configStore,
+      supervisor,
+      snapshotService,
+      versionHub,
+      desktopSupervisor,
+      taskManager,
+    });
+  diskCleanupService.setTaskManager(taskManager);
   const sseTracker = services.sseTracker ?? new SseConnectionTracker();
 
   // Wire cross-module maintenance lock coordination
-  snapshotService.setExternalBusyCheck(() => versionHub.isBusy());
+  snapshotService.setExternalBusyCheck(() => versionHub.isBusy() || diskCleanupService.isBusy());
+  providerService.setExternalBusyCheck(() => diskCleanupService.isBusy());
   supervisor.setMaintenanceHooks({
     beforeMaintenanceStopDesktop: async () => {
       const desktopState = desktopSupervisor.getState();
@@ -794,6 +811,15 @@ export function registerGatewayApiRoutes(
     return clientSyncService.pushFromBrowser(body);
   });
 
+  app.get(`${GATEWAY_API_PREFIX}/settings`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const cfg = configStore.get();
+    return {
+      ...cfg,
+      diskCleanup: cfg.diskCleanup,
+    };
+  });
+
   app.put(`${GATEWAY_API_PREFIX}/settings`, async (req, reply) => {
     const capturedRemoteAddress = req.raw.socket?.remoteAddress;
     if (!(await requireAdmin(req, reply))) return;
@@ -886,6 +912,7 @@ export function registerGatewayApiRoutes(
           ...(body.sessionAutoPruneDays !== undefined
             ? { sessionAutoPruneDays: body.sessionAutoPruneDays }
             : {}),
+          ...(body.diskCleanup !== undefined ? { diskCleanup: body.diskCleanup } : {}),
           ...(body.environmentLabel !== undefined
             ? {
                 workerEnv: {
@@ -1212,13 +1239,14 @@ export function registerGatewayApiRoutes(
   app.get(`${GATEWAY_API_PREFIX}/snapshots/:id/export`, async (req, reply) => {
     if (!(await requireAdmin(req, reply))) return;
     const { id } = req.params as { id: string };
-    const archivePath = await snapshotService.resolveExportPath(id);
-    if (!archivePath) {
+    const opened = await snapshotService.openExportStream(id);
+    if (!opened) {
       return reply.code(404).send({ ok: false, error: "Snapshot archive not found." });
     }
     reply.header("Content-Type", "application/gzip");
-    reply.header("Content-Disposition", `attachment; filename="${id}.tar.gz"`);
-    return reply.send(fsSync.createReadStream(archivePath));
+    reply.header("Content-Disposition", `attachment; filename="${opened.filename}"`);
+    reply.header("Content-Length", String(opened.sizeBytes));
+    return reply.send(opened.stream);
   });
 
   app.post(`${GATEWAY_API_PREFIX}/snapshots/import`, async (req, reply) => {
@@ -1247,6 +1275,108 @@ export function registerGatewayApiRoutes(
       await fs.rm(tmpUploadPath, { force: true }).catch(() => undefined);
       throw err;
     }
+  });
+
+  // Storage Inspection & Disk Cleanup
+  app.get(`${GATEWAY_API_PREFIX}/storage/scan`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>;
+    const cfgDisk = configStore.get().diskCleanup;
+    const cleanQueryVal = (v: unknown): unknown =>
+      typeof v === "string" && v.trim() === "" ? undefined : v;
+    const scanOpts = DiskCleanupScanOptionsSchema.parse({
+      snapshotKeepCount: cleanQueryVal(rawQuery.snapshotKeepCount) ?? cfgDisk.snapshotKeepCount,
+      scratchMinAgeDays: cleanQueryVal(rawQuery.scratchMinAgeDays) ?? cfgDisk.scratchMinAgeDays,
+      logMinAgeDays: cleanQueryVal(rawQuery.logMinAgeDays) ?? cfgDisk.logMinAgeDays,
+    });
+    return diskCleanupService.scan(scanOpts);
+  });
+
+  app.post(`${GATEWAY_API_PREFIX}/storage/cleanup`, async (req, reply) => {
+    if (!(await requireAdmin(req, reply))) return;
+    const cfgDisk = configStore.get().diskCleanup;
+    const bodyObj =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const parsed = DiskCleanupRunRequestSchema.parse(
+      bodyObj
+        ? {
+            ...bodyObj,
+            snapshotKeepCount: bodyObj.snapshotKeepCount ?? cfgDisk.snapshotKeepCount,
+            scratchMinAgeDays: bodyObj.scratchMinAgeDays ?? cfgDisk.scratchMinAgeDays,
+            logMinAgeDays: bodyObj.logMinAgeDays ?? cfgDisk.logMinAgeDays,
+          }
+        : req.body,
+    );
+
+    if (parsed.async && taskManager) {
+      const { task } = taskManager.startTask({
+        domain: "storage",
+        action: "storage:cleanup",
+        title: "Disk Cleanup",
+        target: { kind: "storage", action: "cleanup" },
+        initialPhase: "scanning",
+        cancellable: false,
+        guard: () => {
+          if (!taskManager.getActiveTask("storage") && diskCleanupService.isBusy()) {
+            throw createHttpError("A disk cleanup task is already running.", 409, {
+              code: "STORAGE_CLEANUP_IN_PROGRESS",
+            });
+          }
+        },
+        run: async (ctx) => {
+          const result = await diskCleanupService.runCleanup(parsed, {
+            onProgress: (phase, percent, logLine) => {
+              ctx.setProgress({
+                phase,
+                ...(percent !== undefined ? { percent } : {}),
+              });
+              if (logLine) {
+                ctx.log("system", logLine);
+              }
+            },
+            onLog: (stream, line) => {
+              ctx.log(stream, line);
+            },
+            signal: ctx.signal,
+          });
+
+          if (result.totalFailedCount > 0 && result.totalDeletedCount === 0) {
+            const firstError =
+              result.categories.flatMap((c) => c.errors)[0] ?? "unknown deletion error";
+            throw new Error(
+              `Disk cleanup failed for all ${result.totalFailedCount} item(s): ${firstError}`,
+            );
+          }
+
+          if (result.totalFailedCount > 0 && result.totalDeletedCount > 0) {
+            ctx.log(
+              "stderr",
+              `[storage] Warning: completed with partial failures (${result.totalDeletedCount} removed, ${result.totalFailedCount} failed).`,
+            );
+          }
+
+          return result;
+        },
+      });
+      return reply.code(202).send({ ok: true, accepted: true, task });
+    }
+
+    const activeStorageTask = taskManager?.getActiveTask("storage");
+    if (activeStorageTask) {
+      throw createHttpError("A disk cleanup task is already running.", 409, {
+        code: "TASK_CONFLICT",
+        activeTaskId: activeStorageTask.id,
+      });
+    }
+    const result = await diskCleanupService.runCleanup(parsed);
+    const report = await diskCleanupService.scan({
+      snapshotKeepCount: parsed.snapshotKeepCount,
+      scratchMinAgeDays: parsed.scratchMinAgeDays,
+      logMinAgeDays: parsed.logMinAgeDays,
+    });
+    return { ok: true, result, report };
   });
 
   return { sseTracker, taskManager };
